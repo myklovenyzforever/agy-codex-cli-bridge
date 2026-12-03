@@ -1,0 +1,14 @@
+{
+  "name": "agy-codex-bridge",
+  "displayName": "AGY-Codex-Bridge",
+  "version": "1.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/myklovenyzforever/agy-codex-cli-bridge",
+  "description": "Antigravity to OpenAI Codex CLI bridge with topbar floating capsule, native Right Sidecar panel, per-conversation ON/OFF hard gate, live model & reasoning effort switcher, large-file slice reader, and unlimited async job control.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "让 Codex 帮我深度审查当前工作区代码并指出潜在问题",
+    "打开 AGY-Codex-Bridge 右侧面板查看 Codex 状态与调用记录",
+    "列出本地可用的 Codex 模型、思考档位和剩余额度"
+  ]
+}
