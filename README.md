@@ -4,8 +4,9 @@
 > *Zero-dependency visual bridge connecting Google Antigravity IDE to local OpenAI Codex CLI via `codex app-server --listen stdio://`.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6.svg)](#支持系统与依赖要求)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
+[![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen.svg)](package.json)
 
 ---
 
@@ -31,11 +32,25 @@
 
 ---
 
-## 环境要求
+## 支持系统与依赖要求
 
-1. **Google Antigravity IDE**
-2. **Node.js `>= 20`**（纯原生 ESM 实现，无需 `npm install` 任何第三方依赖）
-3. **OpenAI Codex CLI** 已安装并完成本机登录（终端执行 `codex --version` 可用）
+### 1. 支持的操作系统（全平台）
+
+| 操作系统 | 架构支持 | 平台适配说明 |
+| :--- | :--- | :--- |
+| **Windows 10 / 11** | `x64` / `ARM64` | 完整支持：自动识别 `codex.exe` 与 `npm` 版 `codex.cmd` 无黑框静默启动，原生兼容长路径及 UTF-8 / UTF-16LE 大文件切片，自动探测 `%APPDATA%\Antigravity\DevToolsActivePort` 挂载顶栏胶囊 |
+| **macOS** | `Apple Silicon` / `Intel` | 完整支持：自动探测 `~/Library/Application Support/Antigravity/DevToolsActivePort` 挂载顶栏胶囊，完整支持原生右侧栏与进程树清理 |
+| **Linux** | `x64` / `ARM64` | 完整支持：自动探测 `~/.config/Antigravity/DevToolsActivePort`（及 `~/.antigravity-ide/`）挂载顶栏胶囊，完整支持原生右侧栏与 MCP 通信 |
+
+### 2. 运行依赖清单
+
+| 依赖项 | 是否必需 | 版本与用途说明 |
+| :--- | :---: | :--- |
+| **Google Antigravity IDE** | **必需** | 插件宿主桌面端（承载右侧辅助栏 `Codex Bridge` 与 MCP 服务；开启本地 CDP 端口可额外显示主窗口顶栏悬浮胶囊，未开启时右侧栏与全部 MCP 工具依然完全可用） |
+| **Node.js** | **必需** | **`>= 20.0.0`**（推荐 v20 / v22 / v24 LTS，插件完全使用 Node.js 原生内置模块、`fetch` 与 `WebSocket` 实现） |
+| **OpenAI Codex CLI** | **必需** | 需已在终端安装并完成账号登录（终端运行 `codex --version` 正常输出且支持 `codex app-server`；Windows / macOS / Linux 下通过官方安装包或 `npm i -g @openai/codex` 安装均可自动识别） |
+| **Git** | 可选 | 用于命令行克隆插件，以及在 Codex 修改文件后自动统计 `changedFiles` / `diffStat` 变更摘要（普通非 Git 文件夹同样可正常调用 Codex） |
+| **第三方 `npm` 依赖** | **0 个（免安装）** | **无需运行 `npm install`**，零外部第三方包、零原生编译依赖，克隆或解压即可直接运行 |
 
 ---
 

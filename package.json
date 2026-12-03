@@ -21,6 +21,11 @@
     "openai",
     "plugin"
   ],
+  "os": [
+    "win32",
+    "darwin",
+    "linux"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },

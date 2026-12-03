@@ -23,3 +23,9 @@ All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
   - 单次 MCP 前台等待上限 120 秒，超长深度推理自动转后台 `jobId` 无缝续等，彻底消除 180 秒 MCP 超时断连，支持中途纠偏（`steer`）与一键中止（`cancel`）；
   - Antigravity 同款中文折叠式执行时间线：自动提炼中文命令摘要，展开可查看完整命令、终端输出、改动文件与回复原文，刷新不丢滚动位置与展开状态；
   - 内置 `codex_read_slice` 行区间读取器（兼容 UTF-8 / UTF-16LE / BOM）与 `scripts/install.mjs` 跨平台安装体检工具。
+
+### 🖥️ 支持系统与依赖要求 (System & Prerequisites)
+
+- **支持系统**：Windows 10/11 (`x64`/`ARM64`)、macOS (`Apple Silicon`/`Intel`)、Linux (`x64`/`ARM64`)。
+- **必需环境**：Google Antigravity IDE、`Node.js >= 20.0.0`、已安装并完成登录的本机 `OpenAI Codex CLI`（支持 `codex app-server`）。
+- **可选环境与零依赖**：`Git`（可选，用于克隆与变更统计）；**0 个第三方 `npm` 依赖（无需 `npm install`）**。
