@@ -59,12 +59,22 @@
   }
 
   function getCurrentConversationId() {
+    let pathname;
+    try { pathname = window.location.pathname; } catch {}
+    if (!pathname) return state?.codexAccess?.conversationId || null;
+    const m = pathname.match(/\/c\/([^/?#]+)/i);
     try {
-      const m = String(window.location.pathname || '').match(/\/c\/([^/?#]+)/i);
-      return m ? decodeURIComponent(m[1]) : (state?.codexAccess?.conversationId || null);
+      return m ? decodeURIComponent(m[1]) : null;
     } catch {
-      return state?.codexAccess?.conversationId || null;
+      return null;
     }
+  }
+
+  function isConversationEnabled(cid) {
+    if (cid && state?.codexAccess?.conversationId && state.codexAccess.conversationId !== cid) {
+      return Boolean(state.settings?.conversationPermissions?.[cid]?.enabled ?? state.settings?.defaultCodexEnabled ?? false);
+    }
+    return Boolean(state?.codexAccess?.enabled);
   }
 
   async function openRightSidebar() {
@@ -373,7 +383,7 @@
 
   async function toggleCodexAccess() {
     const cid = getCurrentConversationId();
-    const nextEnabled = !Boolean(state?.codexAccess?.enabled);
+    const nextEnabled = !isConversationEnabled(cid);
     try {
       const res = await apiCall('/api/access', {
         method: 'POST',
@@ -401,8 +411,10 @@
     const prefTheme = state?.settings?.uiTheme || 'auto';
     currentTheme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : detectTheme();
     const themeCls = currentTheme === 'light' ? 'theme-light' : 'theme-dark';
-    const isOn = Boolean(state?.codexAccess?.enabled);
-    const active = (state.activeJobs || [])[0] || null;
+    const cid = getCurrentConversationId();
+    const isOn = isConversationEnabled(cid);
+    const active = cid ? (state.activeJobs || []).find((j) => j.conversationId === cid) || null : null;
+    const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
     const eff = state.effectiveDefaults || {};
     const mName = shortModel(active?.model || eff.model || state.configDefaults?.model || 'auto');
     const effort = active?.reasoningEffort || eff.reasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
@@ -418,11 +430,11 @@
     if (active) {
       dotCls = 'dot running';
       label = `Codex 运行中 ${fmtDur(active.durationMs)}`;
-    } else if (isOn && state.history?.[0]?.status === 'failed' && Date.now() - Date.parse(state.history[0].finishedAt || 0) < 30000) {
+    } else if (isOn && latestHist?.status === 'failed' && Date.now() - Date.parse(latestHist.finishedAt || 0) < 30000) {
       dotCls = 'dot failed';
     }
 
-    const sig = `${themeCls}|${isOn ? '1' : '0'}|${dotCls}|${label}|${effort}|${qText}`;
+    const sig = `${cid}|${themeCls}|${isOn ? '1' : '0'}|${dotCls}|${label}|${effort}|${qText}`;
     if (sig === lastRenderSig && capsuleRoot.firstChild) return;
     lastRenderSig = sig;
 
@@ -453,6 +465,22 @@
 
   ensureMounted();
   renderCapsule();
+  window.addEventListener('popstate', renderCapsule);
+  window.addEventListener('hashchange', renderCapsule);
+  window.navigation?.addEventListener('currententrychange', renderCapsule);
+  let routeFrame = null;
+  if (!window.navigation && window.requestAnimationFrame) {
+    // Older hosts do not emit a navigation event for history.pushState/replaceState.
+    let pathname = window.location.pathname;
+    const checkRoute = () => {
+      if (pathname !== window.location.pathname) {
+        pathname = window.location.pathname;
+        renderCapsule();
+      }
+      routeFrame = window.requestAnimationFrame(checkRoute);
+    };
+    routeFrame = window.requestAnimationFrame(checkRoute);
+  }
   dockTimer = setInterval(() => {
     ensureMounted();
     renderCapsule();
@@ -472,6 +500,10 @@
     dispose() {
       disposed = true;
       clearInterval(dockTimer);
+      window.removeEventListener('popstate', renderCapsule);
+      window.removeEventListener('hashchange', renderCapsule);
+      window.navigation?.removeEventListener('currententrychange', renderCapsule);
+      if (routeFrame !== null) window.cancelAnimationFrame(routeFrame);
       try { capsuleHost.remove(); } catch {}
       try { document.getElementById(PORTAL_ID)?.remove(); } catch {}
       delete window[GLOBAL_KEY];

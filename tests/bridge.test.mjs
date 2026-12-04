@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { CdpCapsuleInjector } from '../lib/cdp-injector.mjs';
 import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file-tools.mjs';
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
-import { PLUGIN_ROOT } from '../lib/paths.mjs';
+import { getBridgePaths, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { BridgeStore } from '../lib/store.mjs';
 
 function withTempDir(fn) {
@@ -128,6 +131,88 @@ test('BridgeStore persists settings, unlimited maxRuntimeSec, bounded live delta
   });
 });
 
+test('panel events and later workspace metadata dynamically categorize legacy records', async (t) => {
+  await withTempDir(async (dir) => {
+    const paths = getBridgePaths(dir);
+    const events = join(dir, 'panel', 'events');
+    const workspace = join(dir, 'workspace #项目');
+    const nested = join(workspace, 'module');
+    const cwd = join(nested, 'src');
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    mkdirSync(events, { recursive: true });
+    mkdirSync(paths.jobsDir);
+    const writeEvent = (name, ids, path) => {
+      const uri = pathToFileURL(path).href.replace(/^(file:\/\/\/[a-z]):/i, '$1%3A');
+      const metadata = { ...ids, workspaces: [{ workspaceFolderAbsoluteUri: uri }] };
+      writeFileSync(join(events, name), JSON.stringify({ payload: { conversationMetadata: { metadata } } }));
+    };
+    writeFileSync(join(events, 'incomplete.json'), '{');
+    writeEvent('root.json', { rootConversationId: 'root', conversationId: 'child-agent' }, workspace);
+    const old = { jobId: 'legacy', status: 'completed', cwd };
+    const oldFile = join(paths.jobsDir, 'legacy.json');
+    writeFileSync(oldFile, JSON.stringify(old));
+    writeFileSync(paths.historyIndexFile, JSON.stringify(old) + '\n');
+
+    const store = new BridgeStore(dir);
+    assert.equal(store.getConversationMeta('root').workspaceName, basename(workspace));
+    assert.equal(store.getConversationMeta('root').workspacePath, workspace);
+    assert.equal(store.getConversationMeta('child-agent'), null);
+    assert.equal(store.listHistory()[0].conversationId, 'root');
+    store.createJob({ jobId: 'live', cwd });
+    assert.equal(store.listActiveJobs()[0].conversationId, 'root');
+
+    writeEvent('nested.json', { conversationId: 'nested' }, nested);
+    now += 4999;
+    assert.equal(store.getConversationMeta('nested'), null);
+    now += 1;
+    assert.equal(store.getJob('legacy').conversationId, 'nested');
+    const meta = store.upsertConversationMeta('nested', { title: 'Module review' });
+    utimesSync(paths.conversationsFile, 1, 1);
+    const mtime = statSync(paths.conversationsFile).mtimeMs;
+    now += 1000;
+    assert.deepEqual(store.upsertConversationMeta('nested', { title: ' Module review ', workspaceName: '' }), meta);
+    assert.equal(statSync(paths.conversationsFile).mtimeMs, mtime);
+    assert.equal(store.listActiveJobs()[0].conversationTitle, 'Module review');
+
+    store.upsertConversationMeta('deeper', { workspacePath: join(cwd, 'lib') });
+    assert.equal(store.getJob('legacy').conversationId, 'deeper');
+    store.upsertConversationMeta('exact', { title: 'Exact', workspacePath: cwd });
+    assert.equal(store.getJob('legacy').conversationId, 'exact');
+    assert.equal(store.listHistory()[0].conversationTitle, 'Exact');
+    now += 1;
+    store.upsertConversationMeta('recent', { workspacePath: cwd });
+    assert.equal(store.getJob('legacy').conversationId, 'recent');
+    assert.deepEqual(JSON.parse(readFileSync(oldFile, 'utf8')), old);
+    store.createJob({ jobId: 'sibling', cwd: workspace + '-archive' });
+    assert.equal(store.getJob('sibling').conversationId, null);
+    store.createJob({ jobId: 'explicit', cwd, conversationId: 'nested' });
+    assert.equal(store.getJob('explicit').conversationTitle, 'Module review');
+    store.finishJob('explicit', { status: 'completed' });
+    assert.equal(new BridgeStore(dir).getJob('explicit').conversationId, 'nested');
+  });
+});
+
+test('conversation registry keeps the 300 most recently updated entries on disk and reload', async () => {
+  await withTempDir(async (dir) => {
+    const { conversationsFile } = getBridgePaths(dir);
+    const seed = Array.from({ length: 301 }, (_, updatedAt) => {
+      const conversationId = `conv-${updatedAt}`;
+      return [conversationId, { conversationId, title: 'Saved', workspaceName: '', workspacePath: '', updatedAt }];
+    });
+    writeFileSync(conversationsFile, JSON.stringify(Object.fromEntries(seed)));
+    const store = new BridgeStore(dir);
+    assert.equal(store.getConversationMeta('conv-0'), null);
+    store.upsertConversationMeta('conv-1', { title: 'Renamed' });
+    store.upsertConversationMeta('new', { title: 'New' });
+    assert.equal(store.getConversationMeta('conv-2'), null);
+    assert.equal(store.getConversationMeta('conv-1').title, 'Renamed');
+    const persisted = JSON.parse(readFileSync(conversationsFile, 'utf8'));
+    assert.equal(Object.keys(persisted).length, 300);
+    assert.deepEqual(new BridgeStore(dir).getConversations(), persisted);
+  });
+});
+
 test('Hub resolves UI lock precedence and HttpBridge enforces auth token', async () => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -185,6 +270,159 @@ test('Hub resolves UI lock precedence and HttpBridge enforces auth token', async
       await hub.shutdown();
     }
   });
+});
+
+test('passive state polls preserve focus and isolate explicit and cwd-inferred jobs', async (t) => {
+  await withTempDir(async (dir) => {
+    const archive = Array.from({ length: 125 }, (_, i) => JSON.stringify({ jobId: 'archived-' + i, status: 'completed' }));
+    writeFileSync(getBridgePaths(dir).historyIndexFile, archive.join('\n') + '\n');
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    // Keep both jobs running while real HTTP clients poll their independent views.
+    t.mock.method(hub, '_executeJob', async () => {});
+    const srv = new HttpBridgeServer({ hub });
+    const { token } = await srv.start();
+    const headers = { 'X-Bridge-Token': token };
+    const state = async (query) => {
+      const res = await fetch(`${srv.baseUrl}/api/state?${new URLSearchParams(query)}`, { headers });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    const workspaceA = join(dir, 'workspace-a');
+    const cwd = join(workspaceA, 'module');
+    mkdirSync(cwd, { recursive: true });
+    try {
+      hub.upsertConversationMeta('conv-a', { workspacePath: workspaceA, title: 'Alpha' });
+      hub.upsertConversationMeta('conv-idle', { workspacePath: cwd });
+      hub.setConversationAccess({ conversationId: 'conv-a', enabled: true });
+      hub.setConversationAccess({ conversationId: 'conv-b', enabled: true });
+      hub.setActiveConversation('conv-idle');
+      const meta = await state({ conversationId: 'conv-b', conversationTitle: 'Beta', workspacePath: join(dir, 'workspace-b') });
+      assert.equal(meta.conversations['conv-b'].workspaceName, 'workspace-b');
+      assert.equal(hub._activeConversationId, 'conv-idle');
+      assert.equal(hub.resolveTargetConversationId({ cwd }), 'conv-idle');
+      const matchCwd = process.platform === 'win32' ? cwd.toUpperCase() : cwd;
+      assert.equal(hub.resolveTargetConversationId({ cwd: matchCwd, preferEnabled: true }), 'conv-a');
+      assert.equal(hub.resolveTargetConversationId({ cwd: join(dir, 'unrelated') }), 'conv-idle');
+      await assert.rejects(hub.startAndWaitJob({ conversationId: 'conv-idle', cwd: join(dir, 'missing') }),
+        { statusCode: 403, message: /CODEX_DISABLED/ });
+
+      const jobA = await hub.startAndWaitJob({ cwd, prompt: 'Inferred from workspace' });
+      const jobB = await hub.startAndWaitJob({ conversationId: 'conv-b', cwd, prompt: 'Explicit destination' });
+      for (const [job, cid, title] of [[jobA, 'conv-a', 'Alpha'], [jobB, 'conv-b', 'Beta']]) {
+        const saved = JSON.parse(readFileSync(join(hub.store.paths.jobsDir, job.jobId + '.json'), 'utf8'));
+        assert.equal(saved.conversationId, cid);
+        assert.equal(saved.conversationTitle, title);
+      }
+      const [a, b, other, global] = await Promise.all([
+        state({ conversationId: 'conv-a' }), state({ conversationId: 'conv-b' }),
+        state({ conversationId: 'other_conv' }), state({}),
+      ]);
+      assert.equal(hub._activeConversationId, 'conv-idle');
+      assert.equal(other.codexAccess.enabled, false);
+      assert.equal(a.activeJobs.length, 2);
+      assert.equal(a.history.length, 120);
+      assert.deepEqual(a.conversationActiveJobs.map((j) => j.jobId), [jobA.jobId]);
+      assert.deepEqual(b.conversationActiveJobs.map((j) => j.jobId), [jobB.jobId]);
+      assert.deepEqual(other.conversationActiveJobs, []);
+      assert.deepEqual(global.conversationActiveJobs, global.activeJobs);
+      hub.store.finishJob(jobA.jobId, { status: 'completed' });
+      hub.store.finishJob(jobB.jobId, { status: 'failed' });
+      const finished = await state({ conversationId: 'conv-a', limit: 2 });
+      assert.deepEqual(finished.activeJobs, []);
+      assert.deepEqual(finished.history.map((j) => [j.jobId, j.conversationId, j.conversationTitle]),
+        [[jobB.jobId, 'conv-b', 'Beta'], [jobA.jobId, 'conv-a', 'Alpha']]);
+    } finally {
+      await srv.stop();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('CDP chooses a focused conversation, then a visible one, then the primary page', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: { port: 0, token: 'test' } });
+    const targets = [
+      { url: 'https://localhost/', title: 'Antigravity', wsUrl: 'home' },
+      { url: 'https://localhost/c/first', title: 'First - Antigravity', wsUrl: 'first' },
+      { url: 'https://localhost/c/visible', title: 'Second - Antigravity', wsUrl: 'visible' },
+      { url: 'https://localhost/c/focused', title: 'Design - review - Workspace - Antigravity IDE', wsUrl: 'focused' },
+    ];
+    t.mock.method(injector, '_discoverTargets', async () => targets);
+    t.mock.method(injector, '_loadOverlaySource', () => ({ code: '', version: 'test' }));
+    let focused = 'focused';
+    let visible = 'visible';
+    for (const { wsUrl } of targets) {
+      const document = {
+        hasFocus: () => wsUrl === focused || wsUrl === 'home',
+        get visibilityState() { return wsUrl === visible ? 'visible' : 'hidden'; },
+      };
+      const window = { __AGYCodexBridgeOverlay: { version: 'test' } };
+      injector._sessions.set(wsUrl, {
+        wsUrl, close() {},
+        evaluate: async (expr) => ({ result: { value: runInNewContext(expr, { document, window }) } }),
+      });
+    }
+    try {
+      await injector.syncNow();
+      assert.equal(hub._activeConversationId, 'focused');
+      assert.equal(hub.store.getConversationMeta('focused').title, 'Design - review');
+      assert.equal(hub.store.getConversationMeta('focused').workspaceName, 'Workspace');
+      assert.equal(hub.store.getConversationMeta('first').title, 'First');
+      focused = null;
+      await injector.syncNow();
+      assert.equal(hub._activeConversationId, 'visible');
+      visible = null;
+      hub.store.updateSettings({ capsuleDockMode: 'sidebar' });
+      await injector.syncNow();
+      assert.equal(hub._activeConversationId, 'first');
+    } finally {
+      await injector.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('capsule timer, permission and failure indicator follow SPA navigation before the next state push', () => {
+  const root = { innerHTML: '', get firstChild() { return Boolean(this.innerHTML); } };
+  const shadow = { getElementById: (id) => id === 'root' ? root : null };
+  const host = { style: {}, attachShadow: () => shadow, remove() {} };
+  const document = {
+    body: { contains: () => true },
+    querySelector: () => null, getElementById: () => null, createElement: () => host,
+  };
+  const window = Object.assign(new EventTarget(), {
+    location: new URL('https://localhost/c/conv-a'), navigation: new EventTarget(),
+  });
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'overlay-client.js'), 'utf8');
+  runInNewContext(source, { document, window, setInterval: () => 0, clearInterval() {} });
+  const capsule = window.__AGYCodexBridgeOverlay;
+  const navigate = (pathname) => {
+    window.location.pathname = pathname;
+    window.navigation.dispatchEvent(new Event('currententrychange'));
+  };
+  try {
+    capsule.updateState({
+      settings: { uiTheme: 'light', defaultCodexEnabled: true, conversationPermissions: { 'conv-b': { enabled: false } } },
+      codexAccess: { conversationId: 'conv-a', enabled: true },
+      activeJobs: [{ conversationId: 'elsewhere', durationMs: 9000 }, { conversationId: 'conv-a', durationMs: 2000 }],
+      history: [{ conversationId: 'conv-failed', status: 'failed', finishedAt: new Date().toISOString() }],
+    });
+    assert.match(root.innerHTML, /Codex 运行中 2\.0s/);
+    navigate('/c/conv-b');
+    assert.match(root.innerHTML, /Codex 已关/);
+    assert.doesNotMatch(root.innerHTML, /Codex 运行中/);
+    navigate('/c/idle');
+    assert.doesNotMatch(root.innerHTML, /Codex 已关|dot failed|dot running/);
+    navigate('/c/conv-failed');
+    assert.match(root.innerHTML, /dot failed/);
+    navigate('/');
+    assert.doesNotMatch(root.innerHTML, /dot running|dot failed|Codex 运行中/);
+  } finally {
+    capsule.dispose();
+  }
 });
 
 test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to-end', async () => {
