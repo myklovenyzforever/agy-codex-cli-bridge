@@ -3,13 +3,38 @@
  */
 (() => {
 const rootEl = document.getElementById('app');
-const CONV_ID = (() => {
+const CONV_ID = new URLSearchParams(window.location.search).get('conversationId')?.trim()
+  || String(window.sidecar?.conversationId || '').trim();
+
+let cachedWorkspacePath = '';
+function decodeFileUriToPath(rawUri) {
   try {
-    return String(new URLSearchParams(window.location.search).get('conversationId') || '').trim();
+    if (!rawUri) return '';
+    const url = new URL(rawUri);
+    if (url.protocol !== 'file:') return '';
+    const path = decodeURIComponent(url.pathname);
+    if (url.hostname) return `//${url.hostname}${path}`;
+    return /^\/[a-z]:\//i.test(path) ? path.slice(1).replace(/\//g, '\\') : path;
   } catch {
     return '';
   }
+}
+void (async () => {
+  try {
+    const uris = await Promise.race([
+      Promise.resolve(window.sidecar?.getWorkspaceUris?.()),
+      new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
+    ]);
+    const p = decodeFileUriToPath(uris?.[0]);
+    if (p) cachedWorkspacePath = p;
+  } catch {}
 })();
+try {
+  window.sidecar?.onWorkspaceChange?.((uris) => {
+    const p = decodeFileUriToPath(Array.isArray(uris) ? uris[0] : uris?.workspaceUris?.[0]);
+    if (p) cachedWorkspacePath = p;
+  });
+} catch {}
 
 let activeTab = 'monitor'; // 'monitor' | 'history' | 'quick' | 'settings'
 let state = {
@@ -40,12 +65,15 @@ let state = {
   diagnostics: {},
   activeJobs: [],
   history: [],
+  conversations: {},
   threads: [],
 };
-let selectedJobId = null;
-let selectedJob = null;
+let manualSelectedJobId = null;
+let inspectorDetail = null;
+let detailRequestKey = '';
 let historySearch = '';
 let historyModel = '';
+let historyScope = 'grouped';
 let quickDraft = { cwd: '', prompt: '', filePath: '', startLine: '', endLine: '', mode: 'code' };
 let steerDraft = '';
 let toastTimer = null;
@@ -56,6 +84,7 @@ let lastActiveListSig = '';
 let lastInspectorSig = '';
 let lastHistListSig = '';
 let pollTimer = null;
+let currentPoll = null;
 
 // Preserve interactive UI state across 1.6s live polls so scrollbars & dropdowns never snap back
 const openDetailKeys = new Set();
@@ -100,8 +129,8 @@ rootEl.addEventListener('focusout', (e) => {
 function isSelectBusyInside(el) {
   if (!el) return false;
   if (activeSelectEl && el.contains(activeSelectEl)) return true;
-  if (performance.now() < selectGraceUntil) return true;
   const act = document.activeElement;
+  if (performance.now() < selectGraceUntil && el.contains(act)) return true;
   if (act && el.contains(act) && act.tagName === 'SELECT') return true;
   try {
     if (el.querySelector('select:open')) return true;
@@ -116,8 +145,7 @@ function isDetailOpen(key, defaultOpen = false) {
 }
 
 function patchSlotHtml(slotEl, html, onBound) {
-  if (!slotEl) return;
-  if (isSelectBusyInside(slotEl)) return;
+  if (!slotEl || isSelectBusyInside(slotEl)) return false;
 
   const scroller = document.scrollingElement || document.documentElement;
   const pageScrollTop = scroller ? scroller.scrollTop : window.scrollY;
@@ -161,6 +189,7 @@ function patchSlotHtml(slotEl, html, onBound) {
     }
   }
   if (scroller) scroller.scrollTop = pageScrollTop;
+  return true;
 }
 
 function esc(str) {
@@ -310,7 +339,7 @@ function mountShell() {
       <div class="row">
         <nav class="tabs" id="tab-nav">
           <button type="button" class="tab-btn active" data-tab="monitor">实时监控与问答</button>
-          <button type="button" class="tab-btn" data-tab="history">历史记录</button>
+          <button type="button" class="tab-btn" data-tab="history">调用记录 (按对话)</button>
           <button type="button" class="tab-btn" data-tab="quick">快速测试 / 传大文件</button>
           <button type="button" class="tab-btn" data-tab="settings">模型与设置</button>
         </nav>
@@ -327,13 +356,7 @@ function mountShell() {
 
   document.getElementById('tab-nav')?.addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-tab]');
-    if (!btn) return;
-    activeTab = btn.getAttribute('data-tab');
-    for (const b of document.querySelectorAll('.tab-btn')) {
-      b.classList.toggle('active', b.getAttribute('data-tab') === activeTab);
-    }
-    lastDynamicSig = '';
-    renderActiveTab(true);
+    if (btn) switchTab(btn.getAttribute('data-tab'));
   });
 
   document.getElementById('btn-theme-cycle')?.addEventListener('click', async () => {
@@ -363,6 +386,19 @@ function mountShell() {
       showToast(`刷新失败: ${err.message}`);
     }
   });
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  for (const btn of document.querySelectorAll('.tab-btn')) {
+    btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
+  }
+  lastDynamicSig = '';
+  renderActiveTab(true);
+}
+
+function isCurrentConversation(job) {
+  return !CONV_ID || job.conversationId === CONV_ID;
 }
 
 function updateAccessBanner() {
@@ -412,7 +448,7 @@ function updateTopSub() {
   const el = document.getElementById('top-sub');
   if (!el) return;
   const eff = state.effectiveDefaults || {};
-  const activeCount = (state.activeJobs || []).length;
+  const activeCount = (state.activeJobs || []).filter(isCurrentConversation).length;
   const connected = state.diagnostics?.connected ? 'app-server 已连接' : '待唤醒 (按需连接)';
   const accessTxt = state.codexAccess?.enabled ? '当前对话已开' : '当前对话已关';
   el.textContent = `${accessTxt} · ${connected} · ${eff.model || '默认'} / ${eff.reasoningEffort || '默认'} · ${activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'}`;
@@ -530,9 +566,9 @@ function renderQuotaCardHtml() {
   `;
 }
 
-function renderJobInspectorHtml(job) {
+function renderJobInspectorHtml(job, emptyMessage) {
   if (!job) {
-    return `<section class="card"><div class="muted">暂无选中的调用任务。Antigravity 调度 Codex 时会自动在这里展示任务摘要、执行命令、Codex 发言过程与完整回复。</div></section>`;
+    return `<section class="card"><div class="muted">${esc(emptyMessage)}</div></section>`;
   }
 
   const phaseZhMap = {
@@ -1027,6 +1063,100 @@ function bindInspectorEvents(job) {
   });
 }
 
+async function loadInspectorDetail(jobId, key) {
+  try {
+    const { job } = await api(`/api/job?id=${encodeURIComponent(jobId)}`);
+    if (detailRequestKey !== key) return;
+    inspectorDetail = job;
+    lastInspectorSig = '';
+    if (activeTab === 'monitor' || activeTab === 'history') renderActiveTab();
+  } catch {
+    if (detailRequestKey === key) detailRequestKey = null;
+  }
+}
+
+function renderInspector(slotId, record, force, emptyMessage) {
+  const key = record ? JSON.stringify([record.jobId, record.conversationId, record.status, record.updatedAt]) : '';
+  if (key !== detailRequestKey) {
+    detailRequestKey = key;
+    if (inspectorDetail?.jobId !== record?.jobId) inspectorDetail = null;
+    if (record) void loadInspectorDetail(record.jobId, key);
+  }
+  const sig = JSON.stringify([key, record?.durationMs]);
+  if (!force && sig === lastInspectorSig) return;
+  const hasDetail = record && inspectorDetail?.jobId === record.jobId
+    && inspectorDetail.conversationId === record.conversationId && inspectorDetail.status === record.status;
+  const job = hasDetail ? { ...record, ...inspectorDetail, durationMs: record.durationMs } : record;
+  if (patchSlotHtml(document.getElementById(slotId), renderJobInspectorHtml(job, emptyMessage), () => bindInspectorEvents(job))) {
+    lastInspectorSig = sig;
+  }
+}
+
+function historyRecords() {
+  const seen = new Set();
+  const search = historySearch.trim().toLowerCase();
+  return [...(state.activeJobs || []), ...(state.history || [])].filter((row) => {
+    if (seen.has(row.jobId)) return false;
+    seen.add(row.jobId);
+    if (historyScope === 'current' && row.conversationId !== CONV_ID) return false;
+    if (historyModel && row.model !== historyModel) return false;
+    return !search || `${row.promptPreview || ''}\n${row.responsePreview || ''}\n${row.cwd || ''}`.toLowerCase().includes(search);
+  });
+}
+
+function formatConvGroupLabel(cid, fallbackTitle = '') {
+  if (cid === '__unassigned__') return '早期未归类记录';
+  const meta = state.conversations?.[cid];
+  const shortId = `#${cid.slice(0, 8)}`;
+  const title = meta?.title || fallbackTitle;
+  const workspace = meta?.workspaceName;
+  if (title) return `${[title, workspace].filter(Boolean).join(' · ')} (${shortId})`;
+  if (workspace) return `工作区 ${workspace} (${shortId})`;
+  return `对话 ${shortId}`;
+}
+
+function renderHistoryCard(row) {
+  const badge = row.status === 'running' ? 'run' : row.status === 'completed' ? 'ok' : 'fail';
+  return `
+    <button type="button" class="list-item ${row.jobId === manualSelectedJobId ? 'selected' : ''}" data-hist-id="${esc(row.jobId)}">
+      <span class="row" style="justify-content:space-between;">
+        <span><strong>${esc(row.model || 'default')}</strong> · <span class="muted">${esc(row.reasoningEffort || '')}</span></span>
+        <span class="badge ${badge}">${esc(row.status)} · ${fmtDur(row.durationMs)}</span>
+      </span>
+      <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(row.promptPreview || '')}</span>
+    </button>`;
+}
+
+function renderHistoryGroups(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const cid = row.conversationId || '__unassigned__';
+    if (!groups.has(cid)) groups.set(cid, { cid, rows: [], newest: 0 });
+    const group = groups.get(cid);
+    group.rows.push(row);
+    const updatedAt = new Date(row.updatedAt || row.createdAt).getTime();
+    group.newest = Math.max(group.newest, updatedAt || 0);
+  }
+  const priority = (cid) => cid === CONV_ID ? 0 : cid === '__unassigned__' ? 2 : 1;
+  return Array.from(groups.values())
+    .sort((a, b) => priority(a.cid) - priority(b.cid) || b.newest - a.newest)
+    .map(({ cid, rows: calls }, idx) => {
+      const key = `conv_grp_${cid}`;
+      const running = calls.filter((r) => r.status === 'running').length;
+      const label = formatConvGroupLabel(cid, calls.find((r) => r.conversationTitle)?.conversationTitle);
+      return `
+        <details class="conv-group" data-detail-key="${esc(key)}" ${isDetailOpen(key, idx < 3 || cid === CONV_ID) ? 'open' : ''}>
+          <summary class="conv-group-head">
+            <strong>${esc(label)}</strong>
+            ${cid === CONV_ID ? '<span class="badge ok">当前对话</span>' : ''}
+            ${running ? `<span class="badge run">运行中 ${running}</span>` : ''}
+            <span class="muted">${calls.length} 次调用</span>
+          </summary>
+          <div class="conv-group-body">${calls.map(renderHistoryCard).join('')}</div>
+        </details>`;
+    }).join('');
+}
+
 function renderActiveTab(force = false) {
   const container = document.getElementById('tab-content');
   if (!container) return;
@@ -1044,6 +1174,14 @@ function renderActiveTab(force = false) {
           <div id="mon-inspector-slot"></div>
         </div>
       `;
+      document.getElementById('mon-active-slot').addEventListener('click', (e) => {
+        const card = e.target.closest('[data-pick-job]');
+        if (card) selectJob(card.getAttribute('data-pick-job'));
+        if (e.target.closest('#mon-view-history')) {
+          historyScope = 'grouped';
+          switchTab('history');
+        }
+      });
     }
 
     const ctrlSig = JSON.stringify({
@@ -1060,57 +1198,38 @@ function renderActiveTab(force = false) {
       }
     }
 
-    const activeList = state.activeJobs || [];
-    const activeSig = JSON.stringify({ activeList, selectedJobId });
+    const myActiveList = (state.activeJobs || []).filter(isCurrentConversation);
+    const myHistory = (state.history || []).filter(isCurrentConversation);
+    const otherActive = (state.activeJobs || []).length - myActiveList.length;
+    const manualSelectedJob = myActiveList.find((j) => j.jobId === manualSelectedJobId)
+      || myHistory.find((j) => j.jobId === manualSelectedJobId);
+    const targetJob = manualSelectedJob || myActiveList[0] || myHistory[0] || null;
+    const activeSig = JSON.stringify([myActiveList, otherActive, targetJob?.jobId]);
     if (force || activeSig !== lastActiveListSig) {
-      lastActiveListSig = activeSig;
-      const activeHtml = activeList.length > 0 ? `
+      const activeHtml = myActiveList.length > 0 ? `
         <section class="card">
-          <div class="card-head"><span class="card-title">正在运行中的 Codex 任务 (${activeList.length})</span></div>
-          ${activeList.map((j) => `
-            <div class="list-item ${j.jobId === selectedJobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
-              <div class="row" style="justify-content:space-between;">
+          <div class="card-head"><span class="card-title">正在运行中的 Codex 任务 (${myActiveList.length})</span></div>
+          ${myActiveList.map((j) => `
+            <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
+              <span class="row" style="justify-content:space-between;">
                 <strong>${esc(j.model || 'default')} · ${esc(j.reasoningEffort || '')}</strong>
                 <span class="badge run">${esc(j.phase)} · ${fmtDur(j.durationMs)}</span>
-              </div>
-              <div class="muted">${esc(j.lastStep || j.promptPreview || '')}</div>
-            </div>
+              </span>
+              <span class="muted">${esc(j.lastStep || j.promptPreview || '')}</span>
+            </button>
           `).join('')}
         </section>
       ` : '';
-      patchSlotHtml(document.getElementById('mon-active-slot'), activeHtml, () => {
-        for (const el of container.querySelectorAll('[data-pick-job]')) {
-          el.addEventListener('click', () => {
-            void selectJob(el.getAttribute('data-pick-job'));
-          });
-        }
-      });
+      const banner = otherActive ? `
+        <div class="background-jobs">
+          <span>其他 AGY 对话有 ${otherActive} 个任务正在后台运行 ·</span>
+          <button type="button" class="btn" id="mon-view-history">查看按对话归类记录</button>
+        </div>` : '';
+      const slot = document.getElementById('mon-active-slot');
+      if (patchSlotHtml(slot, activeHtml + banner)) lastActiveListSig = activeSig;
     }
 
-    const targetJob =
-      (selectedJob && selectedJob.jobId === selectedJobId ? selectedJob : null) ||
-      activeList[0] ||
-      state.history?.[0] ||
-      null;
-    const inspSig = JSON.stringify({
-      jobId: targetJob?.jobId,
-      status: targetJob?.status,
-      phase: targetJob?.phase,
-      updatedAt: targetJob?.updatedAt,
-      liveLen: (targetJob?.liveText || '').length,
-      replyLen: (targetJob?.responseText || '').length,
-      reasonLen: (targetJob?.reasoningBuffer || '').length,
-      stepCount: (targetJob?.steps || []).length,
-      lastStepDetailLen: (targetJob?.steps?.[targetJob.steps.length - 1]?.detail || '').length,
-    });
-    if (force || inspSig !== lastInspectorSig) {
-      lastInspectorSig = inspSig;
-      patchSlotHtml(
-        document.getElementById('mon-inspector-slot'),
-        renderJobInspectorHtml(targetJob),
-        () => bindInspectorEvents(targetJob)
-      );
-    }
+    renderInspector('mon-inspector-slot', targetJob, force, '当前 AGY 对话暂无 Codex 调用记录。开启上方开关后在对话中发起编码任务，记录会自动归入本对话。');
     return;
   }
 
@@ -1123,17 +1242,21 @@ function renderActiveTab(force = false) {
         <div style="display:grid;gap:12px;">
           <section class="card">
             <div class="card-head">
-              <span class="card-title" id="hist-title">调用历史</span>
+              <span class="card-title" id="hist-title">调用记录</span>
               <button type="button" class="btn btn-danger" id="btn-clear-hist">清空历史</button>
             </div>
-            <div class="grid-2">
-              <input type="text" id="hist-search" value="${esc(historySearch)}" placeholder="搜索提示词、回复或目录..." />
-              <select id="hist-model">
+            <div class="hist-filters">
+              <input type="text" id="hist-search" aria-label="搜索调用记录" value="${esc(historySearch)}" placeholder="搜索提示词、回复或目录..." />
+              <select id="hist-scope" aria-label="对话范围">
+                <option value="grouped" ${historyScope === 'grouped' ? 'selected' : ''}>按 AGY 对话自动归类（全部）</option>
+                <option value="current" ${historyScope === 'current' ? 'selected' : ''} ${CONV_ID ? '' : 'disabled'}>仅当前 AGY 对话</option>
+              </select>
+              <select id="hist-model" aria-label="模型筛选">
                 <option value="">全部模型</option>
                 ${(state.models || []).map((m) => `<option value="${esc(m.id)}" ${historyModel === m.id ? 'selected' : ''}>${esc(m.displayName || m.id)}</option>`).join('')}
               </select>
             </div>
-            <div id="hist-list-slot" data-scroll-key="history-list" style="display:grid;gap:6px;max-height:260px;overflow-y:auto;"></div>
+            <div id="hist-list-slot" data-scroll-key="history-list"></div>
           </section>
           <div id="hist-inspector-slot"></div>
         </div>
@@ -1148,70 +1271,36 @@ function renderActiveTab(force = false) {
         lastHistListSig = '';
         renderActiveTab(true);
       });
+      document.getElementById('hist-scope')?.addEventListener('change', (e) => {
+        historyScope = e.target.value;
+        renderActiveTab(true);
+      });
+      document.getElementById('hist-list-slot')?.addEventListener('click', (e) => {
+        const card = e.target.closest('[data-hist-id]');
+        if (card) selectJob(card.getAttribute('data-hist-id'));
+      });
       document.getElementById('btn-clear-hist')?.addEventListener('click', async () => {
         await api('/api/history/clear', { method: 'POST', body: {} });
-        selectedJob = null;
-        selectedJobId = null;
+        manualSelectedJobId = null;
         showToast('历史记录已清空');
         await pollState(true);
       });
     }
 
-    const rows = (state.history || []).filter((r) => {
-      if (historyModel && r.model !== historyModel) return false;
-      if (historySearch.trim()) {
-        const hay = `${r.promptPreview || ''}\n${r.responsePreview || ''}\n${r.cwd || ''}`.toLowerCase();
-        if (!hay.includes(historySearch.trim().toLowerCase())) return false;
-      }
-      return true;
-    });
-
+    const rows = historyRecords();
     const histTitle = document.getElementById('hist-title');
-    if (histTitle) histTitle.textContent = `调用历史 (${rows.length})`;
+    if (histTitle) histTitle.textContent = `调用记录 (${rows.length})`;
 
-    const listSig = JSON.stringify({
-      count: rows.length,
-      selectedJobId,
-      topUpdated: rows[0]?.updatedAt,
-      historyModel,
-      historySearch,
-    });
+    const listSig = JSON.stringify([rows, state.conversations, manualSelectedJobId, historyScope]);
     if (force || listSig !== lastHistListSig) {
-      lastHistListSig = listSig;
       const listHtml = rows.length === 0
-        ? '<div class="muted">暂无历史记录</div>'
-        : rows.map((h) => `
-          <div class="list-item ${h.jobId === selectedJobId ? 'selected' : ''}" data-hist-id="${esc(h.jobId)}">
-            <div class="row" style="justify-content:space-between;">
-              <span><strong>${esc(h.model || 'default')}</strong> · <span class="muted">${esc(h.reasoningEffort || '')}</span></span>
-              <span class="badge ${h.status === 'completed' ? 'ok' : 'fail'}">${esc(h.status)} · ${fmtDur(h.durationMs)}</span>
-            </div>
-            <div class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(h.promptPreview || '')}</div>
-          </div>
-        `).join('');
-      patchSlotHtml(document.getElementById('hist-list-slot'), listHtml, () => {
-        for (const el of document.querySelectorAll('#hist-list-slot [data-hist-id]')) {
-          el.addEventListener('click', () => {
-            void selectJob(el.getAttribute('data-hist-id'));
-          });
-        }
-      });
+        ? '<div class="muted">暂无符合条件的调用记录</div>'
+        : historyScope === 'grouped' ? renderHistoryGroups(rows) : rows.map(renderHistoryCard).join('');
+      if (patchSlotHtml(document.getElementById('hist-list-slot'), listHtml)) lastHistListSig = listSig;
     }
 
-    const inspSig = JSON.stringify({
-      jobId: selectedJob?.jobId,
-      updatedAt: selectedJob?.updatedAt,
-      replyLen: (selectedJob?.responseText || selectedJob?.liveText || '').length,
-      stepCount: (selectedJob?.steps || []).length,
-    });
-    if (force || inspSig !== lastInspectorSig) {
-      lastInspectorSig = inspSig;
-      patchSlotHtml(
-        document.getElementById('hist-inspector-slot'),
-        renderJobInspectorHtml(selectedJob),
-        () => bindInspectorEvents(selectedJob)
-      );
-    }
+    const selected = rows.find((r) => r.jobId === manualSelectedJobId);
+    renderInspector('hist-inspector-slot', selected, force, '选择上方的一条调用记录可查看完整详情。');
     return;
   }
 
@@ -1288,14 +1377,10 @@ function renderActiveTab(force = false) {
         files.push(f);
       }
       showToast('已提交给 Codex，正在切换到实时监控...');
-      activeTab = 'monitor';
-      for (const b of document.querySelectorAll('.tab-btn')) {
-        b.classList.toggle('active', b.getAttribute('data-tab') === activeTab);
-      }
-      lastDynamicSig = '';
-      renderActiveTab(true);
+      manualSelectedJobId = null;
+      switchTab('monitor');
       try {
-        const res = await api('/api/run', {
+        await api('/api/run', {
           method: 'POST',
           body: {
             prompt: quickDraft.prompt,
@@ -1306,7 +1391,6 @@ function renderActiveTab(force = false) {
             waitSec: 15,
           },
         });
-        if (res?.jobId) selectedJobId = res.jobId;
         await pollState(true);
       } catch (err) {
         showToast(`启动失败: ${err.message}`);
@@ -1458,34 +1542,31 @@ function renderActiveTab(force = false) {
   }
 }
 
-async function selectJob(jobId) {
+function selectJob(jobId) {
   if (!jobId) return;
-  selectedJobId = jobId;
-  try {
-    const res = await api(`/api/job?id=${encodeURIComponent(jobId)}`);
-    if (res?.job) selectedJob = res.job;
-  } catch {}
+  manualSelectedJobId = jobId;
   renderActiveTab(true);
 }
 
 async function pollState(forceRender = false) {
+  if (currentPoll && !forceRender) return;
+  const poll = Symbol();
+  currentPoll = poll;
   try {
-    const qs = CONV_ID ? `?limit=60&conversationId=${encodeURIComponent(CONV_ID)}` : '?limit=60';
-    const next = await api(`/api/state${qs}`);
+    const qs = new URLSearchParams({ limit: '120' });
+    if (CONV_ID) qs.set('conversationId', CONV_ID);
+    if (cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
+    const next = await api(`/api/state?${qs}`);
+    if (currentPoll !== poll) return;
     state = next;
     applyTheme();
     updateAccessBanner();
     updateTopSub();
-    if (!selectedJobId) {
-      selectedJobId = state.activeJobs?.[0]?.jobId || state.history?.[0]?.jobId || null;
-    }
-    if (selectedJobId && (state.activeJobs?.some((j) => j.jobId === selectedJobId) || selectedJob?.jobId !== selectedJobId)) {
-      const detail = await api(`/api/job?id=${encodeURIComponent(selectedJobId)}`).catch(() => null);
-      if (detail?.job) selectedJob = detail.job;
-    }
     renderActiveTab(forceRender);
   } catch {
     // ignore transient poll errors
+  } finally {
+    if (currentPoll === poll) currentPoll = null;
   }
 }
 

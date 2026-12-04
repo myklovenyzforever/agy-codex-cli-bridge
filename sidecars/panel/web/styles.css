@@ -352,6 +352,33 @@ textarea { min-height: 92px; resize: vertical; }
   background: var(--cb-accent-soft);
 }
 
+#mon-active-slot, #hist-list-slot, .conv-group-body, .hist-filters {
+  display: grid; gap: 7px; min-width: 0;
+}
+.background-jobs {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 10px; border: 1px solid var(--cb-border-soft); border-radius: 8px;
+  background: var(--cb-surface-2); color: var(--cb-muted); font-size: 12px;
+}
+.background-jobs .btn { padding: 3px 8px; }
+.hist-filters { grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); }
+#hist-list-slot { max-height: 360px; overflow-y: auto; }
+.conv-group {
+  min-width: 0; border: 1px solid var(--cb-border); border-radius: 8px;
+  background: var(--cb-surface); color: var(--cb-text);
+}
+.conv-group-head {
+  padding: 7px 10px; border-radius: inherit; background: var(--cb-surface-2);
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.conv-group-head > * { margin-inline-end: 6px; }
+.conv-group-head:hover { background: var(--cb-chip-hover); }
+.conv-group-head:focus-visible, .list-item:focus-visible {
+  outline: 2px solid var(--cb-accent); outline-offset: -2px;
+}
+.conv-group-body { padding: 7px; border-top: 1px solid var(--cb-border-soft); }
+button.list-item { min-width: 0; text-align: start; color: var(--cb-text); font: inherit; }
+
 .toast {
   position: fixed; right: 16px; bottom: 16px; padding: 9px 15px; border-radius: 10px;
   background: var(--cb-surface); border: 1.5px solid var(--cb-accent); color: var(--cb-text);
