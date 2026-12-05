@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -10,7 +10,7 @@ import { CdpCapsuleInjector } from '../lib/cdp-injector.mjs';
 import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file-tools.mjs';
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
-import { getBridgePaths, PLUGIN_ROOT } from '../lib/paths.mjs';
+import { getBridgePaths, getConversationStoragePaths, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { BridgeStore } from '../lib/store.mjs';
 
 function withTempDir(fn) {
@@ -25,6 +25,11 @@ function withTempDir(fn) {
       }
     });
 }
+
+const configA = { enabled: true, model: 'gpt-6.2-astra', reasoningEffort: 'max', sandbox: 'read-only', uiLockOverride: true };
+const configB = { enabled: false, model: 'gpt-6.2-sol', reasoningEffort: 'low', sandbox: 'danger-full-access', uiLockOverride: false };
+const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
+const readRows = (file) => readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
 
 test('large file slice reader handles >100k lines and UTF-16LE without overflow', async () => {
   await withTempDir(async (dir) => {
@@ -131,7 +136,7 @@ test('BridgeStore persists settings, unlimited maxRuntimeSec, bounded live delta
   });
 });
 
-test('panel events and later workspace metadata dynamically categorize legacy records', async (t) => {
+test('panel events promote unassigned history and keep archived ownership stable as live workspace matches change', async (t) => {
   await withTempDir(async (dir) => {
     const paths = getBridgePaths(dir);
     const events = join(dir, 'panel', 'events');
@@ -152,13 +157,21 @@ test('panel events and later workspace metadata dynamically categorize legacy re
     const old = { jobId: 'legacy', status: 'completed', cwd };
     const oldFile = join(paths.jobsDir, 'legacy.json');
     writeFileSync(oldFile, JSON.stringify(old));
-    writeFileSync(paths.historyIndexFile, JSON.stringify(old) + '\n');
+    const late = { jobId: 'late', cwd: join(dir, 'late-workspace'), status: 'completed' };
+    writeFileSync(paths.historyIndexFile, [late, old].map((row) => JSON.stringify(row)).join('\n'));
 
     const store = new BridgeStore(dir);
     assert.equal(store.getConversationMeta('root').workspaceName, basename(workspace));
     assert.equal(store.getConversationMeta('root').workspacePath, workspace);
     assert.equal(store.getConversationMeta('child-agent'), null);
-    assert.equal(store.listHistory()[0].conversationId, 'root');
+    assert.equal(store.listConversationHistory('root')[0].conversationId, 'root');
+    assert.deepEqual(store.listConversationHistory('__unassigned__').map((j) => j.jobId), ['late']);
+    store.upsertConversationMeta('late-owner', { workspacePath: late.cwd });
+    assert.deepEqual(store.listConversationHistory('late-owner').map((j) => j.jobId), ['late']);
+    assert.deepEqual(store.listConversationHistory('__unassigned__'), []);
+    store.upsertConversationMeta('late-owner', { title: 'Late title' });
+    assert.equal(store.listConversationHistory('late-owner')[0].conversationTitle, 'Late title');
+    assert.equal(store.listHistory().find((r) => r.jobId === 'late').conversationTitle, 'Late title');
     store.createJob({ jobId: 'live', cwd });
     assert.equal(store.listActiveJobs()[0].conversationId, 'root');
 
@@ -166,24 +179,26 @@ test('panel events and later workspace metadata dynamically categorize legacy re
     now += 4999;
     assert.equal(store.getConversationMeta('nested'), null);
     now += 1;
-    assert.equal(store.getJob('legacy').conversationId, 'nested');
+    assert.equal(store.getJob('live').conversationId, 'nested');
     const meta = store.upsertConversationMeta('nested', { title: 'Module review' });
-    utimesSync(paths.conversationsFile, 1, 1);
-    const mtime = statSync(paths.conversationsFile).mtimeMs;
+    const stateFile = getConversationStoragePaths(dir, 'nested').stateFile;
+    utimesSync(stateFile, 1, 1);
+    const mtime = statSync(stateFile).mtimeMs;
     now += 1000;
     assert.deepEqual(store.upsertConversationMeta('nested', { title: ' Module review ', workspaceName: '' }), meta);
-    assert.equal(statSync(paths.conversationsFile).mtimeMs, mtime);
+    assert.equal(statSync(stateFile).mtimeMs, mtime);
     assert.equal(store.listActiveJobs()[0].conversationTitle, 'Module review');
 
     store.upsertConversationMeta('deeper', { workspacePath: join(cwd, 'lib') });
-    assert.equal(store.getJob('legacy').conversationId, 'deeper');
+    assert.equal(store.getJob('live').conversationId, 'deeper');
     store.upsertConversationMeta('exact', { title: 'Exact', workspacePath: cwd });
-    assert.equal(store.getJob('legacy').conversationId, 'exact');
-    assert.equal(store.listHistory()[0].conversationTitle, 'Exact');
+    assert.equal(store.getJob('live').conversationId, 'exact');
+    assert.equal(store.listActiveJobs()[0].conversationTitle, 'Exact');
     now += 1;
     store.upsertConversationMeta('recent', { workspacePath: cwd });
-    assert.equal(store.getJob('legacy').conversationId, 'recent');
-    assert.deepEqual(JSON.parse(readFileSync(oldFile, 'utf8')), old);
+    assert.equal(store.getJob('live').conversationId, 'recent');
+    assert.equal(store.getJob('legacy').conversationId, 'root');
+    assert.equal(JSON.parse(readFileSync(oldFile, 'utf8')).conversationId, 'root');
     store.createJob({ jobId: 'sibling', cwd: workspace + '-archive' });
     assert.equal(store.getJob('sibling').conversationId, null);
     store.createJob({ jobId: 'explicit', cwd, conversationId: 'nested' });
@@ -193,7 +208,132 @@ test('panel events and later workspace metadata dynamically categorize legacy re
   });
 });
 
-test('conversation registry keeps the 300 most recently updated entries on disk and reload', async () => {
+test('v2 migration seeds enabled conversations, deduplicates history and reconciles interrupted jobs once', async () => {
+  await withTempDir(async (dir) => {
+    const paths = getBridgePaths(dir);
+    const workA = join(dir, 'project-a');
+    writeFileSync(paths.settingsFile, JSON.stringify({
+      settingsVersion: 2, model: configA.model, reasoningEffort: configA.reasoningEffort, sandbox: configA.sandbox,
+      uiLockOverride: false, codexEnabled: true, idleTimeoutSec: 300, maxRuntimeSec: 1800,
+      conversationPermissions: { convA: { enabled: true, updatedAt: 40 }, convB: false, 'switch-only': true },
+    }));
+    writeFileSync(paths.conversationsFile, JSON.stringify({
+      convA: { conversationId: 'convA', workspacePath: workA, title: 'Alpha', updatedAt: 30 },
+      convB: { conversationId: 'convB', workspacePath: join(dir, 'project-b'), title: 'Beta' },
+      untouched: { conversationId: 'untouched', title: 'Untouched' },
+    }));
+    mkdirSync(paths.jobsDir);
+    const pinned = { jobId: 'pinned', status: 'completed', conversationId: 'convB', cwd: workA };
+    writeFileSync(join(paths.jobsDir, 'pinned.json'), JSON.stringify(pinned));
+    writeFileSync(join(paths.jobsDir, 'orphan.json'), JSON.stringify({ jobId: 'orphan', status: 'running', cwd: workA }));
+    writeFileSync(paths.historyIndexFile, [
+      JSON.stringify({ jobId: 'inferred', cwd: workA, status: 'completed' }),
+      '{truncated', JSON.stringify({ jobId: 'pinned', cwd: workA }),
+      JSON.stringify({ jobId: 'inferred', cwd: workA, status: 'failed', responsePreview: 'final retry' }),
+      JSON.stringify({ jobId: 'unknown', status: 'completed' }),
+    ].join('\n'));
+
+    const store = new BridgeStore(dir);
+    const a = store.getConversationState('convA');
+    assert.deepEqual([a.enabled, a.model, a.reasoningEffort, a.sandbox, a.uiLockOverride],
+      [true, configA.model, configA.reasoningEffort, configA.sandbox, null]);
+    assert.equal(a.updatedAt, 40);
+    assert.equal(a.title, 'Alpha');
+    assert.equal(a.workspaceName, 'project-a');
+    assert.equal(store.getConversationState('switch-only').model, configA.model);
+    const b = store.getConversationState('convB');
+    assert.deepEqual([b.enabled, b.model, b.reasoningEffort, b.sandbox], [false, null, null, null]);
+    assert.equal(store.getConversationState('untouched').enabled, null);
+    const settings = readJson(paths.settingsFile);
+    assert.equal(settings.settingsVersion, 3);
+    assert.equal(settings.conversationPermissions, undefined);
+    assert.equal(settings.defaultCodexEnabled, false);
+    assert.equal(settings.defaultUiLockOverride, false);
+    assert.equal(settings.defaultModel, configA.model);
+    assert.equal(settings.defaultReasoningEffort, configA.reasoningEffort);
+    assert.equal(settings.defaultSandbox, configA.sandbox);
+    assert.equal(settings.idleTimeoutSec, 300);
+    assert.equal(settings.maxRuntimeSec, 1800);
+    assert.deepEqual(store.listConversationHistory('convA').map((r) => [r.jobId, r.status]), [['orphan', 'interrupted'], ['inferred', 'failed']]);
+    assert.equal(readJson(join(paths.jobsDir, 'orphan.json')).conversationId, 'convA');
+    assert.deepEqual(store.listConversationHistory('convB').map((r) => r.jobId), ['pinned']);
+    assert.deepEqual(readRows(getConversationStoragePaths(dir, null).historyFile).map((r) => r.jobId), ['unknown']);
+    store.updateConversationState('convA', { model: null, enabled: false });
+    store.clearHistory({ conversationId: 'convB' });
+    const reloaded = new BridgeStore(dir);
+    assert.equal(reloaded.getConversationState('convA').model, null);
+    assert.equal(reloaded.getConversationState('convA').enabled, false);
+    assert.deepEqual(reloaded.listConversationHistory('convB'), []);
+    assert.equal(reloaded.listHistory().length, 3);
+  });
+});
+
+test('conversation paths preserve ordinary IDs and isolate unsafe, reserved and case-colliding IDs', async () => {
+  await withTempDir(async (dir) => {
+    const store = new BridgeStore(dir);
+    const uuid = '2ebc2488-66a1-4273-a666-18835a778ab2';
+    assert.equal(sanitizeConversationDirName(uuid), uuid);
+    assert.equal(sanitizeConversationDirName(null), '__unassigned__');
+    assert.equal(sanitizeConversationDirName(''), '__unassigned__');
+    assert.equal(sanitizeConversationDirName('__unassigned__'), '__unassigned__');
+    const ids = [uuid, '../up', 'a/b', 'a_b', 'nul', 'trailing.', 'Case', 'case', '__UNASSIGNED__', '__proto__'];
+    for (const cid of ids) store.upsertConversationMeta(cid, { title: cid });
+    for (const cid of ids) {
+      const paths = getConversationStoragePaths(dir, cid);
+      assert.equal(dirname(paths.dir), store.paths.conversationsDir);
+      assert.equal(readJson(paths.stateFile).conversationId, cid);
+    }
+    assert.equal(store.getConversationState('case').title, 'case');
+  });
+});
+
+test('boot replays staged final results across either side of the history write', async () => {
+  await withTempDir(async (dir) => {
+    const store = new BridgeStore(dir);
+    for (const jobId of ['before-index', 'after-index']) {
+      const running = store.createJob({ jobId, conversationId: 'convA', prompt: 'original prompt' });
+      const final = { ...running, status: 'completed', phase: 'completed', finishedAt: new Date().toISOString(), responseText: 'full result' };
+      writeFileSync(join(store.paths.jobsDir, jobId + '.json.pending'), JSON.stringify(final));
+    }
+    const history = getConversationStoragePaths(dir, 'convA').historyFile;
+    writeFileSync(history, JSON.stringify({ jobId: 'after-index', conversationId: 'convA', status: 'completed' }) + '\n');
+    const restored = new BridgeStore(dir);
+    const rows = restored.listConversationHistory('convA');
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(row.status, 'completed');
+      assert.equal(row.responsePreview, 'full result');
+      assert.equal(restored.getJob(row.jobId).responseText, 'full result');
+      assert.equal(existsSync(join(store.paths.jobsDir, row.jobId + '.json.pending')), false);
+    }
+  });
+});
+
+test('history caps are per conversation and filters run before limits', async () => {
+  await withTempDir(async (dir) => {
+    const paths = getBridgePaths(dir);
+    const rows = Array.from({ length: 205 }, (_, i) => ({
+      jobId: 'a-' + i, conversationId: 'convA', createdAt: new Date(1000 + i).toISOString(),
+      model: i === 5 ? 'rare' : 'common', promptPreview: 'prompt-' + i,
+    }));
+    rows.push({ jobId: 'b', conversationId: 'convB', createdAt: new Date(2000).toISOString() });
+    writeFileSync(paths.historyIndexFile, rows.map((r) => JSON.stringify(r)).join('\n'));
+    const store = new BridgeStore(dir);
+    assert.equal(readRows(getConversationStoragePaths(dir, 'convA').historyFile).length, 200);
+    assert.deepEqual(store.listHistory({ limit: 2 }).map((r) => r.jobId), ['b', 'a-204']);
+    assert.deepEqual(store.listConversationHistory('convA', { limit: 1, search: 'prompt-5', model: 'rare' }).map((r) => r.jobId), ['a-5']);
+    const [g] = store.listConversationGroups({ limitPerConv: 1, model: 'common' });
+    assert.equal(g.historyCount, 199);
+    assert.equal(g.history.length, 1);
+    store.createJob({ jobId: 'last', conversationId: 'convA' });
+    store.finishJob('last', { status: 'completed' });
+    assert.equal(readRows(getConversationStoragePaths(dir, 'convA').historyFile).length, 200);
+    assert.equal(store.listConversationHistory('convA')[0].jobId, 'last');
+    assert.equal(store.listConversationHistory('convB')[0].jobId, 'b');
+  });
+});
+
+test('conversation registry caches the latest 300 states and preserves older conversations on disk', async () => {
   await withTempDir(async (dir) => {
     const { conversationsFile } = getBridgePaths(dir);
     const seed = Array.from({ length: 301 }, (_, updatedAt) => {
@@ -202,14 +342,166 @@ test('conversation registry keeps the 300 most recently updated entries on disk 
     });
     writeFileSync(conversationsFile, JSON.stringify(Object.fromEntries(seed)));
     const store = new BridgeStore(dir);
-    assert.equal(store.getConversationMeta('conv-0'), null);
+    assert.equal(store.getAllConversationStates()['conv-0'], undefined);
+    assert.equal(store.getConversationState('conv-0').title, 'Saved');
     store.upsertConversationMeta('conv-1', { title: 'Renamed' });
     store.upsertConversationMeta('new', { title: 'New' });
-    assert.equal(store.getConversationMeta('conv-2'), null);
+    assert.equal(store.getAllConversationStates()['conv-2'], undefined);
     assert.equal(store.getConversationMeta('conv-1').title, 'Renamed');
-    const persisted = JSON.parse(readFileSync(conversationsFile, 'utf8'));
-    assert.equal(Object.keys(persisted).length, 300);
-    assert.deepEqual(new BridgeStore(dir).getConversations(), persisted);
+    const cached = store.getAllConversationStates();
+    assert.equal(Object.keys(cached).length, 300);
+    assert.deepEqual(new BridgeStore(dir).getAllConversationStates(), cached);
+    assert.ok(existsSync(getConversationStoragePaths(dir, 'conv-2').stateFile));
+  });
+});
+
+test('scoped settings and access persist independently, inherit defaults, and sync only on request', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    hub._modelsCache = [];
+    hub._configDefaults = { model: 'config-model', model_reasoning_effort: 'high' };
+    const writes = [];
+    t.mock.method(hub.client, 'writeConfigEdits', async (edits) => writes.push(Object.fromEntries(edits.map((e) => [e.keyPath, e.value]))));
+    const server = new HttpBridgeServer({ hub });
+    const post = (route, body) => server.dispatchApi('POST', '/api/' + route, {}, body);
+    try {
+      assert.equal(hub.getConversationAccess().scope, 'default');
+      assert.equal(hub.store.getSettings().syncToConfigToml, false);
+      await post('settings', { settings: { defaultModel: 'default-model', defaultReasoningEffort: 'medium' } });
+      await post('settings', { settings: { syncToConfigToml: true } });
+      const globalFile = hub.store.paths.settingsFile;
+      const initial = readFileSync(globalFile, 'utf8');
+      const a = await post('settings', { conversationId: 'convA', conversationState: { ...configA, title: 'Alpha' } });
+      await post('settings', { conversationId: 'convB', settings: { ...configB, title: 'Beta' } });
+      const b = await post('access', { conversationId: 'convB', enabled: false });
+      assert.deepEqual(b.conversationState.enabled, false);
+      assert.equal(b.conversationStates.convA.enabled, true);
+      assert.equal(b.conversationStates.convB.enabled, false);
+      assert.equal(a.conversationState.effectiveDefaults.model, configA.model);
+      assert.equal(b.conversationStates.convB.effectiveReasoningEffort, configB.reasoningEffort);
+      assert.equal(b.conversationStates.convB.effectiveSandbox, configB.sandbox);
+      const reload = new BridgeStore(dir);
+      for (const [cid, config] of [['convA', configA], ['convB', configB]]) {
+        const saved = readJson(join(dir, 'conversations', cid, 'state.json'));
+        assert.deepEqual(reload.getConversationState(cid), saved);
+        for (const [key, value] of Object.entries(config)) assert.equal(saved[key], value);
+        assert.equal(saved.conversationId, cid);
+        assert.ok(Number.isFinite(saved.createdAt) && saved.updatedAt >= saved.createdAt);
+      }
+      assert.equal(readFileSync(globalFile, 'utf8'), initial);
+      assert.deepEqual(writes, []);
+      assert.equal(hub.getConversationAccess('untouched').scope, 'conversation_default');
+      assert.equal(hub.getConversationAccess('untouched').enabled, false);
+      assert.equal(hub.resolveEffectiveParams({ conversationId: 'untouched' }).model, 'default-model');
+      const locked = hub.resolveEffectiveParams({ conversationId: 'convA', ...configB });
+      assert.deepEqual([locked.model, locked.reasoningEffort, locked.sandbox], [configA.model, configA.reasoningEffort, configA.sandbox]);
+      const unlocked = hub.resolveEffectiveParams({ conversationId: 'convB', ...configA });
+      assert.equal(unlocked.model, configA.model);
+      assert.equal(unlocked.sandbox, configA.sandbox);
+      assert.equal(hub.resolveEffectiveParams({ conversationId: 'convA', model: configB.model, forceModel: true }).model, configB.model);
+
+      await post('sync-config', { conversationId: 'convB' });
+      assert.deepEqual(writes, [{ model: configB.model, model_reasoning_effort: configB.reasoningEffort }]);
+      await post('settings', { settings: { syncToConfigToml: false } });
+      await post('settings', { conversationId: 'convA', conversationState: {}, setAsDefault: true });
+      const defaults = hub.store.getSettings();
+      assert.equal(defaults.model, defaults.defaultModel);
+      assert.equal(defaults.defaultModel, configA.model);
+      assert.equal(defaults.defaultSandbox, configA.sandbox);
+      assert.equal(defaults.defaultReasoningEffort, configA.reasoningEffort);
+      assert.equal(defaults.defaultUiLockOverride, true);
+      assert.equal(defaults.defaultCodexEnabled, false);
+      assert.equal(hub.resolveEffectiveParams({ conversationId: 'convB' }).model, configB.model);
+      await post('settings', { conversationId: 'convA', conversationState: {}, syncNow: true });
+      assert.deepEqual(writes[1], { model: configA.model, model_reasoning_effort: configA.reasoningEffort });
+      await post('settings', { settings: { defaultModel: null, defaultReasoningEffort: null, defaultCodexEnabled: true } });
+      const inherit = await post('settings', { conversationId: 'convB', conversationState: { model: null, reasoningEffort: null } });
+      assert.equal(inherit.conversationState.model, null);
+      assert.equal(inherit.effectiveDefaults.model, hub._configDefaults.model);
+      assert.equal(inherit.effectiveDefaults.reasoningEffort, hub._configDefaults.model_reasoning_effort);
+      assert.equal(inherit.codexAccess.enabled, false);
+      assert.equal(hub.getConversationAccess('untouched').enabled, true);
+      await post('settings', { settings: { model: 'new-default', syncToConfigToml: true } });
+      assert.deepEqual(writes[2], { model: 'new-default' });
+      assert.equal(writes.length, 3);
+      await assert.rejects(post('settings', { conversationState: { model: 'missing-id' } }), { statusCode: 400 });
+      assert.equal(hub.store.getSettings().defaultModel, 'new-default');
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('job execution, last thread, terminal history and clear all use the owning conversation', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    hub._modelsCache = [];
+    t.mock.method(hub.client, 'ensureStarted', async () => {});
+    const threads = new Map();
+    t.mock.method(hub.client, 'startThread', async (opts) => {
+      const id = 'thread-' + opts.model;
+      threads.set(id, opts);
+      return { thread: { id } };
+    });
+    const turns = new Map();
+    t.mock.method(hub.client, 'startTurn', async (opts) => {
+      turns.set(opts.threadId, opts);
+      const turn = { id: 'turn-' + opts.threadId, status: 'completed' };
+      hub.client.emit('notification', { method: 'turn/completed', params: { threadId: opts.threadId, turn } });
+      return { turn };
+    });
+    const api = new HttpBridgeServer({ hub });
+    const { store } = hub;
+    try {
+      await hub.updateConversationState('convA', configA);
+      await hub.updateConversationState('convB', configB);
+      await assert.rejects(hub.startAndWaitJob({ conversationId: 'convB', cwd: dir, prompt: 'blocked' }), { statusCode: 403 });
+      hub.setConversationAccess({ conversationId: 'convB', enabled: true });
+      const results = await Promise.all(['convA', 'convB'].map((cid) =>
+        hub.startAndWaitJob({ conversationId: cid, cwd: dir, prompt: 'A task for ' + cid })));
+      for (const [i, [cid, cfg, policy]] of [['convA', configA, 'readOnly'], ['convB', configB, 'dangerFullAccess']].entries()) {
+        const result = results[i];
+        assert.equal(result.status, 'completed');
+        const tid = result.threadId;
+        assert.equal(store.getConversationState(cid).lastThreadId, tid);
+        assert.equal(threads.get(tid).model, cfg.model);
+        assert.equal(threads.get(tid).config.model_reasoning_effort, cfg.reasoningEffort);
+        assert.equal(threads.get(tid).sandbox, cfg.sandbox);
+        assert.equal(turns.get(tid).effort, cfg.reasoningEffort);
+        assert.equal(turns.get(tid).sandboxPolicy.type, policy);
+        const rows = readRows(getConversationStoragePaths(dir, cid).historyFile);
+        assert.deepEqual(rows.map((row) => [row.jobId, row.conversationId]), [[result.jobId, cid]]);
+        assert.equal(readJson(join(store.paths.jobsDir, result.jobId + '.json')).conversationId, cid);
+      }
+      store.createJob({ jobId: 'active-a', conversationId: 'convA', cwd: dir, model: configA.model });
+      const snapshot = await hub.getState({ conversationId: 'convA' });
+      assert.deepEqual(snapshot.conversationHistory.map((r) => r.jobId), [results[0].jobId]);
+      assert.equal(snapshot.history.length, 2);
+      const group = snapshot.conversationGroups.find((g) => g.conversationId === 'convA');
+      assert.deepEqual(group.activeJobs.map((r) => r.jobId), ['active-a']);
+      assert.equal(group.historyCount, 1);
+      assert.equal(group.state.model, configA.model);
+      assert.deepEqual(store.listHistory({ conversationId: 'convA', search: 'convb' }), []);
+      assert.deepEqual(store.listHistory({ model: configB.model }).map((r) => r.jobId), [results[1].jobId]);
+      await assert.rejects(api.dispatchApi('POST', '/api/history/clear', {}, { conversationId: {} }), { statusCode: 400 });
+      assert.equal(store.listHistory().length, 2);
+      await api.dispatchApi('POST', '/api/history/clear', {}, { conversationId: 'convA' });
+      assert.equal(store.getJob(results[0].jobId), null);
+      assert.deepEqual(readRows(getConversationStoragePaths(dir, 'convA').historyFile), []);
+      assert.equal(store.getJob('active-a').status, 'running');
+      assert.equal(store.getJob(results[1].jobId).status, 'completed');
+      assert.equal(store.listHistory({ conversationId: 'convB' })[0].jobId, results[1].jobId);
+      store.finishJob('active-a', { status: 'cancelled' });
+      assert.equal(store.listConversationHistory('convA')[0].status, 'cancelled');
+      await api.dispatchApi('POST', '/api/history/clear', {}, {});
+      assert.deepEqual(store.listHistory(), []);
+      assert.equal(store.getJob(results[1].jobId), null);
+      assert.equal(store.getConversationState('convB').lastThreadId, results[1].threadId);
+    } finally {
+      await hub.shutdown();
+    }
   });
 });
 
@@ -330,8 +622,9 @@ test('passive state polls preserve focus and isolate explicit and cwd-inferred j
       hub.store.finishJob(jobB.jobId, { status: 'failed' });
       const finished = await state({ conversationId: 'conv-a', limit: 2 });
       assert.deepEqual(finished.activeJobs, []);
-      assert.deepEqual(finished.history.map((j) => [j.jobId, j.conversationId, j.conversationTitle]),
-        [[jobB.jobId, 'conv-b', 'Beta'], [jobA.jobId, 'conv-a', 'Alpha']]);
+      assert.ok(finished.history[0].finishedAt >= finished.history[1].finishedAt);
+      assert.deepEqual(finished.history.map((j) => [j.conversationId, j.jobId, j.conversationTitle]).sort(),
+        [['conv-a', jobA.jobId, 'Alpha'], ['conv-b', jobB.jobId, 'Beta']]);
     } finally {
       await srv.stop();
       await hub.shutdown();
@@ -385,44 +678,166 @@ test('CDP chooses a focused conversation, then a visible one, then the primary p
   });
 });
 
-test('capsule timer, permission and failure indicator follow SPA navigation before the next state push', () => {
+test('CDP waits for an in-flight drain and dispatches newly queued switches before the snapshot', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const server = new HttpBridgeServer({ hub });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
+    const queue = [];
+    const snapshots = [];
+    const window = {
+      __AGYCodexBridgeConfig: { rpcQueue: queue },
+      __AGYCodexBridgeOverlay: { version: 'test', updateState: (s) => snapshots.push(s) },
+    };
+    const document = { hasFocus: () => true, visibilityState: 'visible' };
+    injector._sessions.set('one', {
+      wsUrl: 'one', connected: true, close() {},
+      evaluate: async (expr) => ({ result: { value: runInNewContext(expr, { window, document }) } }),
+    });
+    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'one', url: 'https://localhost/c/convA' }]);
+    t.mock.method(injector, '_loadOverlaySource', () => ({ version: 'test', code: '' }));
+    const dispatch = server.dispatchApi.bind(server);
+    let entered, release;
+    const started = new Promise((r) => { entered = r; });
+    const gate = new Promise((r) => { release = r; });
+    t.mock.method(server, 'dispatchApi', async (...args) => {
+      entered();
+      await gate;
+      return dispatch(...args);
+    });
+    const toggle = (cid) => queue.push({ id: cid, method: 'POST', path: '/api/access', body: { conversationId: cid, enabled: true } });
+    try {
+      toggle('convA');
+      const draining = injector._drainRpcQueues();
+      await started;
+      toggle('convB');
+      const syncing = injector.syncNow();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(snapshots.length, 0);
+      release();
+      await Promise.all([draining, syncing]);
+      assert.equal(snapshots.length, 1);
+      assert.equal(snapshots[0].conversationStates.convA.enabled, true);
+      assert.equal(snapshots[0].conversationStates.convB.enabled, true);
+      assert.equal(hub.getConversationAccess().conversationId, 'convA');
+    } finally {
+      release();
+      await injector.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('capsule model, effort, timer and optimistic switch follow SPA navigation before the next state push', async () => {
   const root = { innerHTML: '', get firstChild() { return Boolean(this.innerHTML); } };
-  const shadow = { getElementById: (id) => id === 'root' ? root : null };
+  let clickSwitch, reply;
+  const button = { addEventListener: (name, fn) => { clickSwitch = fn; } };
+  const shadow = { getElementById: (id) => id === 'root' ? root : id === 'cap-switch' ? button : null };
   const host = { style: {}, attachShadow: () => shadow, remove() {} };
   const document = {
     body: { contains: () => true },
-    querySelector: () => null, getElementById: () => null, createElement: () => host,
+    querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: () => host,
   };
   const window = Object.assign(new EventTarget(), {
     location: new URL('https://localhost/c/conv-a'), navigation: new EventTarget(),
   });
   const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'overlay-client.js'), 'utf8');
-  runInNewContext(source, { document, window, setInterval: () => 0, clearInterval() {} });
+  const requests = [];
+  const fetch = async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    return new Promise((r) => { reply = (data) => r({ ok: true, json: async () => data }); });
+  };
+  runInNewContext(source, { document, window, fetch, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0 });
   const capsule = window.__AGYCodexBridgeOverlay;
   const navigate = (pathname) => {
     window.location.pathname = pathname;
     window.navigation.dispatchEvent(new Event('currententrychange'));
   };
   try {
-    capsule.updateState({
-      settings: { uiTheme: 'light', defaultCodexEnabled: true, conversationPermissions: { 'conv-b': { enabled: false } } },
+    const snapshot = {
+      settings: { uiTheme: 'light', defaultCodexEnabled: true, defaultModel: 'fallback', defaultReasoningEffort: 'medium' },
+      conversationStates: {
+        'conv-a': { enabled: true, effectiveModel: configA.model, effectiveReasoningEffort: configA.reasoningEffort },
+        'conv-b': { enabled: false, updatedAt: 1, effectiveModel: configB.model, effectiveReasoningEffort: configB.reasoningEffort },
+      },
       codexAccess: { conversationId: 'conv-a', enabled: true },
+      effectiveDefaults: { model: configA.model, reasoningEffort: configA.reasoningEffort },
       activeJobs: [{ conversationId: 'elsewhere', durationMs: 9000 }, { conversationId: 'conv-a', durationMs: 2000 }],
       history: [{ conversationId: 'conv-failed', status: 'failed', finishedAt: new Date().toISOString() }],
-    });
+    };
+    capsule.updateState(structuredClone(snapshot));
     assert.match(root.innerHTML, /Codex 运行中 2\.0s/);
+    assert.match(root.innerHTML, /● 开[\s\S]*6\.2-astra[\s\S]*>max</);
     navigate('/c/conv-b');
-    assert.match(root.innerHTML, /Codex 已关/);
+    assert.match(root.innerHTML, /○ 关[\s\S]*Codex 已关 · 6\.2-sol[\s\S]*>low</);
     assert.doesNotMatch(root.innerHTML, /Codex 运行中/);
+    clickSwitch({ stopPropagation() {} });
+    assert.match(root.innerHTML, /● 开/);
+    assert.deepEqual(requests[0].body, { conversationId: 'conv-b', enabled: true });
+    capsule.updateState(structuredClone(snapshot));
+    assert.match(root.innerHTML, /● 开/);
+    reply({
+      codexAccess: { conversationId: 'conv-b', enabled: true },
+      conversationStates: { 'conv-b': { ...snapshot.conversationStates['conv-b'], updatedAt: 2, enabled: true } },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(capsule.getState().conversationStates['conv-b'].enabled, true);
+    capsule.updateState(structuredClone(snapshot));
+    assert.match(root.innerHTML, /● 开/);
+    snapshot.activeJobs.push({ conversationId: 'conv-b', durationMs: 7000 });
+    snapshot.conversationStates['conv-b'].updatedAt = 3;
+    capsule.updateState(snapshot);
+    assert.match(root.innerHTML, /○ 关/);
+    assert.match(root.innerHTML, /Codex 运行中 7\.0s · 6\.2-sol/);
+    navigate('/c/conv-a');
+    assert.match(root.innerHTML, /Codex 运行中 2\.0s · 6\.2-astra/);
     navigate('/c/idle');
     assert.doesNotMatch(root.innerHTML, /Codex 已关|dot failed|dot running/);
+    assert.match(root.innerHTML, /fallback[\s\S]*>medium</);
     navigate('/c/conv-failed');
     assert.match(root.innerHTML, /dot failed/);
     navigate('/');
     assert.doesNotMatch(root.innerHTML, /dot running|dot failed|Codex 运行中/);
+    clickSwitch({ stopPropagation() {} });
+    assert.equal(requests.length, 1);
   } finally {
     capsule.dispose();
   }
+});
+
+test('Sidecar starts polling with a pending workspace lookup and picks up a late host conversation ID', async () => {
+  const root = { addEventListener() {} };
+  const document = { documentElement: { setAttribute() {} }, getElementById: (id) => id === 'app' ? root : null };
+  const requests = [];
+  const window = Object.assign(new EventTarget(), {
+    location: new URL('https://localhost/panel/'),
+    sidecar: {
+      conversationId: '',
+      getWorkspaceUris: () => new Promise(() => {}),
+      fetch: async (path) => {
+        const qs = new URL(path, window.location).searchParams;
+        const conversationId = qs.get('conversationId');
+        requests.push(conversationId);
+        return { ok: true, json: async () => ({ conversationId }) };
+      },
+    },
+  });
+  let poll;
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'web', 'app.js'), 'utf8');
+  runInNewContext(source, { document, window, URL, URLSearchParams, setInterval: (cb) => { poll = cb; } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(requests, [null]);
+  window.sidecar.conversationId = ' convA ';
+  poll();
+  await new Promise((r) => setImmediate(r));
+  window.sidecar.conversationId = 'convB';
+  poll();
+  await new Promise((r) => setImmediate(r));
+  window.location.search = '?conversationId=from-query';
+  poll();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
 });
 
 test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to-end', async () => {

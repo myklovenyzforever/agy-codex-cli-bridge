@@ -362,6 +362,8 @@ textarea { min-height: 92px; resize: vertical; }
 }
 .background-jobs .btn { padding: 3px 8px; }
 .hist-filters { grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); }
+.default-controls { grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); }
+.default-controls label { display: grid; gap: 4px; min-width: 0; color: var(--cb-muted); }
 #hist-list-slot { max-height: 360px; overflow-y: auto; }
 .conv-group {
   min-width: 0; border: 1px solid var(--cb-border); border-radius: 8px;
