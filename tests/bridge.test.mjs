@@ -840,6 +840,145 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
 });
 
+test('Sidecar bottom buttons follow growing polls and preserve manual reading positions', async () => {
+  function scrollBox(key, scrollHeight, clientHeight) {
+    let top = 0;
+    return {
+      scrollHeight, clientHeight, scrollLeft: 0,
+      getAttribute: (name) => name === 'data-scroll-key' ? key : null,
+      get scrollTop() { return top; },
+      set scrollTop(value) { top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
+    };
+  }
+
+  const page = scrollBox(null, 300, 300);
+  const fab = new EventTarget();
+  const captured = new Map();
+  const root = {
+    addEventListener(type, handler, options) {
+      if (options === true || options?.capture) captured.set(type, handler);
+    },
+  };
+  const job = { jobId: 'job-live', conversationId: 'conv-live', status: 'running', updatedAt: 0, liveText: 'x'.repeat(100) };
+  let pageHeight = page.clientHeight;
+  let reply, inspectorButton, poll;
+  const inspector = {
+    querySelector: () => null,
+    querySelectorAll: (selector) => selector === '[data-scroll-key]' && reply ? [reply] : [],
+    set innerHTML(html) {
+      const match = html.match(/data-scroll-key="(reply-pre:[^"]+)">([^<]*)<\/div>/);
+      reply = match ? scrollBox(match[1], match[2].length, 100) : null;
+      inspectorButton = html.includes('id="btn-inspector-bottom"') ? new EventTarget() : null;
+      page.scrollHeight = pageHeight;
+    },
+  };
+  const document = {
+    scrollingElement: page, documentElement: { setAttribute() {} },
+    getElementById: (id) => ({
+      app: root, 'tab-content': { getAttribute: () => 'monitor' }, 'mon-inspector-slot': inspector,
+      'btn-scroll-bottom': fab, 'btn-inspector-bottom': inspectorButton,
+    })[id],
+    querySelectorAll: (selector) => selector === '[data-scroll-key^="reply-pre:"]' && reply ? [reply] : [],
+  };
+  const window = Object.assign(new EventTarget(), {
+    location: new URL('https://localhost/panel/?conversationId=conv-live'),
+    sidecar: {
+      fetch: async (path) => ({
+        ok: true, json: async () => path.startsWith('/api/job?') ? { job: { ...job } } : {
+          conversationId: job.conversationId, conversationActiveJobs: [{ ...job }], activeJobs: [{ ...job }],
+        },
+      }),
+    },
+  });
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'web', 'app.js'), 'utf8');
+  runInNewContext(source, { document, window, URL, URLSearchParams, performance, setInterval: (cb) => { poll = cb; } });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const grow = async () => {
+    const oldReply = reply;
+    pageHeight += 240;
+    job.liveText += 'x'.repeat(120);
+    job.updatedAt++;
+    poll();
+    await settle();
+    assert.notEqual(reply, oldReply);
+    assert.equal(reply.scrollHeight, job.liveText.length);
+  };
+  const assertFollowing = () => {
+    assert.equal(page.scrollTop, page.scrollHeight - page.clientHeight);
+    assert.equal(reply.scrollTop, reply.scrollHeight - reply.clientHeight);
+    assert.equal(fab.hidden, true);
+  };
+  await settle();
+  assert.match(root.innerHTML, /<button[^>]+id="btn-scroll-bottom"[^>]+hidden[^>]+aria-label="一键下滑到底"/);
+  assert.equal(fab.hidden, true);
+
+  page.scrollHeight += 64;
+  window.dispatchEvent(new Event('resize'));
+  assert.equal(fab.hidden, true);
+  page.scrollHeight++;
+  window.dispatchEvent(new Event('resize'));
+  assert.equal(fab.hidden, false);
+  page.scrollHeight = page.clientHeight;
+  reply.scrollHeight += 48;
+  captured.get('toggle')({ target: {} });
+  assert.equal(fab.hidden, true);
+  reply.scrollHeight++;
+  captured.get('toggle')({ target: {} });
+  assert.equal(fab.hidden, false);
+  reply.clientHeight = 0;
+  window.dispatchEvent(new Event('resize'));
+  assert.equal(fab.hidden, true);
+  reply.clientHeight = 100;
+
+  await grow();
+  assert.equal(page.scrollTop, 0);
+  assert.equal(reply.scrollTop, 0);
+  assert.equal(fab.hidden, false);
+  fab.dispatchEvent(new Event('click'));
+  assertFollowing();
+  // Layout may grow before the browser delivers the scroll events queued by the click.
+  page.scrollHeight += 90;
+  window.dispatchEvent(new Event('scroll'));
+  captured.get('scroll')({ target: reply });
+  await grow();
+  assertFollowing();
+
+  reply.scrollTop = 35;
+  reply.scrollLeft = 9;
+  captured.get('scroll')({ target: reply });
+  assert.equal(fab.hidden, false);
+  await grow();
+  assert.equal(reply.scrollTop, 35);
+  assert.equal(reply.scrollLeft, 9);
+  assert.equal(page.scrollTop, page.scrollHeight - page.clientHeight);
+
+  page.scrollTop = 73;
+  window.dispatchEvent(new Event('scroll'));
+  await grow();
+  assert.equal(page.scrollTop, 73);
+  assert.equal(reply.scrollTop, 35);
+  assert.equal(fab.hidden, false);
+
+  inspectorButton.dispatchEvent(new Event('click'));
+  assertFollowing();
+  await grow();
+  assertFollowing();
+
+  // A poll can also beat the native events for a genuine upward scroll.
+  page.scrollTop = 73;
+  reply.scrollTop = 41;
+  await grow();
+  assert.equal(page.scrollTop, 73);
+  assert.equal(reply.scrollTop, 41);
+  window.dispatchEvent(new Event('scroll'));
+  assert.equal(fab.hidden, false);
+  page.scrollTop = page.scrollHeight - page.clientHeight - 36;
+  window.dispatchEvent(new Event('scroll'));
+  page.scrollHeight += 90;
+  await grow();
+  assertFollowing();
+});
+
 test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to-end', async () => {
   await withTempDir(async (dataDir) => {
     const sampleFile = join(dataDir, 'sample.txt');
