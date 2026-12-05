@@ -28,15 +28,10 @@
 
   let state = carryState || {
     settings: {
-      model: null,
-      reasoningEffort: null,
-      sandbox: 'workspace-write',
-      uiLockOverride: true,
-      syncToConfigToml: false,
       capsuleDockMode: 'dual',
-      codexEnabled: false,
       defaultCodexEnabled: false,
     },
+    conversationStates: {},
     codexAccess: { enabled: false, conversationId: null },
     effectiveDefaults: { model: null, reasoningEffort: null, sandbox: 'workspace-write' },
     models: [],
@@ -49,6 +44,8 @@
   let lastRenderSig = '';
   let openingSidebar = false;
   let currentTheme = 'dark';
+  const pendingAccess = new Map();
+  const acknowledgedAccess = new Map();
 
   function esc(str) {
     return String(str ?? '')
@@ -61,7 +58,7 @@
   function getCurrentConversationId() {
     let pathname;
     try { pathname = window.location.pathname; } catch {}
-    if (!pathname) return state?.codexAccess?.conversationId || null;
+    if (!pathname) return null;
     const m = pathname.match(/\/c\/([^/?#]+)/i);
     try {
       return m ? decodeURIComponent(m[1]) : null;
@@ -70,11 +67,20 @@
     }
   }
 
+  function getConvSummary(cid) {
+    return cid && Object.hasOwn(state.conversationStates || {}, cid) ? state.conversationStates[cid] : null;
+  }
+
   function isConversationEnabled(cid) {
-    if (cid && state?.codexAccess?.conversationId && state.codexAccess.conversationId !== cid) {
-      return Boolean(state.settings?.conversationPermissions?.[cid]?.enabled ?? state.settings?.defaultCodexEnabled ?? false);
-    }
-    return Boolean(state?.codexAccess?.enabled);
+    const conv = getConvSummary(cid);
+    if (conv) return Boolean(conv.enabled);
+    if (cid && state.codexAccess?.conversationId === cid) return Boolean(state.codexAccess.enabled);
+    return Boolean(state.settings?.defaultCodexEnabled);
+  }
+
+  function displayAccess(cid, enabled) {
+    state.conversationStates = { ...state.conversationStates, [cid]: { ...getConvSummary(cid), conversationId: cid, enabled } };
+    if (state.codexAccess?.conversationId === cid) state.codexAccess = { ...state.codexAccess, enabled };
   }
 
   async function openRightSidebar() {
@@ -383,17 +389,36 @@
 
   async function toggleCodexAccess() {
     const cid = getCurrentConversationId();
+    if (!cid) return openRightSidebar();
+    if (pendingAccess.has(cid)) return;
     const nextEnabled = !isConversationEnabled(cid);
+    pendingAccess.set(cid, nextEnabled);
+    if (state.codexAccess?.conversationId !== cid) state.effectiveDefaults = {};
+    state.codexAccess = { conversationId: cid, enabled: nextEnabled, scope: 'conversation' };
+    displayAccess(cid, nextEnabled);
+    renderCapsule();
     try {
       const res = await apiCall('/api/access', {
         method: 'POST',
-        body: { conversationId: cid || undefined, enabled: nextEnabled },
+        body: { conversationId: cid, enabled: nextEnabled },
       });
       if (res?.settings) state.settings = res.settings;
-      if (res?.codexAccess) state.codexAccess = res.codexAccess;
-      else state.codexAccess = { ...(state.codexAccess || {}), enabled: nextEnabled, conversationId: cid };
-    } catch {}
-    renderCapsule();
+      const summary = res?.conversationStates?.[cid];
+      if (summary) {
+        state.conversationStates[cid] = summary;
+        if (Number.isFinite(summary.updatedAt)) acknowledgedAccess.set(cid, summary);
+      }
+      displayAccess(cid, res?.codexAccess?.enabled ?? nextEnabled);
+      if (state.codexAccess.conversationId === cid && res?.codexAccess) {
+        state.codexAccess = res.codexAccess;
+        if (res.effectiveDefaults) state.effectiveDefaults = res.effectiveDefaults;
+      }
+    } catch {
+      displayAccess(cid, !nextEnabled);
+    } finally {
+      pendingAccess.delete(cid);
+      renderCapsule();
+    }
   }
 
   function quotaWinLabel(win, short = false, fallback = '主窗口') {
@@ -415,9 +440,10 @@
     const isOn = isConversationEnabled(cid);
     const active = cid ? (state.activeJobs || []).find((j) => j.conversationId === cid) || null : null;
     const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
-    const eff = state.effectiveDefaults || {};
-    const mName = shortModel(active?.model || eff.model || state.configDefaults?.model || 'auto');
-    const effort = active?.reasoningEffort || eff.reasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
+    const conv = getConvSummary(cid);
+    const eff = cid && state.codexAccess?.conversationId === cid ? state.effectiveDefaults : null;
+    const mName = shortModel(active?.model || conv?.effectiveModel || eff?.model || state.settings?.defaultModel || state.configDefaults?.model || 'auto');
+    const effort = active?.reasoningEffort || conv?.effectiveReasoningEffort || eff?.reasoningEffort || state.settings?.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
     const qPri = state.quota?.primary;
     const qSec = state.quota?.secondary;
     const qBadgeWin = qPri?.remainingPercent != null ? qPri : (qSec?.remainingPercent != null ? qSec : null);
@@ -426,22 +452,23 @@
       : '';
 
     let dotCls = isOn ? 'dot' : 'dot failed';
-    let label = isOn ? `Codex · ${mName}` : `Codex 已关`;
+    let label = isOn ? `Codex · ${mName}` : `Codex 已关 · ${mName}`;
     if (active) {
       dotCls = 'dot running';
-      label = `Codex 运行中 ${fmtDur(active.durationMs)}`;
+      label = `Codex 运行中 ${fmtDur(active.durationMs)} · ${mName}`;
     } else if (isOn && latestHist?.status === 'failed' && Date.now() - Date.parse(latestHist.finishedAt || 0) < 30000) {
       dotCls = 'dot failed';
     }
 
-    const sig = `${cid}|${themeCls}|${isOn ? '1' : '0'}|${dotCls}|${label}|${effort}|${qText}`;
+    const pending = pendingAccess.has(cid);
+    const sig = `${cid}|${themeCls}|${isOn}|${pending}|${dotCls}|${label}|${effort}|${qText}`;
     if (sig === lastRenderSig && capsuleRoot.firstChild) return;
     lastRenderSig = sig;
 
     capsuleRoot.innerHTML = `
       <div class="${themeCls}">
         <div class="pill-wrap">
-          <button type="button" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" title="${isOn ? '当前对话允许并优先调用 Codex（开了就能用，点击关闭）' : '当前对话禁止调用 Codex（关了不能用，点击开启）'}">
+          <button type="button" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${isOn ? '当前对话允许并优先调用 Codex（开了就能用，点击关闭）' : '当前对话禁止调用 Codex（关了不能用，点击开启）'}">
             <span>${isOn ? '● 开' : '○ 关'}</span>
           </button>
           <button type="button" class="pill" id="cap-btn" title="点击直接打开右侧 Codex Bridge 面板">
@@ -493,6 +520,15 @@
     updateState(next) {
       if (disposed || !next) return;
       state = next;
+      // HTTP acknowledgements can arrive ahead of an older CDP snapshot already in flight.
+      for (const [cid, summary] of acknowledgedAccess) {
+        if (getConvSummary(cid)?.updatedAt >= summary.updatedAt) acknowledgedAccess.delete(cid);
+        else {
+          state.conversationStates = { ...state.conversationStates, [cid]: summary };
+          displayAccess(cid, summary.enabled);
+        }
+      }
+      for (const [cid, enabled] of pendingAccess) displayAccess(cid, enabled);
       ensureMounted();
       renderCapsule();
     },

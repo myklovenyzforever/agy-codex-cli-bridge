@@ -3,8 +3,10 @@
  */
 (() => {
 const rootEl = document.getElementById('app');
-const CONV_ID = new URLSearchParams(window.location.search).get('conversationId')?.trim()
-  || String(window.sidecar?.conversationId || '').trim();
+function getCurrentConvId() {
+  return new URLSearchParams(window.location.search).get('conversationId')?.trim()
+    || String(window.sidecar?.conversationId || '').trim();
+}
 
 let cachedWorkspacePath = '';
 function decodeFileUriToPath(rawUri) {
@@ -19,16 +21,10 @@ function decodeFileUriToPath(rawUri) {
     return '';
   }
 }
-void (async () => {
-  try {
-    const uris = await Promise.race([
-      Promise.resolve(window.sidecar?.getWorkspaceUris?.()),
-      new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
-    ]);
-    const p = decodeFileUriToPath(uris?.[0]);
-    if (p) cachedWorkspacePath = p;
-  } catch {}
-})();
+// The host may leave this promise pending for the lifetime of a new chat.
+void Promise.resolve().then(() => window.sidecar?.getWorkspaceUris?.()).then((uris) => {
+  if (!cachedWorkspacePath) cachedWorkspacePath = decodeFileUriToPath(uris?.[0]);
+}).catch(() => {});
 try {
   window.sidecar?.onWorkspaceChange?.((uris) => {
     const p = decodeFileUriToPath(Array.isArray(uris) ? uris[0] : uris?.workspaceUris?.[0]);
@@ -39,14 +35,13 @@ try {
 let activeTab = 'monitor'; // 'monitor' | 'history' | 'quick' | 'settings'
 let state = {
   settings: {
-    model: null,
-    reasoningEffort: null,
-    sandbox: 'workspace-write',
-    uiLockOverride: true,
+    defaultModel: null,
+    defaultReasoningEffort: null,
+    defaultSandbox: 'workspace-write',
+    defaultUiLockOverride: true,
     syncToConfigToml: false,
     capsuleDockMode: 'dual',
     uiTheme: 'auto',
-    codexEnabled: false,
     defaultCodexEnabled: false,
     defaultWaitSec: 90,
     idleTimeoutSec: 600,
@@ -54,7 +49,7 @@ let state = {
   },
   codexAccess: {
     enabled: false,
-    conversationId: CONV_ID || null,
+    conversationId: null,
     scope: 'conversation_default',
     defaultCodexEnabled: false,
   },
@@ -64,8 +59,12 @@ let state = {
   quota: null,
   diagnostics: {},
   activeJobs: [],
-  history: [],
-  conversations: {},
+  conversationId: null,
+  conversationState: null,
+  conversationStates: {},
+  conversationActiveJobs: [],
+  conversationHistory: [],
+  conversationGroups: [],
   threads: [],
 };
 let manualSelectedJobId = null;
@@ -131,11 +130,11 @@ function isSelectBusyInside(el) {
   if (activeSelectEl && el.contains(activeSelectEl)) return true;
   const act = document.activeElement;
   if (performance.now() < selectGraceUntil && el.contains(act)) return true;
-  if (act && el.contains(act) && act.tagName === 'SELECT') return true;
   try {
-    if (el.querySelector('select:open')) return true;
-  } catch {}
-  return false;
+    return Boolean(el.querySelector('select:open'));
+  } catch {
+    return Boolean(act && el.contains(act) && act.tagName === 'SELECT');
+  }
 }
 
 function isDetailOpen(key, defaultOpen = false) {
@@ -379,7 +378,7 @@ function mountShell() {
   document.getElementById('btn-refresh-top')?.addEventListener('click', async () => {
     showToast('正在刷新模型与官方额度...');
     try {
-      await api('/api/refresh', { method: 'POST', body: {} });
+      await api('/api/refresh', { method: 'POST', body: { conversationId: getCurrentConvId() || undefined } });
       await pollState(true);
       showToast('已更新模型、思考档位与额度');
     } catch (err) {
@@ -389,24 +388,37 @@ function mountShell() {
 }
 
 function switchTab(tab) {
+  const refreshHistory = tab === 'history' || activeTab === 'history';
   activeTab = tab;
   for (const btn of document.querySelectorAll('.tab-btn')) {
     btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
   }
   lastDynamicSig = '';
   renderActiveTab(true);
+  if (refreshHistory) void pollState(true);
 }
 
-function isCurrentConversation(job) {
-  return !CONV_ID || job.conversationId === CONV_ID;
+function currentAccess(cid) {
+  if (cid && state.codexAccess?.conversationId === cid) return state.codexAccess.enabled;
+  return state.conversationStates?.[cid]?.enabled ?? state.settings?.defaultCodexEnabled;
+}
+
+function applyConfigResponse(res, cid) {
+  if (cid !== getCurrentConvId()) return false;
+  if (res.conversationState && state.conversationState?.conversationId === cid &&
+      res.conversationState.updatedAt < state.conversationState.updatedAt) return false;
+  currentPoll = null; // Discard snapshots started before the write was acknowledged.
+  for (const key of ['settings', 'conversationStates', 'conversationState', 'codexAccess', 'effectiveDefaults', 'configDefaults']) {
+    if (res[key] !== undefined) state[key] = res[key];
+  }
+  return true;
 }
 
 function updateAccessBanner() {
   const el = document.getElementById('access-banner');
   if (!el) return;
-  const access = state.codexAccess || { enabled: false, conversationId: CONV_ID || null };
-  const isOn = Boolean(access.enabled);
-  const cid = access.conversationId || CONV_ID || '';
+  const cid = getCurrentConvId();
+  const isOn = Boolean(cid && currentAccess(cid));
   const sig = `${isOn ? '1' : '0'}|${cid}`;
   if (sig === lastAccessSig && el.firstChild) return;
   lastAccessSig = sig;
@@ -416,7 +428,7 @@ function updateAccessBanner() {
       <div class="access-title">
         <span>当前对话调用 Codex 开关</span>
         <span class="badge ${isOn ? 'ok' : 'fail'}">${isOn ? '已开启 · 可调用' : '已关闭 · 已拦截'}</span>
-        ${cid ? `<code style="font-size:11px;">对话 #${esc(cid.slice(0, 8))}</code>` : ''}
+        ${cid ? `<code style="font-size:11px;">对话 #${esc(cid.slice(0, 8))}</code>` : '<span class="muted">等待对话标识</span>'}
       </div>
       <div class="access-desc">
         ${isOn
@@ -424,17 +436,18 @@ function updateAccessBanner() {
           : '关闭状态：当前对话禁止调用 Codex，所有 codex_run 请求都会被后端直接拦截。'}
       </div>
     </div>
-    <button type="button" class="switch-btn ${isOn ? 'is-on' : 'is-off'}" id="btn-toggle-codex">
+    <button type="button" class="switch-btn ${isOn ? 'is-on' : 'is-off'}" id="btn-toggle-codex" ${cid ? '' : 'disabled'}>
       <span class="switch-track"><span class="switch-knob"></span></span>
       <span>${isOn ? '已开启 · 点此关闭' : '已关闭 · 点此开启'}</span>
     </button>
   `;
   document.getElementById('btn-toggle-codex')?.addEventListener('click', async () => {
-    const nextEnabled = !Boolean(state.codexAccess?.enabled);
+    const target = getCurrentConvId();
+    if (!target) return;
+    const nextEnabled = !currentAccess(target);
     try {
-      const res = await updateAccessApi({ conversationId: cid || undefined, enabled: nextEnabled });
-      if (res?.settings) state.settings = res.settings;
-      if (res?.codexAccess) state.codexAccess = res.codexAccess;
+      const res = await updateAccessApi({ conversationId: target, enabled: nextEnabled });
+      if (!applyConfigResponse(res, target)) return;
       updateAccessBanner();
       updateTopSub();
       showToast(nextEnabled ? '已开启：当前对话已全程允许并优先使用 Codex' : '已关闭：当前对话已禁止调用 Codex');
@@ -448,67 +461,85 @@ function updateTopSub() {
   const el = document.getElementById('top-sub');
   if (!el) return;
   const eff = state.effectiveDefaults || {};
-  const activeCount = (state.activeJobs || []).filter(isCurrentConversation).length;
+  const cid = getCurrentConvId();
+  const activeCount = cid && cid === state.conversationId ? state.conversationActiveJobs.length : 0;
   const connected = state.diagnostics?.connected ? 'app-server 已连接' : '待唤醒 (按需连接)';
-  const accessTxt = state.codexAccess?.enabled ? '当前对话已开' : '当前对话已关';
+  const accessTxt = !cid ? '等待对话标识' : currentAccess(cid) ? '当前对话已开' : '当前对话已关';
   el.textContent = `${accessTxt} · ${connected} · ${eff.model || '默认'} / ${eff.reasoningEffort || '默认'} · ${activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'}`;
 }
 
+const sandboxChoices = [
+  ['read-only', '只读安全 (read-only)'],
+  ['workspace-write', '工作区可写 (workspace-write)'],
+  ['danger-full-access', '完全放行 (danger-full-access)'],
+];
+
+function modelOptions(selected) {
+  const models = [...(state.models || [])];
+  if (selected && !models.some((m) => m.id === selected)) models.push({ id: selected });
+  return models.map((m) => `<option value="${esc(m.id)}" ${m.id === selected ? 'selected' : ''}>${esc(m.displayName || m.id)}${m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}k)` : ''}</option>`).join('');
+}
+
+function effortOptions(model, selected) {
+  const meta = state.models?.find((m) => m.id === model);
+  const efforts = new Set(meta?.supportedReasoningEfforts?.length ? meta.supportedReasoningEfforts : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  if (selected) efforts.add(selected);
+  return [...efforts].map((ef) => `<option value="${esc(ef)}" ${ef === selected ? 'selected' : ''}>${esc(ef)}${meta?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}</option>`).join('');
+}
+
+function panelConfig(cid) {
+  if (cid) return state.conversationState?.conversationId === cid ? state.conversationState : state.conversationStates?.[cid] || {};
+  const s = state.settings || {};
+  return { model: s.defaultModel, reasoningEffort: s.defaultReasoningEffort, sandbox: s.defaultSandbox, uiLockOverride: s.defaultUiLockOverride };
+}
+
 function renderControlBarHtml() {
+  const cid = getCurrentConvId();
   const settings = state.settings || {};
-  const models = state.models || [];
-  const selectedModelId = settings.model || '';
-  const activeModelObj = models.find((m) => m.id === (selectedModelId || state.effectiveDefaults?.model)) || models[0];
-  const efforts = activeModelObj?.supportedReasoningEfforts?.length
-    ? activeModelObj.supportedReasoningEfforts
-    : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-  const selectedEffort = settings.reasoningEffort || '';
+  const conv = panelConfig(cid);
+  const eff = conv.effectiveDefaults || (cid === state.conversationId ? state.effectiveDefaults : {}) || {};
+  const defaultModel = (cid && settings.defaultModel) || state.configDefaults?.model || 'auto';
+  const defaultEffort = (cid && settings.defaultReasoningEffort) || state.configDefaults?.model_reasoning_effort || 'auto';
+  const sandbox = conv.sandbox || eff.sandbox || settings.defaultSandbox || 'workspace-write';
+  const locked = (typeof conv.uiLockOverride === 'boolean' ? conv.uiLockOverride : settings.defaultUiLockOverride) !== false;
 
   return `
     <section class="card">
       <div class="card-head">
-        <span class="card-title">快捷模型与思考档位控制台</span>
+        <div class="row"><span class="card-title">当前对话模型与思考档位</span>
+          <span class="badge">${cid ? `对话 #${esc(cid.slice(0, 8))} 独立配置` : '全局默认配置'}</span>
+        </div>
         <div class="row">
           <label class="row muted" style="cursor:pointer;">
-            <input type="checkbox" id="wb-chk-lock" ${settings.uiLockOverride !== false ? 'checked' : ''} style="width:auto;" />
+            <input type="checkbox" id="wb-chk-lock" ${locked ? 'checked' : ''} style="width:auto;" />
             <span>UI 选择优先覆盖</span>
           </label>
-          <button type="button" class="btn" id="wb-sync-toml">同步写入 ~/.codex/config.toml</button>
+          ${cid ? '<button type="button" class="btn" id="wb-set-default">设为新对话默认</button>' : ''}
+          <button type="button" class="btn" id="wb-sync-toml">同步到 config.toml</button>
         </div>
       </div>
       <div class="grid-2">
         <div>
           <div class="muted" style="margin-bottom:4px;">当前模型（下一次调度自动采用）</div>
           <select id="wb-model-sel">
-            <option value="">跟随 ~/.codex/config.toml (${esc(state.configDefaults?.model || '默认')})</option>
-            ${models.map((m) => `
-              <option value="${esc(m.id)}" ${m.id === selectedModelId ? 'selected' : ''}>
-                ${esc(m.displayName || m.id)}${m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}k)` : ''}
-              </option>
-            `).join('')}
+            <option value="">默认 (${esc(defaultModel)})</option>
+            ${modelOptions(conv.model)}
           </select>
         </div>
         <div>
           <div class="muted" style="margin-bottom:4px;">思考档位 (Reasoning Effort)</div>
           <select id="wb-effort-sel">
-            <option value="">跟随 ~/.codex/config.toml (${esc(state.configDefaults?.model_reasoning_effort || '默认')})</option>
-            ${efforts.map((ef) => `
-              <option value="${esc(ef)}" ${selectedEffort === ef ? 'selected' : ''}>
-                ${esc(ef)}${activeModelObj?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}
-              </option>
-            `).join('')}
+            <option value="">默认 (${esc(defaultEffort)})</option>
+            ${effortOptions(conv.model || defaultModel, conv.reasoningEffort)}
           </select>
         </div>
       </div>
       <div class="row" style="justify-content:space-between;">
         <div class="chips" id="wb-sandbox-chips">
-          ${[
-            ['read-only', '只读安全 (read-only)'],
-            ['workspace-write', '工作区可写 (workspace-write)'],
-            ['danger-full-access', '完全放行 (danger-full-access)'],
-          ].map(([sb, lbl]) => `
-            <button type="button" class="chip ${settings.sandbox === sb ? 'active' : ''}" data-sandbox="${sb}">${lbl}</button>
+          ${sandboxChoices.map(([sb, lbl]) => `
+            <button type="button" class="chip ${sandbox === sb ? 'active' : ''}" data-sandbox="${sb}">${lbl}</button>
           `).join('')}
+          ${cid && conv.sandbox ? '<button type="button" class="chip" data-sandbox="">跟随默认沙盒</button>' : ''}
         </div>
         <div class="muted">
           ${renderQuotaInlineHtml()}
@@ -997,14 +1028,16 @@ function renderJobInspectorHtml(job, emptyMessage) {
 }
 
 function bindControlBarEvents() {
-  const savePatch = async (patch, syncNow = false) => {
+  const savePatch = async (patch, setAsDefault = false) => {
+    const cid = getCurrentConvId();
+    if (setAsDefault && !cid) return;
     try {
-      const res = await api('/api/settings', { method: 'POST', body: { settings: patch, syncNow } });
-      if (res?.settings) state.settings = res.settings;
-      if (res?.effectiveDefaults) state.effectiveDefaults = res.effectiveDefaults;
-      if (res?.configDefaults) state.configDefaults = res.configDefaults;
+      const body = cid ? { conversationId: cid, conversationState: patch } : { settings: patch };
+      if (setAsDefault) body.setAsDefault = true;
+      const res = await api('/api/settings', { method: 'POST', body });
+      if (!applyConfigResponse(res, cid)) return;
       updateTopSub();
-      showToast(syncNow ? '已同步写入 ~/.codex/config.toml' : '配置已立即生效');
+      showToast(setAsDefault ? '已设为新对话默认配置' : cid ? '当前对话配置已更新（不影响其他对话）' : '新对话默认配置已更新');
       lastDynamicSig = '';
       lastControlSig = '';
       renderActiveTab(true);
@@ -1019,8 +1052,26 @@ function bindControlBarEvents() {
   document.getElementById('wb-chk-lock')?.addEventListener('change', (e) => {
     void savePatch({ uiLockOverride: Boolean(e.target.checked) });
   });
-  document.getElementById('wb-sync-toml')?.addEventListener('click', () => {
-    void savePatch({}, true);
+  document.getElementById('wb-set-default')?.addEventListener('click', () => {
+    const cid = getCurrentConvId();
+    if (!cid || state.conversationState?.conversationId !== cid) return;
+    const conv = state.conversationState;
+    void savePatch({
+      model: conv.model, reasoningEffort: conv.reasoningEffort,
+      sandbox: conv.sandbox || state.effectiveDefaults?.sandbox,
+      uiLockOverride: conv.uiLockOverride ?? state.settings.defaultUiLockOverride,
+    }, true);
+  });
+  document.getElementById('wb-sync-toml')?.addEventListener('click', async () => {
+    const cid = getCurrentConvId();
+    try {
+      const res = await api('/api/sync-config', { method: 'POST', body: { conversationId: cid || undefined } });
+      if (res.configDefaults) state.configDefaults = res.configDefaults;
+      showToast(res.synced ? (cid ? '已将当前对话模型与档位写入 ~/.codex/config.toml' : '已将默认配置写入 ~/.codex/config.toml') : '没有可写入的模型或档位');
+      await pollState(true);
+    } catch (err) {
+      showToast(`同步失败: ${err.message}`);
+    }
   });
   document.getElementById('wb-effort-sel')?.addEventListener('change', (e) => {
     void savePatch({ reasoningEffort: e.target.value || null });
@@ -1028,7 +1079,7 @@ function bindControlBarEvents() {
   document.getElementById('wb-sandbox-chips')?.addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-sandbox]');
     if (!btn) return;
-    void savePatch({ sandbox: btn.getAttribute('data-sandbox') });
+    void savePatch({ sandbox: btn.getAttribute('data-sandbox') || null });
   });
 }
 
@@ -1092,21 +1143,8 @@ function renderInspector(slotId, record, force, emptyMessage) {
   }
 }
 
-function historyRecords() {
-  const seen = new Set();
-  const search = historySearch.trim().toLowerCase();
-  return [...(state.activeJobs || []), ...(state.history || [])].filter((row) => {
-    if (seen.has(row.jobId)) return false;
-    seen.add(row.jobId);
-    if (historyScope === 'current' && row.conversationId !== CONV_ID) return false;
-    if (historyModel && row.model !== historyModel) return false;
-    return !search || `${row.promptPreview || ''}\n${row.responsePreview || ''}\n${row.cwd || ''}`.toLowerCase().includes(search);
-  });
-}
-
-function formatConvGroupLabel(cid, fallbackTitle = '') {
+function formatConvGroupLabel(cid, meta, fallbackTitle = '') {
   if (cid === '__unassigned__') return '早期未归类记录';
-  const meta = state.conversations?.[cid];
   const shortId = `#${cid.slice(0, 8)}`;
   const title = meta?.title || fallbackTitle;
   const workspace = meta?.workspaceName;
@@ -1127,32 +1165,26 @@ function renderHistoryCard(row) {
     </button>`;
 }
 
-function renderHistoryGroups(rows) {
-  const groups = new Map();
-  for (const row of rows) {
-    const cid = row.conversationId || '__unassigned__';
-    if (!groups.has(cid)) groups.set(cid, { cid, rows: [], newest: 0 });
-    const group = groups.get(cid);
-    group.rows.push(row);
-    const updatedAt = new Date(row.updatedAt || row.createdAt).getTime();
-    group.newest = Math.max(group.newest, updatedAt || 0);
-  }
-  const priority = (cid) => cid === CONV_ID ? 0 : cid === '__unassigned__' ? 2 : 1;
-  return Array.from(groups.values())
-    .sort((a, b) => priority(a.cid) - priority(b.cid) || b.newest - a.newest)
-    .map(({ cid, rows: calls }, idx) => {
+function renderHistoryGroups(groups, currentCid) {
+  const priority = (cid) => cid === currentCid ? 0 : cid === '__unassigned__' ? 2 : 1;
+  return [...groups].sort((a, b) => priority(a.conversationId) - priority(b.conversationId) || b.updatedAt - a.updatedAt)
+    .map(({ conversationId: cid, state: conv, activeJobs, history, historyCount }, idx) => {
       const key = `conv_grp_${cid}`;
-      const running = calls.filter((r) => r.status === 'running').length;
-      const label = formatConvGroupLabel(cid, calls.find((r) => r.conversationTitle)?.conversationTitle);
+      const calls = [...activeJobs, ...history];
+      const label = formatConvGroupLabel(cid, conv, calls.find((r) => r.conversationTitle)?.conversationTitle);
+      const summary = state.conversationStates?.[cid];
+      const model = conv?.model || summary?.effectiveModel || state.settings?.defaultModel || state.configDefaults?.model || 'auto';
+      const effort = conv?.reasoningEffort || summary?.effectiveReasoningEffort || state.settings?.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
       return `
-        <details class="conv-group" data-detail-key="${esc(key)}" ${isDetailOpen(key, idx < 3 || cid === CONV_ID) ? 'open' : ''}>
+        <details class="conv-group" data-detail-key="${esc(key)}" ${isDetailOpen(key, idx < 3 || cid === currentCid) ? 'open' : ''}>
           <summary class="conv-group-head">
             <strong>${esc(label)}</strong>
-            ${cid === CONV_ID ? '<span class="badge ok">当前对话</span>' : ''}
-            ${running ? `<span class="badge run">运行中 ${running}</span>` : ''}
-            <span class="muted">${calls.length} 次调用</span>
+            ${cid === currentCid ? '<span class="badge ok">当前对话</span>' : ''}
+            ${conv?.model || conv?.reasoningEffort ? `<span class="badge">${esc(model.replace(/^gpt-/, ''))} · ${esc(effort)}</span>` : ''}
+            ${activeJobs.length ? `<span class="badge run">运行中 ${activeJobs.length}</span>` : ''}
+            <span class="muted">${activeJobs.length + historyCount} 次调用</span>
           </summary>
-          <div class="conv-group-body">${calls.map(renderHistoryCard).join('')}</div>
+          <div class="conv-group-body">${calls.map(renderHistoryCard).join('') || '<span class="muted">暂无调用记录</span>'}</div>
         </details>`;
     }).join('');
 }
@@ -1160,6 +1192,7 @@ function renderHistoryGroups(rows) {
 function renderActiveTab(force = false) {
   const container = document.getElementById('tab-content');
   if (!container) return;
+  const cid = getCurrentConvId();
 
   if (activeTab === 'monitor') {
     if (container.getAttribute('data-layout') !== 'monitor') {
@@ -1185,6 +1218,7 @@ function renderActiveTab(force = false) {
     }
 
     const ctrlSig = JSON.stringify({
+      cid, conv: state.conversationState, effective: state.effectiveDefaults,
       settings: state.settings,
       models: (state.models || []).map((m) => m.id),
       configDefaults: state.configDefaults,
@@ -1198,8 +1232,9 @@ function renderActiveTab(force = false) {
       }
     }
 
-    const myActiveList = (state.activeJobs || []).filter(isCurrentConversation);
-    const myHistory = (state.history || []).filter(isCurrentConversation);
+    const current = cid && state.conversationId === cid;
+    const myActiveList = current ? state.conversationActiveJobs || [] : [];
+    const myHistory = current ? state.conversationHistory || [] : [];
     const otherActive = (state.activeJobs || []).length - myActiveList.length;
     const manualSelectedJob = myActiveList.find((j) => j.jobId === manualSelectedJobId)
       || myHistory.find((j) => j.jobId === manualSelectedJobId);
@@ -1234,22 +1269,26 @@ function renderActiveTab(force = false) {
   }
 
   if (activeTab === 'history') {
-    if (container.getAttribute('data-layout') !== 'history') {
+    if (container.getAttribute('data-layout') !== 'history' || container.getAttribute('data-history-cid') !== cid) {
       lastHistListSig = '';
       lastInspectorSig = '';
       container.setAttribute('data-layout', 'history');
+      container.setAttribute('data-history-cid', cid);
       container.innerHTML = `
         <div style="display:grid;gap:12px;">
           <section class="card">
             <div class="card-head">
               <span class="card-title" id="hist-title">调用记录</span>
-              <button type="button" class="btn btn-danger" id="btn-clear-hist">清空历史</button>
+              <div class="row">
+                ${cid ? '<button type="button" class="btn btn-danger" id="btn-clear-conv">清空当前对话</button>' : ''}
+                <button type="button" class="btn btn-danger" id="btn-clear-hist">清空全部</button>
+              </div>
             </div>
             <div class="hist-filters">
               <input type="text" id="hist-search" aria-label="搜索调用记录" value="${esc(historySearch)}" placeholder="搜索提示词、回复或目录..." />
               <select id="hist-scope" aria-label="对话范围">
                 <option value="grouped" ${historyScope === 'grouped' ? 'selected' : ''}>按 AGY 对话自动归类（全部）</option>
-                <option value="current" ${historyScope === 'current' ? 'selected' : ''} ${CONV_ID ? '' : 'disabled'}>仅当前 AGY 对话</option>
+                <option value="current" ${historyScope === 'current' ? 'selected' : ''} ${cid ? '' : 'disabled'}>仅当前 AGY 对话</option>
               </select>
               <select id="hist-model" aria-label="模型筛选">
                 <option value="">全部模型</option>
@@ -1263,13 +1302,11 @@ function renderActiveTab(force = false) {
       `;
       document.getElementById('hist-search')?.addEventListener('input', (e) => {
         historySearch = e.target.value;
-        lastHistListSig = '';
-        renderActiveTab(true);
+        void pollState(true);
       });
       document.getElementById('hist-model')?.addEventListener('change', (e) => {
         historyModel = e.target.value;
-        lastHistListSig = '';
-        renderActiveTab(true);
+        void pollState(true);
       });
       document.getElementById('hist-scope')?.addEventListener('change', (e) => {
         historyScope = e.target.value;
@@ -1279,23 +1316,33 @@ function renderActiveTab(force = false) {
         const card = e.target.closest('[data-hist-id]');
         if (card) selectJob(card.getAttribute('data-hist-id'));
       });
-      document.getElementById('btn-clear-hist')?.addEventListener('click', async () => {
-        await api('/api/history/clear', { method: 'POST', body: {} });
-        manualSelectedJobId = null;
-        showToast('历史记录已清空');
-        await pollState(true);
-      });
+      const clear = async (currentOnly) => {
+        const target = getCurrentConvId();
+        if (currentOnly && (!target || target !== cid)) return pollState(true);
+        try {
+          await api('/api/history/clear', { method: 'POST', body: currentOnly ? { conversationId: target } : {} });
+          manualSelectedJobId = null;
+          showToast(currentOnly ? '当前对话历史已清空' : '全部历史已清空');
+          await pollState(true);
+        } catch (err) {
+          showToast(`清空失败: ${err.message}`);
+        }
+      };
+      document.getElementById('btn-clear-hist')?.addEventListener('click', () => clear(false));
+      document.getElementById('btn-clear-conv')?.addEventListener('click', () => clear(true));
     }
 
-    const rows = historyRecords();
+    const groups = (state.conversationGroups || []).filter((g) => historyScope !== 'current' || g.conversationId === cid);
+    const rows = groups.flatMap((g) => [...g.activeJobs, ...g.history]);
+    const count = groups.reduce((total, g) => total + g.historyCount + g.activeJobs.length, 0);
     const histTitle = document.getElementById('hist-title');
-    if (histTitle) histTitle.textContent = `调用记录 (${rows.length})`;
+    if (histTitle) histTitle.textContent = `调用记录 (${count})`;
 
-    const listSig = JSON.stringify([rows, state.conversations, manualSelectedJobId, historyScope]);
+    const listSig = JSON.stringify([groups, state.conversationStates, manualSelectedJobId, historyScope, cid]);
     if (force || listSig !== lastHistListSig) {
-      const listHtml = rows.length === 0
+      const listHtml = groups.length === 0
         ? '<div class="muted">暂无符合条件的调用记录</div>'
-        : historyScope === 'grouped' ? renderHistoryGroups(rows) : rows.map(renderHistoryCard).join('');
+        : renderHistoryGroups(groups, cid);
       if (patchSlotHtml(document.getElementById('hist-list-slot'), listHtml)) lastHistListSig = listSig;
     }
 
@@ -1306,15 +1353,20 @@ function renderActiveTab(force = false) {
 
   container.removeAttribute('data-layout');
   const activeEl = document.activeElement;
-  if (!force && ((activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) || isSelectBusyInside(container))) {
+  if (!force && ((activeEl && ['INPUT', 'TEXTAREA'].includes(activeEl.tagName)) || isSelectBusyInside(container))) {
     return;
   }
 
   if (activeTab === 'quick') {
-    if (!force && container.querySelector('#quick-form')) return;
+    const control = renderControlBarHtml();
+    if (container.querySelector('#quick-form')) {
+      if (control !== lastControlSig && patchSlotHtml(document.getElementById('quick-control'), control, bindControlBarEvents)) lastControlSig = control;
+      return;
+    }
+    lastControlSig = control;
     container.innerHTML = `
       <div style="display:grid;gap:12px;">
-        ${renderControlBarHtml()}
+        <div id="quick-control">${control}</div>
         <section class="card" id="quick-form">
           <div class="card-head">
             <span class="card-title">直接向 Codex 发问 / 测试大文件切片</span>
@@ -1368,6 +1420,8 @@ function renderActiveTab(force = false) {
     document.getElementById('q-end')?.addEventListener('input', (e) => { quickDraft.endLine = e.target.value; });
     document.getElementById('q-prompt')?.addEventListener('input', (e) => { quickDraft.prompt = e.target.value; });
     document.getElementById('q-submit')?.addEventListener('click', async () => {
+      const target = getCurrentConvId();
+      if (!target) return showToast('等待当前对话标识后即可发送');
       if (!quickDraft.prompt.trim()) return showToast('请输入任务 Prompt');
       const files = [];
       if (quickDraft.filePath.trim()) {
@@ -1385,7 +1439,7 @@ function renderActiveTab(force = false) {
           body: {
             prompt: quickDraft.prompt,
             cwd: quickDraft.cwd.trim() || undefined,
-            conversationId: CONV_ID || undefined,
+            conversationId: target,
             mode: quickDraft.mode,
             files,
             waitSec: 15,
@@ -1402,24 +1456,37 @@ function renderActiveTab(force = false) {
   if (activeTab === 'settings') {
     const s = state.settings || {};
     const diag = state.diagnostics || {};
-    const sig = JSON.stringify({ activeTab, s, diag, threads: state.threads, quota: state.quota });
+    const control = renderControlBarHtml();
+    const sig = JSON.stringify({ activeTab, control, s, diag, threads: state.threads, quota: state.quota });
     if (!force && sig === lastDynamicSig) return;
-    lastDynamicSig = sig;
 
     const html = `
       <div style="display:grid;gap:12px;">
-        ${renderControlBarHtml()}
+        ${control}
+        <section class="card">
+          <div class="card-head"><span class="card-title">新对话默认模型与开关</span></div>
+          <div class="grid-2 default-controls">
+            <label>Codex 调用开关<select id="set-default-codex">
+              <option value="false" ${!s.defaultCodexEnabled ? 'selected' : ''}>默认关闭</option>
+              <option value="true" ${s.defaultCodexEnabled ? 'selected' : ''}>默认开启</option>
+            </select></label>
+            <label>默认模型<select id="set-default-model">
+              <option value="">跟随 config.toml (${esc(state.configDefaults?.model || 'auto')})</option>
+              ${modelOptions(s.defaultModel)}
+            </select></label>
+            <label>默认思考档位<select id="set-default-effort">
+              <option value="">跟随 config.toml (${esc(state.configDefaults?.model_reasoning_effort || 'auto')})</option>
+              ${effortOptions(s.defaultModel || state.configDefaults?.model, s.defaultReasoningEffort)}
+            </select></label>
+            <label>默认沙盒<select id="set-default-sandbox">
+              ${sandboxChoices.map(([sb, label]) => `<option value="${sb}" ${s.defaultSandbox === sb ? 'selected' : ''}>${label}</option>`).join('')}
+            </select></label>
+          </div>
+        </section>
         ${renderQuotaCardHtml()}
         <section class="card">
           <div class="card-head"><span class="card-title">悬浮胶囊、超时策略与全局同步</span></div>
           <div class="grid-2">
-            <div>
-              <div class="muted">新对话默认 Codex 开关状态</div>
-              <select id="set-default-codex">
-                <option value="false" ${!s.defaultCodexEnabled ? 'selected' : ''}>默认关闭（推荐：每轮手动开启后才允许调用）</option>
-                <option value="true" ${s.defaultCodexEnabled ? 'selected' : ''}>默认开启（新对话自动允许调用 Codex）</option>
-              </select>
-            </div>
             <div>
               <div class="muted">界面高对比配色方案</div>
               <select id="set-theme">
@@ -1452,7 +1519,7 @@ function renderActiveTab(force = false) {
           <div class="row" style="justify-content:space-between;">
             <label class="row muted" style="cursor:pointer;">
               <input type="checkbox" id="set-autosync" ${s.syncToConfigToml ? 'checked' : ''} style="width:auto;" />
-              <span>每次在胶囊切换模型/档位时自动同步写入 ~/.codex/config.toml</span>
+               <span>更改新对话默认模型或档位时同步写入 ~/.codex/config.toml</span>
             </label>
             <button type="button" class="btn btn-primary" id="set-save-timeouts">保存参数</button>
           </div>
@@ -1488,14 +1555,23 @@ function renderActiveTab(force = false) {
         </section>
       </div>
     `;
-    patchSlotHtml(container, html, () => {
+    if (patchSlotHtml(container, html, () => {
       bindControlBarEvents();
-      document.getElementById('set-default-codex')?.addEventListener('change', async (e) => {
-        const defOn = e.target.value === 'true';
-        await updateAccessApi({ defaultCodexEnabled: defOn });
-        showToast(defOn ? '新对话将默认开启 Codex 调用' : '新对话将默认关闭 Codex 调用');
-        await pollState(true);
-      });
+      for (const [id, key] of Object.entries({
+        'set-default-codex': 'defaultCodexEnabled', 'set-default-model': 'defaultModel',
+        'set-default-effort': 'defaultReasoningEffort', 'set-default-sandbox': 'defaultSandbox',
+      })) {
+        document.getElementById(id)?.addEventListener('change', async (e) => {
+          const value = key === 'defaultCodexEnabled' ? e.target.value === 'true' : e.target.value || null;
+          try {
+            await api('/api/settings', { method: 'POST', body: { settings: { [key]: value } } });
+            showToast('新对话默认配置已更新');
+            await pollState(true);
+          } catch (err) {
+            showToast(`保存失败: ${err.message}`);
+          }
+        });
+      }
       document.getElementById('set-theme')?.addEventListener('change', async (e) => {
         await api('/api/settings', { method: 'POST', body: { settings: { uiTheme: e.target.value } } });
         applyTheme();
@@ -1538,7 +1614,7 @@ function renderActiveTab(force = false) {
           await pollState(true);
         });
       }
-    });
+    })) lastDynamicSig = sig;
   }
 }
 
@@ -1554,10 +1630,28 @@ async function pollState(forceRender = false) {
   currentPoll = poll;
   try {
     const qs = new URLSearchParams({ limit: '120' });
-    if (CONV_ID) qs.set('conversationId', CONV_ID);
-    if (cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
+    const cid = getCurrentConvId();
+    if (cid) qs.set('conversationId', cid);
+    if (cid && cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
+    if (activeTab === 'history' && historySearch) qs.set('search', historySearch);
+    if (activeTab === 'history' && historyModel) qs.set('model', historyModel);
     const next = await api(`/api/state?${qs}`);
     if (currentPoll !== poll) return;
+    if (cid !== getCurrentConvId()) {
+      void pollState(true);
+      return;
+    }
+    if ((state.conversationId || '') !== cid) {
+      activeSelectEl = null;
+      if (document.activeElement?.tagName === 'SELECT') document.activeElement.blur();
+      selectGraceUntil = 0;
+      manualSelectedJobId = null;
+      inspectorDetail = null;
+      detailRequestKey = '';
+      steerDraft = '';
+      if (!cid) historyScope = 'grouped';
+      forceRender = true;
+    }
     state = next;
     applyTheme();
     updateAccessBanner();
