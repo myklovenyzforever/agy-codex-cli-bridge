@@ -89,10 +89,13 @@ let currentPoll = null;
 const openDetailKeys = new Set();
 const touchedDetailKeys = new Set();
 const scrollMemory = new Map();
+const lastScrollTops = new WeakMap();
+let followBottom = false;
 let activeSelectEl = null;
 let selectGraceUntil = 0;
 
-rootEl.addEventListener('toggle', (e) => {
+rootEl.addEventListener?.('toggle', (e) => {
+  updateScrollBottomButton();
   const det = e.target;
   if (det?.tagName !== 'DETAILS') return;
   const key = det.getAttribute('data-detail-key');
@@ -102,23 +105,23 @@ rootEl.addEventListener('toggle', (e) => {
   else openDetailKeys.delete(key);
 }, true);
 
-rootEl.addEventListener('pointerdown', (e) => {
+rootEl.addEventListener?.('pointerdown', (e) => {
   const sel = e.target?.closest?.('select');
   if (sel) {
     activeSelectEl = sel;
     selectGraceUntil = performance.now() + 250;
   }
 }, true);
-rootEl.addEventListener('focusin', (e) => {
+rootEl.addEventListener?.('focusin', (e) => {
   if (e.target?.tagName === 'SELECT') selectGraceUntil = performance.now() + 250;
 }, true);
-rootEl.addEventListener('change', (e) => {
+rootEl.addEventListener?.('change', (e) => {
   if (e.target?.tagName === 'SELECT') {
     activeSelectEl = null;
     selectGraceUntil = performance.now() + 150;
   }
 }, true);
-rootEl.addEventListener('focusout', (e) => {
+rootEl.addEventListener?.('focusout', (e) => {
   if (activeSelectEl === e.target) {
     activeSelectEl = null;
     selectGraceUntil = performance.now() + 150;
@@ -143,15 +146,102 @@ function isDetailOpen(key, defaultOpen = false) {
   return defaultOpen;
 }
 
+function pageScroller() {
+  return document.scrollingElement || document.documentElement || document.body;
+}
+
+function isNearBottom(el, threshold = 36) {
+  return (el?.scrollHeight ?? 0) - (el?.scrollTop ?? 0) - (el?.clientHeight ?? 0) <= threshold;
+}
+
+function primaryScrollBoxes() {
+  const boxes = Array.from(document.querySelectorAll?.('[data-scroll-key^="reply-pre:"]') || []);
+  if (activeTab === 'history' && !manualSelectedJobId) {
+    const list = document.getElementById('hist-list-slot');
+    if (list) boxes.push(list);
+  }
+  return boxes.filter((box) => box.clientHeight > 0);
+}
+
+function updateScrollBottomButton() {
+  const button = document.getElementById('btn-scroll-bottom');
+  if (!button) return;
+  button.hidden = isNearBottom(pageScroller(), 64) &&
+    primaryScrollBoxes().every((box) => isNearBottom(box, 48));
+}
+
+function setScrollTop(el, top) {
+  el.scrollTop = top;
+  // Native scroll events arrive later, with the offset already clamped by layout.
+  lastScrollTops.set(el, el.scrollTop);
+}
+
+function hasPendingScroll(el) {
+  return lastScrollTops.has(el) && el.scrollTop !== lastScrollTops.get(el);
+}
+
+function rememberBoxScroll(box, pinnedBottom, manual = false) {
+  const key = box.getAttribute('data-scroll-key');
+  scrollMemory.set(key, {
+    top: box.scrollTop, left: box.scrollLeft, pinnedBottom,
+    // A reader can scroll up inside the reply while the page itself stays at the bottom.
+    readingAbove: !pinnedBottom && (manual || scrollMemory.get(key)?.readingAbove === true),
+  });
+}
+
+function recordManualScroll(target, scroller) {
+  const atBottom = isNearBottom(scroller);
+  if (target !== scroller) {
+    rememberBoxScroll(target, isNearBottom(target, 24), true);
+  } else if (atBottom && !followBottom) {
+    for (const box of primaryScrollBoxes()) {
+      const saved = scrollMemory.get(box.getAttribute('data-scroll-key'));
+      if (saved) saved.readingAbove = false;
+    }
+  }
+  followBottom = atBottom;
+  lastScrollTops.set(target, target.scrollTop);
+}
+
+function handleScroll(event) {
+  const scroller = pageScroller();
+  const target = event.target?.getAttribute?.('data-scroll-key') ? event.target : scroller;
+  if (target && target.scrollTop !== lastScrollTops.get(target)) {
+    recordManualScroll(target, scroller);
+  }
+  updateScrollBottomButton();
+}
+
+function scrollToBottom() {
+  followBottom = true;
+  const scroller = pageScroller();
+  if (scroller) setScrollTop(scroller, scroller.scrollHeight);
+  for (const box of primaryScrollBoxes()) {
+    setScrollTop(box, box.scrollHeight);
+    rememberBoxScroll(box, true);
+  }
+  updateScrollBottomButton();
+}
+
+function keyedScrollBoxes(slotEl) {
+  const boxes = Array.from(slotEl.querySelectorAll?.('[data-scroll-key]') || []);
+  if (slotEl.getAttribute?.('data-scroll-key')) boxes.push(slotEl);
+  return boxes;
+}
+
 function patchSlotHtml(slotEl, html, onBound) {
   if (!slotEl || isSelectBusyInside(slotEl)) return false;
 
-  const scroller = document.scrollingElement || document.documentElement;
-  const pageScrollTop = scroller ? scroller.scrollTop : window.scrollY;
+  const scroller = pageScroller();
+  const pageScrollTop = scroller?.scrollTop;
+  // A poll can finish after a manual scroll but before its native event is delivered.
+  if (hasPendingScroll(scroller)) recordManualScroll(scroller, scroller);
+  const shouldStickPageBottom = followBottom ||
+    (scroller && scroller.scrollHeight > scroller.clientHeight + 20 && isNearBottom(scroller));
 
-  for (const box of slotEl.querySelectorAll('[data-scroll-key]')) {
-    const sk = box.getAttribute('data-scroll-key');
-    if (sk) scrollMemory.set(sk, { top: box.scrollTop, left: box.scrollLeft });
+  for (const box of keyedScrollBoxes(slotEl)) {
+    const pinnedBottom = box.scrollHeight > box.clientHeight + 10 && isNearBottom(box, 24);
+    rememberBoxScroll(box, pinnedBottom, hasPendingScroll(box));
   }
 
   const prevFocus = document.activeElement;
@@ -161,21 +251,12 @@ function patchSlotHtml(slotEl, html, onBound) {
 
   slotEl.innerHTML = html;
 
-  for (const det of slotEl.querySelectorAll('details[data-detail-key]')) {
+  for (const det of slotEl.querySelectorAll?.('details[data-detail-key]') || []) {
     const dk = det.getAttribute('data-detail-key');
     if (dk && touchedDetailKeys.has(dk)) {
       det.open = openDetailKeys.has(dk);
     }
   }
-  for (const box of slotEl.querySelectorAll('[data-scroll-key]')) {
-    const sk = box.getAttribute('data-scroll-key');
-    const saved = sk ? scrollMemory.get(sk) : null;
-    if (saved) {
-      box.scrollTop = saved.top;
-      box.scrollLeft = saved.left;
-    }
-  }
-
   onBound?.();
 
   if (focusId) {
@@ -187,7 +268,18 @@ function patchSlotHtml(slotEl, html, onBound) {
       }
     }
   }
-  if (scroller) scroller.scrollTop = pageScrollTop;
+  const primaryBoxes = shouldStickPageBottom ? primaryScrollBoxes() : [];
+  for (const box of keyedScrollBoxes(slotEl)) {
+    const saved = scrollMemory.get(box.getAttribute('data-scroll-key'));
+    if (saved) box.scrollLeft = saved.left;
+    if (saved?.pinnedBottom || (!saved?.readingAbove && primaryBoxes.includes(box))) {
+      setScrollTop(box, box.scrollHeight);
+    } else if (saved) {
+      setScrollTop(box, saved.top);
+    }
+  }
+  if (scroller) setScrollTop(scroller, shouldStickPageBottom ? scroller.scrollHeight : pageScrollTop);
+  updateScrollBottomButton();
   return true;
 }
 
@@ -301,8 +393,8 @@ function resolveThemeMode() {
 
 function applyTheme() {
   const mode = resolveThemeMode();
-  document.documentElement.setAttribute('data-cb-theme', mode);
-  if (document.body) {
+  document.documentElement?.setAttribute?.('data-cb-theme', mode);
+  if (document.body?.style) {
     document.body.style.background = 'var(--cb-bg)';
     document.body.style.color = 'var(--cb-text)';
   }
@@ -313,7 +405,7 @@ function applyTheme() {
   }
 }
 
-window.addEventListener('message', (event) => {
+window.addEventListener?.('message', (event) => {
   if (event.data?.type === 'theme-change') {
     setTimeout(applyTheme, 0);
   }
@@ -348,10 +440,16 @@ function mountShell() {
     </header>
     <section class="access-banner" id="access-banner"></section>
     <main id="tab-content"></main>
+    <button type="button" class="scroll-bottom-fab" id="btn-scroll-bottom" hidden aria-label="一键下滑到底" title="一键下滑到最底部查看最新进度与回复">↓ 一键到底</button>
     <div class="toast" id="toast-box" hidden></div>
   `;
 
   updateAccessBanner();
+  document.getElementById('btn-scroll-bottom')?.addEventListener?.('click', scrollToBottom);
+  window.addEventListener?.('scroll', handleScroll, { passive: true });
+  window.addEventListener?.('resize', updateScrollBottomButton, { passive: true });
+  rootEl.addEventListener?.('scroll', handleScroll, { capture: true, passive: true });
+  updateScrollBottomButton();
 
   document.getElementById('tab-nav')?.addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-tab]');
@@ -389,12 +487,17 @@ function mountShell() {
 
 function switchTab(tab) {
   const refreshHistory = tab === 'history' || activeTab === 'history';
+  if (tab !== activeTab) {
+    followBottom = false;
+    lastScrollTops.delete(pageScroller());
+  }
   activeTab = tab;
-  for (const btn of document.querySelectorAll('.tab-btn')) {
+  for (const btn of document.querySelectorAll?.('.tab-btn') || []) {
     btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
   }
   lastDynamicSig = '';
   renderActiveTab(true);
+  updateScrollBottomButton();
   if (refreshHistory) void pollState(true);
 }
 
@@ -943,6 +1046,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
         <div class="row">
           <button type="button" class="btn" id="btn-copy-prompt">复制 Prompt</button>
           <button type="button" class="btn" id="btn-copy-reply">复制回复</button>
+          <button type="button" class="btn" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
           ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}">中止任务</button>` : ''}
         </div>
       </div>
@@ -1084,6 +1188,7 @@ function bindControlBarEvents() {
 }
 
 function bindInspectorEvents(job) {
+  document.getElementById('btn-inspector-bottom')?.addEventListener?.('click', scrollToBottom);
   document.getElementById('btn-copy-prompt')?.addEventListener('click', () => {
     void copyText(job?.prompt || job?.promptPreview || '');
   });
