@@ -3,6 +3,10 @@
  */
 (() => {
 const rootEl = document.getElementById('app');
+const AGENT_AUTO = 'agent';
+const AUTO_MODEL_LABEL = '智能选模';
+const AUTO_EFFORT_LABEL = '智能调档 (≤max)';
+
 function getCurrentConvId() {
   return new URLSearchParams(window.location.search).get('conversationId')?.trim()
     || String(window.sidecar?.conversationId || '').trim();
@@ -858,17 +862,28 @@ function updateAccessBanner() {
   });
 }
 
+function agentAutoModes(conv, effective = conv?.effectiveDefaults) {
+  return {
+    model: effective?.agentAutoModel ?? conv?.agentAutoModel ?? ((conv?.model || state.settings?.defaultModel) === AGENT_AUTO),
+    effort: effective?.agentAutoReasoningEffort ?? conv?.agentAutoReasoningEffort
+      ?? ((conv?.reasoningEffort || state.settings?.defaultReasoningEffort) === AGENT_AUTO),
+  };
+}
+
 function updateTopSub() {
   const el = document.getElementById('top-sub');
   if (!el) return;
   const eff = state.effectiveDefaults || {};
   const cid = getCurrentConvId();
+  const auto = agentAutoModes(panelConfig(cid), eff);
+  const model = auto.model ? AUTO_MODEL_LABEL : (eff.model || '默认');
+  const effort = auto.effort ? AUTO_EFFORT_LABEL : (eff.reasoningEffort || '默认');
   const activeCount = cid && cid === state.conversationId ? (state.conversationActiveJobs || []).length : 0;
   const health = getHealthState();
   const connected = health.connected ? 'app-server 已连接' : 'app-server 按需连接';
   const accessTxt = !cid ? '等待对话标识' : currentAccess(cid) ? '当前对话已开' : '当前对话已关';
   const prefix = pollFailureCount >= 2 ? '后台轮询连接中断 · 点击刷新重试' : '';
-  el.textContent = [prefix, `${accessTxt} · ${connected} · ${eff.model || '默认'} / ${eff.reasoningEffort || '默认'}`, activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'].filter(Boolean).join(' · ');
+  el.textContent = [prefix, `${accessTxt} · ${connected} · ${model} / ${effort}`, activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'].filter(Boolean).join(' · ');
   toggleClass(el, 'is-disconnected', pollFailureCount >= 2);
 }
 
@@ -879,16 +894,19 @@ const sandboxChoices = [
 ];
 
 function modelOptions(selected) {
-  const models = [...(state.models || [])];
-  if (selected && !models.some((m) => m.id === selected)) models.push({ id: selected });
-  return models.map((m) => `<option value="${esc(m.id)}" ${m.id === selected ? 'selected' : ''}>${esc(m.displayName || m.id)}${m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}k)` : ''}</option>`).join('');
+  const models = (state.models || []).filter((m) => m.id !== AGENT_AUTO);
+  if (selected && selected !== AGENT_AUTO && !models.some((m) => m.id === selected)) models.push({ id: selected });
+  const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>由 Gemini 智能选择（按任务匹配模型）</option>`;
+  return auto + models.map((m) => `<option value="${esc(m.id)}" ${m.id === selected ? 'selected' : ''}>${esc(m.displayName || m.id)}${m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}k)` : ''}</option>`).join('');
 }
 
 function effortOptions(model, selected) {
-  const meta = state.models?.find((m) => m.id === model);
-  const efforts = new Set(meta?.supportedReasoningEfforts?.length ? meta.supportedReasoningEfforts : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-  if (selected) efforts.add(selected);
-  return [...efforts].map((ef) => `<option value="${esc(ef)}" ${ef === selected ? 'selected' : ''}>${esc(ef)}${meta?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}</option>`).join('');
+  const meta = model === AGENT_AUTO ? null : state.models?.find((m) => m.id === model);
+  const supported = meta?.supportedReasoningEfforts?.filter((effort) => effort !== AGENT_AUTO);
+  const efforts = new Set(supported?.length ? supported : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  if (selected && selected !== AGENT_AUTO) efforts.add(selected);
+  const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>由 Gemini 智能选择（按难度调档 · 最高 max）</option>`;
+  return auto + [...efforts].map((ef) => `<option value="${esc(ef)}" ${ef === selected ? 'selected' : ''}>${esc(ef)}${meta?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}</option>`).join('');
 }
 
 function panelConfig(cid) {
@@ -906,8 +924,9 @@ function renderControlBarHtml() {
   const defaultEffort = (cid && settings.defaultReasoningEffort) || state.configDefaults?.model_reasoning_effort || 'auto';
   const sandbox = conv.sandbox || eff.sandbox || settings.defaultSandbox || 'workspace-write';
   const locked = (typeof conv.uiLockOverride === 'boolean' ? conv.uiLockOverride : settings.defaultUiLockOverride) !== false;
-  const effectiveModel = eff.model || conv.effectiveModel || defaultModel;
-  const effectiveEffort = eff.reasoningEffort || conv.effectiveReasoningEffort || defaultEffort;
+  const auto = agentAutoModes(conv, eff);
+  const effectiveModel = auto.model ? AUTO_MODEL_LABEL : (eff.model || conv.effectiveModel || conv.model || defaultModel);
+  const effectiveEffort = auto.effort ? AUTO_EFFORT_LABEL : (eff.reasoningEffort || conv.effectiveReasoningEffort || conv.reasoningEffort || defaultEffort);
   const modelSource = !cid ? '全局默认' : conv.model ? '当前对话独立配置' : settings.defaultModel ? '继承全局默认' : 'config.toml';
   const effortSource = !cid ? '全局默认' : conv.reasoningEffort ? '当前对话独立配置' : settings.defaultReasoningEffort ? '继承全局默认' : 'config.toml';
 
@@ -931,14 +950,14 @@ function renderControlBarHtml() {
         <div>
           <div class="muted" style="margin-bottom:4px;">当前模型（下一次调度自动采用）</div>
           <select id="wb-model-sel">
-            <option value="">默认 (${esc(defaultModel)})</option>
+            <option value="">默认 (${esc(defaultModel === AGENT_AUTO ? AUTO_MODEL_LABEL : defaultModel)})</option>
             ${modelOptions(conv.model)}
           </select>
         </div>
         <div>
           <div class="muted" style="margin-bottom:4px;">思考档位 (Reasoning Effort)</div>
           <select id="wb-effort-sel">
-            <option value="">默认 (${esc(defaultEffort)})</option>
+            <option value="">默认 (${esc(defaultEffort === AGENT_AUTO ? AUTO_EFFORT_LABEL : defaultEffort)})</option>
             ${effortOptions(conv.model || defaultModel, conv.reasoningEffort)}
           </select>
         </div>
@@ -1781,7 +1800,9 @@ function bindControlBarEvents() {
     try {
       const res = await api('/api/sync-config', { method: 'POST', body: { conversationId: cid || undefined } });
       if (res.configDefaults) state.configDefaults = res.configDefaults;
-      showToast(res.synced ? (cid ? '已将当前对话模型与档位写入 ~/.codex/config.toml' : '已将默认配置写入 ~/.codex/config.toml') : '没有可写入的模型或档位');
+      if (res.synced) showToast('已将具体配置同步到 ~/.codex/config.toml');
+      else if (res.reason === 'no_concrete_model_or_effort') showToast('智能选择模式仅保存在插件内，无需写入 config.toml');
+      else showToast('没有可写入的模型或档位');
       await pollState(true);
     } catch (err) {
       showToast(`同步失败: ${err.message}`);
@@ -1987,14 +2008,15 @@ function renderHistoryGroups(groups, currentCid) {
       const calls = [...activeJobs, ...history];
       const label = formatConvGroupLabel(cid, conv, calls.find((r) => r.conversationTitle)?.conversationTitle);
       const summary = state.conversationStates?.[cid];
-      const model = conv?.model || summary?.effectiveModel || state.settings?.defaultModel || state.configDefaults?.model || 'auto';
-      const effort = conv?.reasoningEffort || summary?.effectiveReasoningEffort || state.settings?.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
+      const auto = agentAutoModes(conv, summary);
+      const model = auto.model ? AUTO_MODEL_LABEL : (conv?.model || summary?.effectiveModel || state.settings?.defaultModel || state.configDefaults?.model || 'auto');
+      const effort = auto.effort ? AUTO_EFFORT_LABEL : (conv?.reasoningEffort || summary?.effectiveReasoningEffort || state.settings?.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto');
       return `
         <details class="conv-group" data-detail-key="${esc(key)}" ${isDetailOpen(key, idx < 3 || cid === currentCid) ? 'open' : ''}>
           <summary class="conv-group-head">
             <strong>${esc(label)}</strong>
             ${cid === currentCid ? '<span class="badge ok">当前对话</span>' : ''}
-            ${conv?.model || conv?.reasoningEffort ? `<span class="badge">${esc(model.replace(/^gpt-/, ''))} · ${esc(effort)}</span>` : ''}
+            ${auto.model || auto.effort || conv?.model || conv?.reasoningEffort ? `<span class="badge">${esc(model.replace(/^gpt-/, ''))} · ${esc(effort)}</span>` : ''}
             ${activeJobs.length ? `<span class="badge run">运行中 ${activeJobs.length}</span>` : ''}
             <span class="muted">${activeJobs.length + historyCount} 次调用</span>
           </summary>

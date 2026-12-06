@@ -3,7 +3,7 @@
  */
 
 import { readFileSlice } from '../lib/file-tools.mjs';
-import { REASONING_EFFORTS, SANDBOX_MODES } from '../lib/paths.mjs';
+import { AUTO_MAX_REASONING_EFFORT, REASONING_EFFORTS, SANDBOX_MODES } from '../lib/paths.mjs';
 import { HubClient } from './hub-client.mjs';
 
 const SERVER_INFO = {
@@ -78,11 +78,14 @@ const TOOLS = [
         },
         threadId: { type: 'string', description: 'Existing Codex threadId to continue a conversation.' },
         sessionKey: { type: 'string', description: 'Logical session key mapped to a persistent Codex thread.' },
-        model: { type: 'string', description: 'Optional model ID. Omit to follow the Floating Capsule / Workbench selection.' },
+        model: {
+          type: 'string',
+          description: 'Optional concrete model ID. When effectiveDefaults.agentAutoModel from codex_models is true, pass a listed model suited to the task without forceModel. Omit this parameter to use the configured fallback.',
+        },
         reasoningEffort: {
           type: 'string',
           enum: [...REASONING_EFFORTS],
-          description: 'Optional reasoning effort. Omit to follow the Floating Capsule / Workbench selection.',
+          description: `Optional reasoning effort. When effectiveDefaults.agentAutoReasoningEffort from codex_models is true, pass a supported effort suited to task difficulty, up to ${AUTO_MAX_REASONING_EFFORT}, without forceModel. Omit this parameter to use the configured fallback.`,
         },
         sandbox: {
           type: 'string',
@@ -91,7 +94,7 @@ const TOOLS = [
         },
         forceModel: {
           type: 'boolean',
-          description: 'Set true only when the user explicitly requests overriding the UI-locked model/effort for this single call.',
+          description: `Set true only to apply a model or effort explicitly requested by the user for this call. The effectiveDefaults.agentAutoModel and effectiveDefaults.agentAutoReasoningEffort flags already allow Gemini to pass the corresponding choices without forceModel, with automatic effort capped at ${AUTO_MAX_REASONING_EFFORT}.`,
         },
         waitSec: {
           type: 'integer',

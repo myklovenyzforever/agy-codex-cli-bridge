@@ -7,6 +7,7 @@
   const CAPSULE_ID = 'agy-codex-bridge-capsule';
   const PORTAL_ID = 'agy-codex-bridge-portal';
   const USAGE_MONITOR_ID = 'ag-usage-monitor-capsule';
+  const AGENT_AUTO = 'agent';
 
   const TOPBAR_SLOT_ID = 'agy-bridge-topbar-slot';
   const TOPBAR_SLOT_STYLE = 'margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding-right:8px;height:100%;flex-shrink:0;-webkit-app-region:no-drag;';
@@ -573,9 +574,21 @@
     const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
     const conv = getConvSummary(cid);
     const eff = cid && state.codexAccess?.conversationId === cid ? state.effectiveDefaults : null;
-    const model = active?.model || conv?.effectiveModel || eff?.model || state.settings?.defaultModel || state.configDefaults?.model || 'auto';
-    const mName = shortModel(model);
-    const effort = active?.reasoningEffort || conv?.effectiveReasoningEffort || eff?.reasoningEffort || state.settings?.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
+    const prefModel = conv?.model || state.settings?.defaultModel;
+    const prefEffort = conv?.reasoningEffort || state.settings?.defaultReasoningEffort;
+    const smartModel = conv?.agentAutoModel ?? eff?.agentAutoModel ?? (prefModel === AGENT_AUTO);
+    const smartEffort = conv?.agentAutoReasoningEffort ?? eff?.agentAutoReasoningEffort ?? (prefEffort === AGENT_AUTO);
+    const cap = eff?.maxAutoReasoningEffort || 'max';
+    const model = [active?.model, conv?.effectiveModel, eff?.model, prefModel, state.configDefaults?.model]
+      .find((value) => value && value !== AGENT_AUTO) || 'auto';
+    const effort = [active?.reasoningEffort, conv?.effectiveReasoningEffort, eff?.reasoningEffort, prefEffort, state.configDefaults?.model_reasoning_effort]
+      .find((value) => value && value !== AGENT_AUTO) || 'auto';
+    const idleSmartModel = !active && smartModel;
+    const idleSmartEffort = !active && smartEffort;
+    const mName = idleSmartModel ? '智能' : shortModel(model);
+    const effortTag = idleSmartEffort ? `智能≤${cap}` : effort;
+    const modelTitle = idleSmartModel ? '由 Gemini 智能选择' : model;
+    const effortTitle = idleSmartEffort ? `由 Gemini 智能选择（最高 ${cap}）` : effort;
     const qPri = state.quota?.primary;
     const qSec = state.quota?.secondary;
     const qPriRemaining = qPri?.remainingPercent;
@@ -607,7 +620,7 @@
     const recentError = recentFailure && (latestHist.errorPreview || latestHist.error);
     const title = [
       '点击直接打开右侧 Codex Bridge 面板',
-      `模型：${model} · 思考档位：${effort}`,
+      `模型：${modelTitle} · 思考档位：${effortTitle}`,
       `当前阶段：${active ? (phase || '运行中') : (recentFailure ? '任务失败' : '空闲')}`,
       speedText && `输出速度：${speedText}（${speedKind}）`,
       lastStep && `最近步骤：${lastStep}`,
@@ -622,7 +635,7 @@
     const pending = pendingAccess.has(cid);
     const switchTitle = accessError || (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用');
     const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
-    const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effort, qText, refreshingQuota, refreshTitle, accessError]);
+    const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, accessError]);
     if (sig === lastRenderSig && capsuleRoot.firstChild) {
       const labelEl = capsuleShadow.getElementById('cap-label');
       if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
@@ -645,7 +658,7 @@
               <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
             </svg>
             <span id="cap-label">${esc(label)}</span>
-            <span class="pill-tag">${esc(effort)}</span>
+            <span class="pill-tag">${esc(effortTag)}</span>
             <span class="pill-quota${quotaWarning ? ' is-warning' : ''}">${esc(qText)}</span>
             <span class="pill-activity" id="cap-activity">${esc(activity)}</span>
           </button>

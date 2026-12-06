@@ -11,7 +11,7 @@ import { CdpCapsuleInjector } from '../lib/cdp-injector.mjs';
 import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file-tools.mjs';
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
-import { getBridgePaths, getConversationStoragePaths, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
+import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { BridgeStore } from '../lib/store.mjs';
 
 function withTempDir(fn) {
@@ -927,6 +927,166 @@ test('Hub resolves UI lock precedence and HttpBridge enforces auth token', async
   });
 });
 
+test('Gemini model and effort selection independently bypass the UI lock and respect the automatic cap', async () => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const fixedModel = 'fixture-fixed';
+    const taskModel = 'fixture-task';
+    hub._configDefaults = { model: fixedModel, model_reasoning_effort: 'ultra' };
+    hub._modelsCache = [
+      { id: fixedModel, defaultReasoningEffort: 'ultra', supportedReasoningEfforts: ['medium', 'high', 'max', 'ultra'] },
+      { id: taskModel, defaultReasoningEffort: 'ultra', supportedReasoningEfforts: ['max', 'ultra'] },
+      { id: 'lower-efforts', defaultReasoningEffort: 'ultra', supportedReasoningEfforts: ['ultra', 'medium', 'low'] },
+      { id: 'ultra-only', defaultReasoningEffort: 'ultra', supportedReasoningEfforts: ['ultra'] },
+    ];
+    const resolve = (conversationId, request = {}) => hub.resolveEffectiveParams({ conversationId, ...request });
+    try {
+      await hub.updateSettings({ defaultModel: fixedModel, defaultReasoningEffort: 'ultra', defaultSandbox: 'read-only' });
+      await hub.updateConversationState('auto-effort', { reasoningEffort: AGENT_AUTO });
+      await hub.updateConversationState('auto-model', { model: AGENT_AUTO });
+      await hub.updateConversationState('auto-both', { model: AGENT_AUTO, reasoningEffort: AGENT_AUTO });
+
+      assert.deepEqual(resolve('auto-effort', { model: taskModel, reasoningEffort: 'medium', sandbox: 'workspace-write' }), {
+        model: fixedModel, reasoningEffort: 'medium', sandbox: 'read-only',
+        agentAutoModel: false, agentAutoReasoningEffort: true, maxAutoReasoningEffort: 'max', source: 'agent_auto',
+      });
+      assert.deepEqual(resolve('auto-model', { model: taskModel, reasoningEffort: 'low' }), {
+        model: taskModel, reasoningEffort: 'ultra', sandbox: 'read-only',
+        agentAutoModel: true, agentAutoReasoningEffort: false, maxAutoReasoningEffort: 'max', source: 'agent_auto',
+      });
+      assert.deepEqual(resolve('auto-both', { model: taskModel, reasoningEffort: 'ultra' }), {
+        model: taskModel, reasoningEffort: 'max', sandbox: 'read-only',
+        agentAutoModel: true, agentAutoReasoningEffort: true, maxAutoReasoningEffort: 'max', source: 'agent_auto',
+      });
+      assert.equal(resolve('manual', { reasoningEffort: 'medium' }).reasoningEffort, 'ultra');
+      const forced = resolve('auto-both', { model: taskModel, reasoningEffort: 'ultra', forceModel: true });
+      assert.equal(forced.reasoningEffort, 'ultra');
+      assert.equal(forced.source, 'merged');
+      assert.equal(resolve('auto-both', { model: taskModel, forceModel: true }).reasoningEffort, 'max');
+      assert.equal(resolve('auto-both', { model: taskModel, reasoningEffort: 'ultra', forceModel: 'true' }).reasoningEffort, 'max');
+
+      // Model compatibility cannot lift an automatic choice to a model's ultra default.
+      assert.equal(resolve('auto-both', { model: taskModel, reasoningEffort: 'xhigh' }).reasoningEffort, 'max');
+      assert.equal(resolve('auto-both', { model: 'lower-efforts', reasoningEffort: 'ultra' }).reasoningEffort, 'medium');
+      assert.equal(resolve('auto-both', { model: 'ultra-only', reasoningEffort: 'ultra' }).reasoningEffort, 'max');
+      assert.equal(resolve('auto-both', { model: 'lower-efforts', reasoningEffort: 'ultra', forceModel: true }).reasoningEffort, 'ultra');
+
+      const tomlFallback = resolve('auto-both', { model: ` ${AGENT_AUTO} `, reasoningEffort: AGENT_AUTO, forceModel: true });
+      assert.equal(tomlFallback.model, fixedModel);
+      assert.equal(tomlFallback.reasoningEffort, 'max');
+      hub._configDefaults = { model: null, model_reasoning_effort: null };
+      const noConfig = resolve('auto-both');
+      assert.equal(noConfig.model, null);
+      assert.equal(noConfig.reasoningEffort, 'high');
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Smart modes survive persisted defaults and skip their TOML fields in every sync path', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    hub._modelsCache = [];
+    hub._configDefaults = { model: 'toml-model', model_reasoning_effort: 'medium' };
+    const write = t.mock.method(hub.client, 'writeConfigEdits', async () => {});
+    const api = new HttpBridgeServer({ hub });
+    const post = (route, body) => api.dispatchApi('POST', `/api/${route}`, {}, body);
+    const noEdit = { ok: true, synced: false, reason: 'no_concrete_model_or_effort' };
+    try {
+      await post('settings', { settings: {
+        defaultModel: AGENT_AUTO, defaultReasoningEffort: AGENT_AUTO, syncToConfigToml: true,
+      } });
+      const { settings, conversationState } = await post('settings', {
+        conversationId: 'inherited-auto', conversationState: {}, setAsDefault: true, syncNow: true,
+      });
+      assert.equal(conversationState.model, null);
+      assert.equal(conversationState.reasoningEffort, null);
+      assert.equal(settings.defaultModel, 'agent');
+      assert.equal(settings.defaultReasoningEffort, 'agent');
+      assert.deepEqual(await post('sync-config', {}), noEdit);
+      assert.deepEqual(await post('sync-config', { conversationId: 'inherited-auto' }), noEdit);
+      assert.equal(write.mock.callCount(), 0);
+
+      await post('settings', { settings: { defaultModel: null, defaultReasoningEffort: null, syncToConfigToml: false } });
+      assert.deepEqual(await post('sync-config', {}), noEdit);
+      await post('settings', {
+        conversationId: 'scoped-auto', conversationState: { model: AGENT_AUTO, reasoningEffort: AGENT_AUTO }, setAsDefault: true,
+      });
+      const reloaded = new BridgeStore(dir);
+      assert.equal(reloaded.getSettings().defaultModel, 'agent');
+      assert.equal(reloaded.getSettings().defaultReasoningEffort, 'agent');
+      assert.equal(reloaded.getConversationState('scoped-auto').model, 'agent');
+      assert.equal(reloaded.getConversationState('scoped-auto').reasoningEffort, 'agent');
+      const snapshot = await api.dispatchApi('GET', '/api/state', { conversationId: 'inherited-auto' });
+      assert.equal(snapshot.conversationStates['inherited-auto'].agentAutoModel, true);
+      assert.equal(snapshot.conversationStates['scoped-auto'].agentAutoReasoningEffort, true);
+      const { effectiveDefaults } = await api.dispatchApi('GET', '/api/models', { conversationId: 'scoped-auto' });
+      assert.equal(effectiveDefaults.source, 'agent_auto');
+      assert.equal(effectiveDefaults.agentAutoModel, true);
+      assert.equal(effectiveDefaults.agentAutoReasoningEffort, true);
+      assert.equal(effectiveDefaults.maxAutoReasoningEffort, AUTO_MAX_REASONING_EFFORT);
+
+      await post('settings', { conversationId: 'manual-effort', conversationState: { reasoningEffort: 'high' } });
+      const onlyEffort = await post('sync-config', { conversationId: 'manual-effort' });
+      assert.deepEqual(onlyEffort.configDefaults, { model: 'toml-model', model_reasoning_effort: 'high' });
+      await post('settings', { conversationId: 'manual-model', conversationState: { model: 'manual-model' } });
+      const onlyModel = await post('sync-config', { conversationId: 'manual-model' });
+      assert.deepEqual(onlyModel.configDefaults, { model: 'manual-model', model_reasoning_effort: 'high' });
+
+      await post('settings', { settings: { defaultModel: 'global-fixed', syncToConfigToml: true } });
+      assert.deepEqual(write.mock.calls.map(({ arguments: [edits] }) => edits), [
+        [{ keyPath: 'model_reasoning_effort', mergeStrategy: 'replace', value: 'high' }],
+        [{ keyPath: 'model', mergeStrategy: 'replace', value: 'manual-model' }],
+        [{ keyPath: 'model', mergeStrategy: 'replace', value: 'global-fixed' }],
+      ]);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Gemini selections reach Codex thread and turn requests as concrete values', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub.client, 'ensureStarted', async () => {});
+    hub._modelsCache = [];
+    let threads = 0;
+    const startThread = t.mock.method(hub.client, 'startThread', async () => ({ thread: { id: `smart-thread-${++threads}` }, model: 'runtime-model' }));
+    const startTurn = t.mock.method(hub.client, 'startTurn', async ({ threadId }) => {
+      const turn = { id: `turn-${threadId}`, status: 'completed' };
+      hub.client.emit('notification', { method: 'turn/completed', params: { threadId, turn } });
+      return { turn };
+    });
+    const conversationId = 'run-auto';
+    const run = (params) => hub.startAndWaitJob({ cwd: dir, conversationId, prompt: 'Run fixture', ...params });
+    try {
+      await hub.updateConversationState(conversationId, { enabled: true, sandbox: 'read-only', model: AGENT_AUTO, reasoningEffort: AGENT_AUTO });
+      for (const [index, task] of [
+        { params: { model: 'gpt-task', reasoningEffort: 'medium' }, model: 'gpt-task', effort: 'medium' },
+        { params: { model: 'gpt-task', reasoningEffort: 'ultra' }, model: 'gpt-task', effort: 'max' },
+        { params: { model: 'gpt-task', reasoningEffort: 'ultra', forceModel: true }, model: 'gpt-task', effort: 'ultra' },
+        { params: { model: AGENT_AUTO }, model: null, effort: 'high' },
+      ].entries()) {
+        const result = await run(task.params);
+        assert.equal(result.status, 'completed');
+        const [thread] = startThread.mock.calls[index].arguments;
+        const [turn] = startTurn.mock.calls[index].arguments;
+        assert.equal(thread.model, task.model);
+        assert.equal(thread.config.model_reasoning_effort, task.effort);
+        assert.equal(turn.model, task.model || 'runtime-model');
+        assert.equal(turn.effort, task.effort);
+        assert.equal(result.model, turn.model);
+        assert.equal(result.reasoningEffort, task.effort);
+      }
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
 test('connection probes use live RPC and scoped settings through the Hub and HTTP bridge', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -997,6 +1157,16 @@ test('connection probes use live RPC and scoped settings through the Hub and HTT
       assert.equal(configured.ok, true);
       assert.equal(configured.model, config.model);
       assert.equal(configured.reasoningEffort, config.model_reasoning_effort);
+
+      config.model = null;
+      config.model_reasoning_effort = null;
+      await hub.updateConversationState('conv-auto', { model: AGENT_AUTO, reasoningEffort: AGENT_AUTO });
+      const smart = await post('conv-auto');
+      assert.equal(smart.ok, true);
+      assert.equal(smart.model, 'auto');
+      assert.equal(smart.reasoningEffort, 'high');
+      assert.match(smart.message, /智能选模 \/ 智能调档（最高 max）/);
+      assert.doesNotMatch(smart.message, /模型未在列表/);
     } finally {
       await server.stop();
       await hub.shutdown();
@@ -1665,6 +1835,47 @@ test('capsule shows a short model, an effort-only tag, the brand vector and the 
   overlay.dispose();
 });
 
+test('Capsule shows independent smart settings when idle and concrete selections while running', () => {
+  const { context, load, byId } = createCapsuleWindow();
+  const now = 1800000000000;
+  context.Date = class extends Date { static now() { return now; } };
+  const overlay = load();
+  const base = overlay.getState();
+  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
+  const node = (id) => shadow.getElementById(id);
+  const markup = () => node('root').innerHTML;
+  const show = (agentAutoModel, agentAutoReasoningEffort, activeJobs = []) => overlay.updateState({
+    ...base,
+    conversationStates: { current: {
+      enabled: true, effectiveModel: 'gpt-fallback', effectiveReasoningEffort: 'high', agentAutoModel, agentAutoReasoningEffort,
+    } },
+    activeJobs,
+  });
+  try {
+    show(true, false);
+    assert.equal(node('cap-label').textContent, 'Codex · 智能');
+    assert.match(markup(), /class="pill-tag">high<\/span>/);
+    show(false, true);
+    assert.equal(node('cap-label').textContent, 'Codex · fallback');
+    assert.match(markup(), /class="pill-tag">智能≤max<\/span>/);
+    show(true, true);
+    assert.equal(node('cap-label').textContent, 'Codex · 智能');
+    assert.match(node('cap-btn').getAttribute('title'), /模型：由 Gemini 智能选择 · 思考档位：由 Gemini 智能选择（最高 max）/);
+
+    for (const reasoningEffort of ['medium', 'max']) {
+      show(true, true, [{ conversationId: 'current', model: 'gpt-6.2-sol', reasoningEffort, durationMs: 2400 }]);
+      assert.equal(node('cap-label').textContent, 'Codex · 6.2-sol · 2.4s');
+      assert.ok(markup().includes(`<span class="pill-tag">${reasoningEffort}</span>`));
+      assert.ok(node('cap-btn').getAttribute('title').includes(`模型：gpt-6.2-sol · 思考档位：${reasoningEffort}`));
+    }
+    show(true, true);
+    assert.equal(node('cap-label').textContent, 'Codex · 智能');
+    assert.match(markup(), /class="pill-tag">智能≤max<\/span>/);
+  } finally {
+    overlay.dispose();
+  }
+});
+
 test('Capsule gives the week window priority and marks critically low quota in text', () => {
   const { load, byId } = createCapsuleWindow();
   const overlay = load();
@@ -2313,6 +2524,82 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
 });
 
+test('Sidecar offers one smart preset per selector and shows actual parameters for running tasks', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const write = t.mock.method(hub.client, 'writeConfigEdits', async () => {});
+    hub._modelsCache = [{ id: 'fixed-model', supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'medium' }];
+    hub._configDefaults = { model: 'toml-model', model_reasoning_effort: 'high' };
+    const conversationId = 'smart-panel';
+    await hub.updateConversationState(conversationId, { enabled: true, model: 'fixed-model', reasoningEffort: 'medium' });
+    const panel = mountSidecarFixture(hub, conversationId);
+    const { node } = panel;
+    const modelLabel = '由 Gemini 智能选择（按任务匹配模型）';
+    const effortLabel = '由 Gemini 智能选择（按难度调档 · 最高 max）';
+    const control = () => node('mon-control-slot').innerHTML;
+    const settings = () => node('tab-content').innerHTML;
+    const choose = async (id, value) => {
+      const field = node(id);
+      field.value = value;
+      field.dispatchEvent(new Event('change'));
+      await panel.flush();
+    };
+    const checkOptions = (html, id, label, selected) => {
+      const select = new RegExp(`<select id="${id}">([\\s\\S]*?)<\/select>`).exec(html)?.[1];
+      assert.ok(select, `Missing select ${id}`);
+      const options = [...select.matchAll(/<option value="([^"]*)"([^>]*)>([^<]*)<\/option>/g)];
+      assert.equal(options[0][1], '');
+      assert.equal(options[1][1], 'agent');
+      assert.equal(options[1][2].includes('selected'), selected);
+      assert.equal(options[1][3], label);
+      assert.equal(options.filter((option) => option[1] === 'agent').length, 1);
+      return options.map((option) => option[1]);
+    };
+    try {
+      await panel.flush();
+      checkOptions(control(), 'wb-model-sel', modelLabel, false);
+      assert.deepEqual(checkOptions(control(), 'wb-effort-sel', effortLabel, false), ['', 'agent', 'low', 'medium']);
+      await choose('wb-model-sel', AGENT_AUTO);
+      checkOptions(control(), 'wb-model-sel', modelLabel, true);
+      assert.ok(checkOptions(control(), 'wb-effort-sel', effortLabel, false).includes('ultra'));
+      assert.match(control(), /当前生效：<strong>智能选模 \/ medium<\/strong>/);
+      await choose('wb-effort-sel', AGENT_AUTO);
+      checkOptions(control(), 'wb-effort-sel', effortLabel, true);
+      assert.match(node('top-sub').textContent, /智能选模 \/ 智能调档 \(≤max\).*空闲/);
+
+      await panel.showTab('settings');
+      checkOptions(settings(), 'set-default-model', modelLabel, false);
+      checkOptions(settings(), 'set-default-effort', effortLabel, false);
+      await choose('set-default-model', AGENT_AUTO);
+      await choose('set-default-effort', AGENT_AUTO);
+      checkOptions(settings(), 'set-default-model', modelLabel, true);
+      checkOptions(settings(), 'set-default-effort', effortLabel, true);
+      assert.equal(hub.store.getSettings().defaultModel, 'agent');
+      assert.equal(hub.store.getSettings().defaultReasoningEffort, 'agent');
+      node('wb-sync-toml').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.equal(node('toast-box').textContent, '智能选择模式仅保存在插件内，无需写入 config.toml');
+      assert.equal(write.mock.callCount(), 0);
+
+      await panel.showTab('monitor');
+      await choose('wb-model-sel', '');
+      await choose('wb-effort-sel', '');
+      assert.match(control(), /默认 \(智能选模\)/);
+      assert.match(control(), /默认 \(智能调档 \(≤max\)\)/);
+      hub.store.createJob({ jobId: 'smart-job', conversationId, model: 'gpt-6.2-sol', reasoningEffort: 'medium' });
+      await panel.poll();
+      assert.match(node('top-sub').textContent, /智能选模 \/ 智能调档 \(≤max\).*运行中 1 项/);
+      assert.match(node('mon-active-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
+      assert.match(node('mon-inspector-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
+      await panel.showTab('history');
+      assert.match(node('hist-list-slot').innerHTML, /class="badge">智能选模 · 智能调档 \(≤max\)<\/span>/);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
 test('Sidecar sets effective defaults without freezing inherited conversation settings', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -2874,6 +3161,12 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
       const list = await rpc(2, 'tools/list');
       const toolNames = list.result.tools.map((t) => t.name);
       assert.deepEqual(toolNames, ['codex_models', 'codex_run', 'codex_wait', 'codex_sessions', 'codex_read_slice', 'codex_ui']);
+      const runParams = list.result.tools.find((tool) => tool.name === 'codex_run').inputSchema.properties;
+      assert.match(runParams.model.description, /effectiveDefaults\.agentAutoModel.*without forceModel/);
+      assert.match(runParams.reasoningEffort.description, /effectiveDefaults\.agentAutoReasoningEffort.*up to max.*without forceModel/);
+      assert.match(runParams.forceModel.description, /explicitly requested by the user.*effectiveDefaults\.agentAutoModel.*effectiveDefaults\.agentAutoReasoningEffort/);
+      assert.ok(runParams.reasoningEffort.enum.includes('ultra'));
+      assert.ok(!runParams.reasoningEffort.enum.includes(AGENT_AUTO));
 
       const sliceRes = await rpc(3, 'tools/call', {
         name: 'codex_read_slice',
