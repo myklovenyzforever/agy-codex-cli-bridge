@@ -1,7 +1,7 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "AGY-Codex-Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "repository": "https://github.com/myklovenyzforever/agy-codex-cli-bridge",
   "description": "Antigravity to OpenAI Codex CLI bridge with topbar floating capsule, native Right Sidecar panel, per-conversation ON/OFF hard gate, live model & reasoning effort switcher, large-file slice reader, and unlimited async job control.",

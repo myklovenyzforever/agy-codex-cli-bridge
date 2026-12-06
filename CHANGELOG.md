@@ -2,7 +2,7 @@
 
 All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
-## [Unreleased] — 2026-12-06
+## [1.2.0] - 2026-12-06 — 按对话独立隔离、共享顶栏胶囊与界面交互升级
 
 ### ✨ 新增与改进 (Added & Changed)
 
