@@ -2,6 +2,23 @@
 
 All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
+## [Unreleased] — 2026-12-06
+
+### ✨ 新增与改进 (Added & Changed)
+
+- **全处统一无背景新版 OpenAI Blossom 矢量图标**
+  - 移除旧版深色圆角方框底板，采用 6 重旋转对称、7 处内部留白完全透明（中心六边形 + 6 个花瓣孔）的新版 OpenAI Blossom 纯矢量轮廓（`viewBox="0 0 24 24"`）；
+  - 插件清单图标（`assets/logo.svg`）、顶栏胶囊徽标（`sidecars/panel/overlay-client.js`）、右侧栏标头图标（`sidecars/panel/web/app.js`）与网页 Favicon（`sidecars/panel/web/index.html`）共用同一条矢量路径，随浅色/深色主题自动切换高对比黑白前景且零底色遮挡。
+- **窗口右上角共享胶囊停靠槽（`#agy-bridge-topbar-slot`）**
+  - 在 Antigravity 顶部菜单栏 `[data-testid="title-menu-bar"]` 右侧挂载共享停靠容器（24px 紧凑胶囊高度、OpenAI 品牌绿主题色、`role="switch"` 无障碍语义与卸载空槽自动清理），支持与 `AGY-StepCode-Bridge` 等多桥接插件胶囊在窗口右上角整齐并排停靠。
+- **与 `AGY-StepCode-Bridge` 的双桥接按对话协同规则**
+  - 更新 `rules/AGENTS.md` 与 `skills/codex-bridge/SKILL.md`：单边开关开启时默认委派对应 CLI；同一对话同时开启 Codex 与 StepCode 时按用户点名（Codex 或 StepCode / Step 5）路由，需要多模型对比或交叉审查时支持并行调用；当前对话关闭 Codex（`CODEX_DISABLED`）时不拦截已开启的其他 CLI 桥接插件。
+- **右侧栏「一键下滑到底」与轮询防跳回贴底跟随**
+  - 新增右下角悬浮 `↓ 一键到底` 按钮（`#btn-scroll-bottom`）与任务详情卡片右上角 `↓ 到底部` 快捷按钮（`#btn-inspector-bottom`）；
+  - 升级 `patchSlotHtml()` 滚动保位策略：位于底部（或点击一键到底后）在 1.6 秒实时轮询增长时自动紧跟最新步骤与长回复，手动上滑翻阅时稳固保留外层页面与内部回复框阅读位置。
+- **Schema v3 按对话独立存储配置与历史**
+  - 升级后端存储结构至 `conversations/<id>/state.json` 与 `conversations/<id>/history.jsonl`，每个 AGY 对话独立记忆各自的开关、模型、思考档位、沙盒策略与调用历史，修复跨对话切换时的胶囊计时串台并支持按对话自动归类记录。
+
 ## [1.1.0] - 2026-12-03 — 首个正式开源版 (Initial Public Release)
 
 ### ✨ 核心功能 (Features)

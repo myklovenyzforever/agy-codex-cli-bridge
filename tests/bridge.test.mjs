@@ -919,19 +919,47 @@ test('composer, pane with and without usage-monitor, and fixed fallback stay sta
   assert.equal(own.parentElement, null);
 });
 
+function assertInlineBlossom(html, className) {
+  const asset = readFileSync(join(PLUGIN_ROOT, 'assets/logo.svg'), 'utf8');
+  const icon = html.match(new RegExp(`<svg\\b[^>]*\\bclass="${className}"[^>]*>[\\s\\S]*?</svg>`))?.[0];
+  assert.ok(icon, `missing inline ${className} SVG`);
+  for (const attribute of [/\bviewBox="([^"]+)"/, /<path\b[^>]*\sd="([^"]+)"/]) {
+    const expected = asset.match(attribute)?.[1];
+    assert.ok(expected, `missing ${attribute} in logo.svg`);
+    assert.equal(icon.match(attribute)?.[1], expected, className);
+  }
+  assert.match(icon, /<path\b[^>]*\bfill="currentColor"/);
+  assert.match(icon, /<path\b[^>]*\bfill-rule="evenodd"/);
+  assert.doesNotMatch(icon, /<rect\b/i);
+}
+
+test('the transparent plugin logo supplies the light and dark favicon', () => {
+  const asset = readFileSync(join(PLUGIN_ROOT, 'assets/logo.svg'), 'utf8');
+  assert.doesNotMatch(asset, /<rect\b/i);
+  assert.equal(asset.match(/<path\b/g)?.length, 1);
+  assert.match(asset, /<path\b[^>]*\bfill="#000000"/);
+  assert.match(asset, /<path\b[^>]*\bfill-rule="evenodd"/);
+  assert.match(asset, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*path\s*\{\s*fill:\s*#ffffff\b/i);
+
+  const page = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/index.html'), 'utf8');
+  const head = page.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i)?.[1];
+  const favicon = head?.match(/<link\b[^>]*\brel="icon"[^>]*>/i)?.[0];
+  assert.ok(favicon, 'missing favicon in the Sidecar head');
+  assert.match(favicon, /\btype="image\/svg\+xml"/);
+  assert.match(favicon, /\bhref="\/logo\.svg"/);
+});
+
 test('capsule shows a short model, an effort-only tag, the brand vector and the quota', () => {
   const { load, byId } = createCapsuleWindow();
   const overlay = load();
   const root = byId('agy-codex-bridge-capsule').shadowRoot.getElementById('root');
-  const asset = readFileSync(join(PLUGIN_ROOT, 'assets/logo.svg'), 'utf8');
-  const path = asset.match(/<path [^>]*\bd="([^"]+)"/)[1];
   const base = { ...overlay.getState(), settings: { uiTheme: 'light', defaultModel: 'gpt-6.2-astra', defaultReasoningEffort: 'max' } };
   const current = { conversationId: 'current', model: 'gpt-6.2-astra', reasoningEffort: 'max', durationMs: 2400 };
   overlay.updateState({ ...base, quota: { primary: { windowHours: 5, remainingPercent: 80 } } });
   assert.match(root.innerHTML, /class="pill-wrap"/);
   assert.match(root.innerHTML, /aria-checked="false"/);
   assert.match(root.innerHTML, /○ 关/);
-  assert.ok(root.innerHTML.includes('d="' + path + '"'));
+  assertInlineBlossom(root.innerHTML, 'brand-icon');
   assert.match(root.innerHTML, /<svg class="brand-icon" width="13" height="13"/);
   assert.match(root.innerHTML, /<span>Codex · 6\.2-astra<\/span>\s*<span class="pill-tag">max<\/span>\s*<span class="pill-quota">5h 80%<\/span>/);
   overlay.updateState({ ...base, settings: { ...base.settings, uiTheme: 'dark' },
@@ -1052,6 +1080,7 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   runInNewContext(source, { document, window, URL, URLSearchParams, setInterval: (cb) => { poll = cb; } });
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(requests, [null]);
+  assertInlineBlossom(root.innerHTML, 'brand-logo');
   window.sidecar.conversationId = ' convA ';
   poll();
   await new Promise((r) => setImmediate(r));
