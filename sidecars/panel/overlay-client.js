@@ -67,6 +67,13 @@
   let currentTheme = 'dark';
   const pendingAccess = new Map();
   const acknowledgedAccess = new Map();
+  const failedAccess = new Map();
+  const PHASE_LABELS = {
+    starting: '准备中', connecting: '连接中', starting_thread: '新建线程', resuming_thread: '恢复线程',
+    running_turn: '启动轮次', thinking: '思考中', running_command: '执行命令', running_tool: '调用工具',
+    editing_files: '修改文件', responding: '生成回复',
+  };
+  const quotaDateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', hour12: false });
 
   function esc(str) {
     return String(str ?? '')
@@ -220,8 +227,8 @@
   }
 
   function shortModel(name) {
-    const s = String(name || 'auto');
-    return s.replace(/^gpt-/i, '').replace(/^codex-/i, '');
+    const short = String(name || 'auto').replace(/^gpt-/i, '').replace(/^codex-/i, '');
+    return short.length > 22 ? `${short.slice(0, 21)}…` : short;
   }
 
   function fmtDur(ms) {
@@ -319,6 +326,7 @@
       --cb-accent-tag: #a7f3d0;
       --cb-off: #e11d48;
       --cb-failed: #fb7185;
+      --cb-quota-warn: #fda4af;
     }
     .theme-light {
       color-scheme: light;
@@ -332,6 +340,7 @@
       --cb-accent-tag: #065f46;
       --cb-off: #dc2626;
       --cb-failed: #e87991;
+      --cb-quota-warn: #b91c1c;
     }
     .pill-wrap {
       height: 24px; border-radius: 999px; border: 1px solid var(--cb-border);
@@ -341,6 +350,7 @@
     .pill-wrap:hover, .pill-wrap.running { border-color: var(--cb-accent); }
     .pill-wrap.running { box-shadow: 0 0 0 2px var(--cb-accent-bg); }
     .pill-wrap.failed { border-color: var(--cb-failed); }
+    .pill-wrap.access-error { border-color: var(--cb-failed); box-shadow: 0 0 0 1px var(--cb-failed); }
     .pill-switch, .pill { font-family: inherit; line-height: 1; }
     .pill-switch {
       height: 100%; padding: 0 8px; font-size: 11px; font-weight: 700;
@@ -378,7 +388,12 @@
       color: var(--cb-accent-tag); border: 1px solid var(--cb-accent); font-size: 11px; font-weight: 700;
     }
     .pill-quota { color: var(--cb-muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .pill-quota:empty { display: none; }
+    .pill-quota.is-warning { color: var(--cb-quota-warn); font-weight: 750; }
+    .pill-activity {
+      max-width: 72px; overflow: hidden; text-overflow: ellipsis;
+      color: var(--cb-muted); font-size: 10.5px; font-variant-numeric: tabular-nums;
+    }
+    .pill-quota:empty, .pill-activity:empty { display: none; }
   `;
 
   capsuleShadow.innerHTML = `<style>${CAPSULE_CSS}</style><div id="root"></div>`;
@@ -468,6 +483,7 @@
     if (!cid) return openRightSidebar();
     if (pendingAccess.has(cid)) return;
     const nextEnabled = !isConversationEnabled(cid);
+    failedAccess.delete(cid);
     pendingAccess.set(cid, nextEnabled);
     if (state.codexAccess?.conversationId !== cid) state.effectiveDefaults = {};
     state.codexAccess = { conversationId: cid, enabled: nextEnabled, scope: 'conversation' };
@@ -478,6 +494,7 @@
         method: 'POST',
         body: { conversationId: cid, enabled: nextEnabled },
       });
+      if (disposed) return;
       if (res?.settings) state.settings = res.settings;
       const summary = res?.conversationStates?.[cid];
       if (summary) {
@@ -485,15 +502,18 @@
         if (Number.isFinite(summary.updatedAt)) acknowledgedAccess.set(cid, summary);
       }
       displayAccess(cid, res?.codexAccess?.enabled ?? nextEnabled);
-      if (state.codexAccess.conversationId === cid && res?.codexAccess) {
+      if (state.codexAccess?.conversationId === cid && res?.codexAccess) {
         state.codexAccess = res.codexAccess;
         if (res.effectiveDefaults) state.effectiveDefaults = res.effectiveDefaults;
       }
-    } catch {
+    } catch (err) {
+      if (disposed) return;
       displayAccess(cid, !nextEnabled);
+      const message = String(err?.message || '连接异常').replace(/\s+/g, ' ').slice(0, 160);
+      failedAccess.set(cid, { message, expiresAt: Date.now() + 4000 });
     } finally {
       pendingAccess.delete(cid);
-      renderCapsule();
+      if (!disposed) renderCapsule();
     }
   }
 
@@ -532,6 +552,17 @@
     return fallback;
   }
 
+  function formatQuotaTime(ms) {
+    return Number.isFinite(ms) && ms > 0 ? quotaDateFormat.format(ms) : '';
+  }
+
+  function describeQuotaWindow(win, fallback) {
+    const label = quotaWinLabel(win, false, fallback);
+    if (win?.remainingPercent == null) return `${label}：暂无数据`;
+    const reset = formatQuotaTime(Number(win.resetsAt) * 1000);
+    return `${label}：剩余 ${win.remainingPercent}%${reset ? `（${reset} 重置）` : ''}`;
+  }
+
   function renderCapsule() {
     const prefTheme = state?.settings?.uiTheme || 'auto';
     currentTheme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : detectTheme();
@@ -542,43 +573,81 @@
     const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
     const conv = getConvSummary(cid);
     const eff = cid && state.codexAccess?.conversationId === cid ? state.effectiveDefaults : null;
-    const mName = shortModel(active?.model || conv?.effectiveModel || eff?.model || state.settings?.defaultModel || state.configDefaults?.model || 'auto');
+    const model = active?.model || conv?.effectiveModel || eff?.model || state.settings?.defaultModel || state.configDefaults?.model || 'auto';
+    const mName = shortModel(model);
     const effort = active?.reasoningEffort || conv?.effectiveReasoningEffort || eff?.reasoningEffort || state.settings?.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
     const qPri = state.quota?.primary;
     const qSec = state.quota?.secondary;
-    const qBadgeWin = qPri?.remainingPercent != null ? qPri : (qSec?.remainingPercent != null ? qSec : null);
+    const qPriRemaining = qPri?.remainingPercent;
+    const qSecRemaining = qSec?.remainingPercent;
+    const showSecondary = qSecRemaining != null && (qPriRemaining == null || qSecRemaining <= 20
+      || (qSecRemaining <= 35 && qSecRemaining < qPriRemaining));
+    const qBadgeWin = showSecondary ? qSec : (qPriRemaining != null ? qPri : null);
+    const quotaBlocked = state.quota?.ordinaryUsageAllowed === false;
+    const quotaWarning = quotaBlocked || qBadgeWin?.remainingPercent <= 15;
     const qText = qBadgeWin
-      ? `${quotaWinLabel(qBadgeWin, true, qBadgeWin === qSec ? '周' : '5h')} ${qBadgeWin.remainingPercent}%`
-      : '';
+      ? `${quotaWinLabel(qBadgeWin, true, showSecondary ? '周' : '5h')} ${qBadgeWin.remainingPercent}%${quotaWarning ? '!' : ''}`
+      : (quotaBlocked ? '额度受限!' : '');
 
     const label = active ? `Codex · ${mName} · ${fmtDur(getLiveElapsedMs(active))}` : `Codex · ${mName}`;
-    const failureAge = Date.now() - Date.parse(latestHist?.finishedAt);
+    const now = Date.now();
+    const failureAge = now - Date.parse(latestHist?.finishedAt);
     const recentFailure = latestHist?.status === 'failed' && failureAge >= 0 && failureAge < 30_000;
     const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
+    const failure = failedAccess.get(cid);
+    const accessError = failure?.expiresAt > now ? `开关切换失败：${failure.message}` : '';
+    const phase = active?.phase ? (PHASE_LABELS[active.phase] || active.phase) : '';
+    const streamTps = active?.speed?.streamTps;
+    const tps = streamTps || active?.speed?.currentTps;
+    const speedText = Number.isFinite(tps) && tps > 0 ? `${tps.toFixed(1)} tok/s` : '';
+    const speedKind = streamTps ? (active.speed.estimated ? '流式估算' : '实时') : '上轮实测';
+    const runningTool = ['running_command', 'running_tool', 'editing_files'].includes(active?.phase);
+    const activity = runningTool ? phase : (speedText || phase);
+    const lastStep = (active || latestHist)?.lastStep;
+    const recentError = recentFailure && (latestHist.errorPreview || latestHist.error);
+    const title = [
+      '点击直接打开右侧 Codex Bridge 面板',
+      `模型：${model} · 思考档位：${effort}`,
+      `当前阶段：${active ? (phase || '运行中') : (recentFailure ? '任务失败' : '空闲')}`,
+      speedText && `输出速度：${speedText}（${speedKind}）`,
+      lastStep && `最近步骤：${lastStep}`,
+      recentError && `最近错误：${String(recentError).slice(0, 160)}`,
+      describeQuotaWindow(qPri, '5h 窗口'),
+      describeQuotaWindow(qSec, '7 天周额度'),
+      `配额更新：${formatQuotaTime(state.quota?.fetchedAt) || '暂无时间'}`,
+      quotaBlocked && '当前额度已受限',
+      accessError,
+    ].filter(Boolean).join('\n');
 
     const pending = pendingAccess.has(cid);
+    const switchTitle = accessError || (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用');
     const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
-    const sig = `${cid}|${themeCls}|${isOn}|${pending}|${statusClass}|${mName}|${effort}|${qText}|${refreshingQuota}|${refreshTitle}`;
+    const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effort, qText, refreshingQuota, refreshTitle, accessError]);
     if (sig === lastRenderSig && capsuleRoot.firstChild) {
       const labelEl = capsuleShadow.getElementById('cap-label');
       if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
+      const activityEl = capsuleShadow.getElementById('cap-activity');
+      if (activityEl && activityEl.textContent !== activity) activityEl.textContent = activity;
+      const button = capsuleShadow.getElementById('cap-btn');
+      if (button?.getAttribute('title') !== title) button?.setAttribute('title', title);
       return;
     }
     lastRenderSig = sig;
 
     capsuleRoot.innerHTML = `
       <div class="${themeCls}">
-        <div class="pill-wrap${statusClass}">
-          <button type="button" role="switch" aria-checked="${isOn}" aria-label="当前对话的 Codex 开关" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用'}">
-            <span>${isOn ? '● 开' : '○ 关'}</span>
+        <div class="pill-wrap${statusClass}${accessError ? ' access-error' : ''}">
+          <button type="button" role="switch" aria-checked="${isOn}" aria-label="当前对话的 Codex 开关" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${esc(switchTitle)}">
+            <span>${isOn ? '● 开' : '○ 关'}${accessError ? ' !' : ''}</span>
           </button>
-          <button type="button" class="pill" id="cap-btn" title="点击直接打开右侧 Codex Bridge 面板">
+          <button type="button" class="pill" id="cap-btn" title="${esc(title)}">
             <svg class="brand-icon${active ? ' running' : ''}" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
               <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
             </svg>
             <span id="cap-label">${esc(label)}</span>
             <span class="pill-tag">${esc(effort)}</span>
-            <span class="pill-quota">${esc(qText)}</span>
+            <span class="pill-quota${quotaWarning ? ' is-warning' : ''}">${esc(qText)}</span>
+            <span class="pill-activity" id="cap-activity">${esc(activity)}</span>
           </button>
           <button type="button" class="pill-refresh ${refreshingQuota ? 'is-spinning' : ''}" id="cap-refresh" ${refreshingQuota ? 'disabled' : ''} title="${refreshTitle}" aria-label="刷新额度" aria-busy="${refreshingQuota}">
             <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -624,11 +693,15 @@
   }
   dockTimer = setInterval(() => {
     ensureMounted();
+    const now = Date.now();
+    for (const [cid, failure] of failedAccess) {
+      if (failure.expiresAt <= now) failedAccess.delete(cid);
+    }
     renderCapsule();
   }, 1500);
 
   window[GLOBAL_KEY] = {
-    version: cfg.version || '1.2.0',
+    version: cfg.version || '1.3.0',
     isOpen: () => false,
     getState: () => state,
     getStateReceivedAt: () => stateReceivedAt,

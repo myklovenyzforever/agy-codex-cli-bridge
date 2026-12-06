@@ -1,6 +1,6 @@
 {
   "name": "agy-codex-cli-bridge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Visual bridge plugin connecting Google Antigravity IDE to local OpenAI Codex CLI (codex app-server) with topbar floating capsule, native Right Sidecar panel, per-conversation ON/OFF gate, live model/effort selector, and unlimited async execution.",
   "type": "module",
   "license": "MIT",

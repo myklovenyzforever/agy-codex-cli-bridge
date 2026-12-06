@@ -57,6 +57,7 @@ let state = {
   effectiveDefaults: {},
   models: [],
   quota: null,
+  health: {},
   diagnostics: {},
   activeJobs: [],
   conversationId: null,
@@ -73,7 +74,12 @@ let detailRequestKey = '';
 let historySearch = '';
 let historyModel = '';
 let historyScope = 'grouped';
-let steerDraft = '';
+const steerDrafts = new Map();
+const steerPending = new Set();
+const cancelPending = new Set();
+const threadPending = new Set();
+const replyViewPrefs = new Map();
+const timeoutDrafts = new Map();
 let pendingTheme = null;
 let toastTimer = null;
 let lastDynamicSig = '';
@@ -83,8 +89,15 @@ let lastActiveListSig = '';
 let lastInspectorSig = '';
 let lastHistListSig = '';
 let pollTimer = null;
+let liveTickTimer = null;
 let currentPoll = null;
 let refreshingQuota = false;
+let clearingHistory = false;
+let savingTimeouts = false;
+let pollFailureCount = 0;
+let stateReceivedAt = Date.now();
+let inlineConfirmCleanup = null;
+let lastHealthSig = '';
 
 // Preserve interactive UI state across 1.6s live polls so scrollbars & dropdowns never snap back
 const openDetailKeys = new Set();
@@ -301,6 +314,104 @@ function fmtDur(ms) {
   return `${h}h ${totalMin % 60}m`;
 }
 
+function updateLiveDurations() {
+  const now = Date.now();
+  for (const el of document.querySelectorAll?.('[data-live-dur]') || []) {
+    const base = Number(el.getAttribute('data-base-dur')) || 0;
+    el.textContent = fmtDur(base + Math.max(0, now - stateReceivedAt));
+  }
+  for (const el of document.querySelectorAll?.('[data-relative-time]') || []) {
+    const raw = el.getAttribute('data-relative-time');
+    const ms = Number(raw);
+    if (!Number.isFinite(ms) || ms <= 0) continue;
+    const prefix = el.getAttribute('data-relative-prefix') || '';
+    el.textContent = `${prefix}${formatRelativeTime(ms)}`;
+  }
+}
+
+const PHASE_ZH = {
+  starting: '准备中',
+  connecting: '连接服务中',
+  starting_thread: '创建会话中',
+  resuming_thread: '恢复会话中',
+  running_turn: '启动任务中',
+  thinking: '思考推理中',
+  running_command: '运行命令中',
+  running_tool: '调用工具中',
+  editing_files: '修改文件中',
+  responding: '生成回复中',
+  completed: '已完成',
+  cancelled: '已中止',
+  failed: '已失败',
+  interrupted: '已中断',
+};
+
+function phaseZh(phase) {
+  return PHASE_ZH[phase] || phase || '准备中';
+}
+
+function formatClock(value) {
+  const ms = typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear()
+    && d.getMonth() === now.getMonth()
+    && d.getDate() === now.getDate();
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return sameDay ? time : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${time}`;
+}
+
+function formatRelativeTime(value) {
+  const ms = typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const diff = Math.max(0, Date.now() - ms);
+  const sec = Math.floor(diff / 1000);
+  if (sec < 10) return '刚刚';
+  if (sec < 60) return `${sec} 秒前`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} 小时前`;
+  return `${Math.floor(hr / 24)} 天前`;
+}
+
+function getHealthState() {
+  const health = state.health && typeof state.health === 'object' ? state.health : {};
+  const diag = state.diagnostics || {};
+  return {
+    ...diag,
+    ...health,
+    cliFound: health.cliFound ?? diag.cliFound,
+    connected: health.connected ?? diag.connected,
+    requiresLogin: health.requiresLogin ?? diag.requiresLogin,
+  };
+}
+
+function currentConversationLabel() {
+  const cid = getCurrentConvId();
+  if (!cid) return '当前对话';
+  const conv = state.conversationState?.conversationId === cid
+    ? state.conversationState
+    : state.conversationStates?.[cid];
+  const group = (state.conversationGroups || []).find((g) => g.conversationId === cid);
+  const title = conv?.title || group?.state?.title || group?.history?.find((r) => r.conversationTitle)?.conversationTitle;
+  return title ? `${title} (#${cid.slice(0, 8)})` : `对话 #${cid.slice(0, 8)}`;
+}
+
+function quotaWarningText(quota) {
+  if (!quota) return '';
+  if (quota.ordinaryUsageAllowed === false || quota.rateLimitReachedType) return '额度已耗尽';
+  const windows = [quota.primary, quota.secondary].filter(Boolean);
+  if (windows.some((win) => Number(win.remainingPercent) <= 15)) return '额度偏低';
+  return '';
+}
+
+function quotaFreshnessText(quota) {
+  if (!quota?.fetchedAt) return '尚未更新';
+  return `更新于 ${formatRelativeTime(quota.fetchedAt)}`;
+}
+
 function fmtReset(epochSec) {
   if (!epochSec) return '';
   const diff = Number(epochSec) * 1000 - Date.now();
@@ -322,6 +433,104 @@ function showToast(msg) {
   toastTimer = setTimeout(() => {
     box.hidden = true;
   }, 3000);
+}
+
+function closeInlineConfirm() {
+  const cleanup = inlineConfirmCleanup;
+  inlineConfirmCleanup = null;
+  if (cleanup) cleanup();
+}
+
+function confirmDestructive({ title, message, confirmText = '确认', danger = true }) {
+  closeInlineConfirm();
+  return new Promise((resolve) => {
+    let settled = false;
+    let dialog = null;
+    let onKeyDown = null;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (onKeyDown) document.removeEventListener?.('keydown', onKeyDown, true);
+      if (dialog) {
+        try { dialog.close?.(); } catch {}
+        dialog.remove?.();
+      }
+      const slot = document.getElementById('confirm-slot');
+      if (slot) slot.innerHTML = '';
+      inlineConfirmCleanup = null;
+      resolve(Boolean(ok));
+    };
+
+    try {
+      if (typeof document.createElement === 'function') {
+        dialog = document.createElement('dialog');
+        dialog.className = 'confirm-dialog';
+        dialog.setAttribute?.('aria-label', title);
+        dialog.innerHTML = `
+          <div class="confirm-card">
+            <div class="confirm-title">${esc(title)}</div>
+            <div class="confirm-message">${esc(message)}</div>
+            <div class="confirm-actions">
+              <button type="button" class="btn" data-confirm-cancel>取消</button>
+              <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-confirm-ok>${esc(confirmText)}</button>
+            </div>
+          </div>`;
+        if (typeof dialog.showModal === 'function' && document.body?.appendChild) {
+          document.body.appendChild(dialog);
+          dialog.showModal();
+          dialog.querySelector?.('[data-confirm-cancel]')?.addEventListener?.('click', () => finish(false));
+          dialog.querySelector?.('[data-confirm-ok]')?.addEventListener?.('click', (e) => {
+            e.currentTarget.disabled = true;
+            finish(true);
+          });
+          dialog.addEventListener?.('cancel', (e) => {
+            e.preventDefault();
+            finish(false);
+          });
+          if (typeof setTimeout === 'function') setTimeout(() => dialog.querySelector?.('[data-confirm-cancel]')?.focus?.(), 0);
+          return;
+        }
+        dialog.remove?.();
+        dialog = null;
+      }
+    } catch {
+      dialog?.remove?.();
+      dialog = null;
+    }
+
+    const slot = document.getElementById('confirm-slot');
+    if (slot) {
+      slot.innerHTML = `
+        <div class="inline-confirm" role="alertdialog" aria-modal="false" aria-label="${esc(title)}">
+          <div>
+            <div class="confirm-title">${esc(title)}</div>
+            <div class="confirm-message">${esc(message)}</div>
+          </div>
+          <div class="confirm-actions">
+            <button type="button" class="btn" id="inline-confirm-cancel">取消</button>
+            <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="inline-confirm-ok">${esc(confirmText)}</button>
+          </div>
+        </div>`;
+      document.getElementById('inline-confirm-cancel')?.addEventListener?.('click', () => finish(false));
+      document.getElementById('inline-confirm-ok')?.addEventListener?.('click', (e) => {
+        e.currentTarget.disabled = true;
+        finish(true);
+      });
+      onKeyDown = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          finish(false);
+        }
+      };
+      document.addEventListener?.('keydown', onKeyDown, true);
+      inlineConfirmCleanup = () => finish(false);
+      if (typeof setTimeout === 'function') setTimeout(() => document.getElementById('inline-confirm-cancel')?.focus?.(), 0);
+      return;
+    }
+
+    if (typeof window.confirm === 'function') finish(window.confirm(`${title}\n\n${message}`));
+    else finish(false);
+  });
 }
 
 async function api(path, { method = 'GET', body } = {}) {
@@ -422,25 +631,28 @@ function mountShell() {
         </button>
         <div class="brand-text">
           <h1>AGY-Codex-Bridge</h1>
-          <div class="sub" id="top-sub">正在连接本地 codex app-server...</div>
+          <div class="sub" id="top-sub" role="button" tabindex="0" title="点击重试后台连接">正在连接本地 codex app-server...</div>
         </div>
       </div>
       <div class="row">
-        <nav class="tabs" id="tab-nav">
-          <button type="button" class="tab-btn active" data-tab="monitor">实时监控</button>
-          <button type="button" class="tab-btn" data-tab="history">调用记录</button>
-          <button type="button" class="tab-btn" data-tab="settings">模型设置</button>
+        <nav class="tabs" id="tab-nav" role="tablist" aria-label="Codex Bridge 面板">
+          <button type="button" class="tab-btn active" id="tab-monitor" data-tab="monitor" role="tab" aria-selected="true" aria-controls="tab-content" tabindex="0">实时监控</button>
+          <button type="button" class="tab-btn" id="tab-history" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">调用记录</button>
+          <button type="button" class="tab-btn" id="tab-settings" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">模型设置</button>
         </nav>
         <button type="button" class="btn" id="btn-refresh-top">刷新</button>
       </div>
     </header>
+    <section class="health-banner" id="health-banner" hidden aria-live="polite"></section>
     <section class="access-banner" id="access-banner"></section>
-    <main id="tab-content"></main>
+    <div id="confirm-slot"></div>
+    <main id="tab-content" role="tabpanel" aria-labelledby="tab-monitor"></main>
     <button type="button" class="scroll-bottom-fab" id="btn-scroll-bottom" hidden aria-label="一键下滑到底" title="一键下滑到最底部查看最新进度与回复">↓ 一键到底</button>
-    <div class="toast" id="toast-box" hidden></div>
+    <div class="toast" id="toast-box" hidden role="status" aria-live="polite"></div>
   `;
 
   updateAccessBanner();
+  updateHealthBanner();
   document.getElementById('btn-scroll-bottom')?.addEventListener?.('click', scrollToBottom);
   window.addEventListener?.('scroll', handleScroll, { passive: true });
   window.addEventListener?.('resize', updateScrollBottomButton, { passive: true });
@@ -450,6 +662,32 @@ function mountShell() {
   document.getElementById('tab-nav')?.addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-tab]');
     if (btn) switchTab(btn.getAttribute('data-tab'));
+  });
+  document.getElementById('tab-nav')?.addEventListener('keydown', (e) => {
+    const tabs = ['monitor', 'history', 'settings'];
+    const current = tabs.indexOf(activeTab);
+    let next = current;
+    if (e.key === 'ArrowRight') next = (current + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabs.length - 1;
+    else return;
+    e.preventDefault();
+    switchTab(tabs[next]);
+    document.getElementById(`tab-${tabs[next]}`)?.focus?.();
+  });
+
+  const retryPoll = () => {
+    pollFailureCount = 0;
+    updateTopSub();
+    void pollState(true);
+  };
+  document.getElementById('top-sub')?.addEventListener('click', retryPoll);
+  document.getElementById('top-sub')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      retryPoll();
+    }
   });
 
   document.getElementById('btn-test-conn')?.addEventListener('click', testPanelConnection);
@@ -486,8 +724,10 @@ async function testPanelConnection(event) {
     if (result.ok !== true) throw new Error(result.error || '连接测试未返回结果。');
     if (cid === getCurrentConvId()) {
       if (result.quota !== undefined) state.quota = connectionQuotaForPanel(result.quota);
+      if (result.health !== undefined) state.health = result.health;
       state.diagnostics = { ...state.diagnostics, connected: result.appServerConnected ?? result.diagnostics?.connected ?? true };
       updateTopSub();
+      updateHealthBanner();
       renderActiveTab();
     }
     await pollState(true);
@@ -507,6 +747,13 @@ async function testPanelConnection(event) {
   }
 }
 
+function toggleClass(el, name, enabled) {
+  if (!el) return;
+  if (typeof el.classList?.toggle === 'function') el.classList.toggle(name, enabled);
+  else if (enabled) el.classList?.add?.(name);
+  else el.classList?.remove?.(name);
+}
+
 function switchTab(tab) {
   const refreshHistory = tab === 'history' || activeTab === 'history';
   if (tab !== activeTab) {
@@ -514,9 +761,15 @@ function switchTab(tab) {
     lastScrollTops.delete(pageScroller());
   }
   activeTab = tab;
+  closeInlineConfirm();
   for (const btn of document.querySelectorAll?.('.tab-btn') || []) {
-    btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
+    const selected = btn.getAttribute('data-tab') === tab;
+    toggleClass(btn, 'active', selected);
+    btn.setAttribute?.('aria-selected', String(selected));
+    btn.setAttribute?.('tabindex', selected ? '0' : '-1');
   }
+  const panel = document.getElementById('tab-content');
+  panel?.setAttribute?.('aria-labelledby', `tab-${tab}`);
   lastDynamicSig = '';
   renderActiveTab(true);
   updateScrollBottomButton();
@@ -537,6 +790,29 @@ function applyConfigResponse(res, cid) {
     if (res[key] !== undefined) state[key] = res[key];
   }
   return true;
+}
+
+function updateHealthBanner() {
+  const el = document.getElementById('health-banner');
+  if (!el) return;
+  const health = getHealthState();
+  let sig = '';
+  let tone = '';
+  let html = '';
+  if (health.cliFound === false) {
+    sig = 'cli-missing';
+    tone = 'is-error';
+    html = '<strong>未找到 Codex CLI</strong><span>请先安装 OpenAI Codex CLI，并确认 <code>codex --version</code> 可正常运行。</span>';
+  } else if (health.requiresLogin === true) {
+    sig = 'login-required';
+    tone = 'is-warn';
+    html = '<strong>Codex CLI 尚未登录</strong><span>请在终端运行 <code>codex login</code> 完成登录，然后点击顶部「刷新」重试。</span>';
+  }
+  if (sig === lastHealthSig) return;
+  lastHealthSig = sig;
+  el.hidden = !sig;
+  el.className = `health-banner ${tone}`.trim();
+  el.innerHTML = html;
 }
 
 function updateAccessBanner() {
@@ -587,10 +863,13 @@ function updateTopSub() {
   if (!el) return;
   const eff = state.effectiveDefaults || {};
   const cid = getCurrentConvId();
-  const activeCount = cid && cid === state.conversationId ? state.conversationActiveJobs.length : 0;
-  const connected = state.diagnostics?.connected ? 'app-server 已连接' : '待唤醒 (按需连接)';
+  const activeCount = cid && cid === state.conversationId ? (state.conversationActiveJobs || []).length : 0;
+  const health = getHealthState();
+  const connected = health.connected ? 'app-server 已连接' : 'app-server 按需连接';
   const accessTxt = !cid ? '等待对话标识' : currentAccess(cid) ? '当前对话已开' : '当前对话已关';
-  el.textContent = `${accessTxt} · ${connected} · ${eff.model || '默认'} / ${eff.reasoningEffort || '默认'} · ${activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'}`;
+  const prefix = pollFailureCount >= 2 ? '后台轮询连接中断 · 点击刷新重试' : '';
+  el.textContent = [prefix, `${accessTxt} · ${connected} · ${eff.model || '默认'} / ${eff.reasoningEffort || '默认'}`, activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'].filter(Boolean).join(' · ');
+  toggleClass(el, 'is-disconnected', pollFailureCount >= 2);
 }
 
 const sandboxChoices = [
@@ -627,6 +906,10 @@ function renderControlBarHtml() {
   const defaultEffort = (cid && settings.defaultReasoningEffort) || state.configDefaults?.model_reasoning_effort || 'auto';
   const sandbox = conv.sandbox || eff.sandbox || settings.defaultSandbox || 'workspace-write';
   const locked = (typeof conv.uiLockOverride === 'boolean' ? conv.uiLockOverride : settings.defaultUiLockOverride) !== false;
+  const effectiveModel = eff.model || conv.effectiveModel || defaultModel;
+  const effectiveEffort = eff.reasoningEffort || conv.effectiveReasoningEffort || defaultEffort;
+  const modelSource = !cid ? '全局默认' : conv.model ? '当前对话独立配置' : settings.defaultModel ? '继承全局默认' : 'config.toml';
+  const effortSource = !cid ? '全局默认' : conv.reasoningEffort ? '当前对话独立配置' : settings.defaultReasoningEffort ? '继承全局默认' : 'config.toml';
 
   return `
     <section class="card">
@@ -639,10 +922,11 @@ function renderControlBarHtml() {
             <input type="checkbox" id="wb-chk-lock" ${locked ? 'checked' : ''} style="width:auto;" />
             <span>UI 选择优先覆盖</span>
           </label>
-          ${cid ? '<button type="button" class="btn" id="wb-set-default">设为新对话默认</button>' : ''}
+          ${cid ? '<button type="button" class="btn" id="wb-set-default">将当前生效配置设为默认</button>' : ''}
           <button type="button" class="btn" id="wb-sync-toml">同步到 config.toml</button>
         </div>
       </div>
+      <div class="effective-summary">当前生效：<strong>${esc(effectiveModel)} / ${esc(effectiveEffort)}</strong> · 来源：模型=${esc(modelSource)}，档位=${esc(effortSource)}</div>
       <div class="grid-2">
         <div>
           <div class="muted" style="margin-bottom:4px;">当前模型（下一次调度自动采用）</div>
@@ -700,6 +984,9 @@ function connectionQuotaForPanel(quota) {
   };
   return {
     planType: limits.planType || null,
+    ordinaryUsageAllowed: quota.ordinaryUsageAllowed,
+    rateLimitReachedType: limits.rateLimitReachedType || quota.rateLimitReachedType || null,
+    fetchedAt: quota.fetchedAt || null,
     primary: formatWindow(limits.primary),
     secondary: formatWindow(limits.secondary),
     resetCreditsAvailable: Number(quota.rateLimitResetCredits?.availableCount ?? 0),
@@ -712,7 +999,12 @@ function renderQuotaInlineHtml() {
   const parts = [];
   if (q.primary) parts.push(`${quotaWinLabel(q.primary, true, '主')} 剩 ${q.primary.remainingPercent}% (${fmtReset(q.primary.resetsAt)})`);
   if (q.secondary) parts.push(`${quotaWinLabel(q.secondary, true, '周')} 剩 ${q.secondary.remainingPercent}% (${fmtReset(q.secondary.resetsAt)})`);
-  return esc(parts.join(' · ') || q.planType || 'Codex');
+  const warning = quotaWarningText(q);
+  const warningBadge = warning ? `<span class="badge ${warning === '额度已耗尽' ? 'fail' : 'warn'}">${esc(warning)}</span>` : '';
+  const freshness = q.fetchedAt
+    ? `<span class="quota-freshness" data-relative-time="${q.fetchedAt}" data-relative-prefix="更新于 ">${esc(quotaFreshnessText(q))}</span>`
+    : '<span class="quota-freshness">尚未更新</span>';
+  return `${warningBadge}<span>${esc(parts.join(' · ') || q.planType || 'Codex')}</span>${freshness}`;
 }
 
 function updateQuotaRefreshButtons() {
@@ -735,10 +1027,11 @@ async function refreshPanelQuota(event) {
     const res = await api('/api/refresh', { method: 'POST', body: { conversationId: cid || undefined } });
     if (res.quota !== undefined) state.quota = res.quota;
     if (getCurrentConvId() === cid) {
-      for (const key of ['models', 'configDefaults', 'effectiveDefaults']) {
+      for (const key of ['models', 'configDefaults', 'effectiveDefaults', 'health', 'diagnostics']) {
         if (res[key] !== undefined) state[key] = res[key];
       }
       updateTopSub();
+      updateHealthBanner();
     }
     renderActiveTab();
     await pollState(true);
@@ -753,6 +1046,7 @@ async function refreshPanelQuota(event) {
 
 function renderQuotaCardHtml() {
   const q = state.quota || {};
+  const warning = quotaWarningText(q);
   const row = (label, win) => {
     if (!win) return '';
     const rem = win.remainingPercent ?? 0;
@@ -770,8 +1064,10 @@ function renderQuotaCardHtml() {
     <section class="card">
       <div class="card-head">
         <div class="row">
-          <span class="card-title">Codex 官方实时配额 (${esc(q.planType || 'ChatGPT')})</span>
+          <span class="card-title">Codex 官方配额 (${esc(q.planType || 'ChatGPT')})</span>
+          ${warning ? `<span class="badge ${warning === '额度已耗尽' ? 'fail' : 'warn'}">${esc(warning)}</span>` : ''}
           ${q.resetCreditsAvailable > 0 ? `<span class="badge ok">含 ${q.resetCreditsAvailable} 次重置券</span>` : ''}
+          <span class="quota-freshness" ${q.fetchedAt ? `data-relative-time="${q.fetchedAt}" data-relative-prefix="更新于 "` : ''}>${esc(quotaFreshnessText(q))}</span>
         </div>
         <button type="button" class="btn" id="refresh-quota">刷新额度</button>
       </div>
@@ -845,32 +1141,166 @@ function deriveJobSpeed(job) {
   return null;
 }
 
+function renderInlineMarkdown(text) {
+  const codeSpans = [];
+  let html = esc(text).replace(/`([^`\n]+)`/g, (_match, code) => {
+    codeSpans.push(`<code>${code}</code>`);
+    return `\u0000MDCODE${codeSpans.length - 1}\u0000`;
+  });
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  return html.replace(/\u0000MDCODE(\d+)\u0000/g, (_match, index) => codeSpans[Number(index)] || '');
+}
+
+function looksLikeMarkdown(text) {
+  return /(^|\n)\s{0,3}(#{1,4}\s+|[-*+]\s+|\d+\.\s+|```)/
+    .test(text) || /\*\*[^*\n]+\*\*/.test(text) || /`[^`\n]+`/.test(text);
+}
+
+function renderMarkdown(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  const isBlockStart = (line) => /^\s{0,3}(#{1,4}\s+|[-*+]\s+|\d+\.\s+|```)/.test(line);
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    const fence = line.match(/^\s*```([\w+-]*)\s*$/);
+    if (fence) {
+      const language = fence[1] || 'code';
+      const code = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i++]);
+      if (i < lines.length) i++;
+      const raw = code.join('\n');
+      out.push(`
+        <div class="md-code-block">
+          <div class="md-code-head">
+            <span>${esc(language)}</span>
+            <button type="button" class="btn md-copy-code" data-copy-code="${esc(JSON.stringify(raw))}">复制代码</button>
+          </div>
+          <pre class="md-code"><code>${esc(raw)}</code></pre>
+        </div>`);
+      continue;
+    }
+    const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+)$/);
+    if (heading) {
+      const level = heading[1].length;
+      out.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
+      i++;
+      continue;
+    }
+    const listItem = line.match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
+    if (listItem) {
+      const ordered = /^\d+\./.test(listItem[1]);
+      const tag = ordered ? 'ol' : 'ul';
+      const items = [];
+      while (i < lines.length) {
+        const match = lines[i].match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
+        if (!match || /^\d+\./.test(match[1]) !== ordered) break;
+        items.push(`<li>${renderInlineMarkdown(match[2])}</li>`);
+        i++;
+      }
+      out.push(`<${tag}>${items.join('')}</${tag}>`);
+      continue;
+    }
+    const paragraph = [line];
+    i++;
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) paragraph.push(lines[i++]);
+    out.push(`<p>${paragraph.map(renderInlineMarkdown).join('<br>')}</p>`);
+  }
+  return out.join('\n');
+}
+
+function renderReplyViewHtml(job, replyText) {
+  const mode = replyViewPrefs.get(job.jobId) || 'rendered';
+  const rendered = mode !== 'raw' && looksLikeMarkdown(replyText);
+  const content = rendered ? renderMarkdown(replyText) : esc(replyText);
+  return `<div class="pre-box ${rendered ? 'reply-markdown' : ''}" data-scroll-key="reply-pre:${esc(job.jobId)}">${content}</div>`;
+}
+
+function splitUnifiedDiff(diffText) {
+  const lines = String(diffText || '').replace(/\r\n?/g, '\n').split('\n');
+  const files = [];
+  let current = null;
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      current = { name: match?.[2] || match?.[1] || '变更文件', header: line, lines: [], firstHunk: -1 };
+      files.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { name: '变更详情', header: '', lines: [], firstHunk: -1 };
+      files.push(current);
+    }
+    if (current.firstHunk < 0) {
+      const plus = line.match(/^\+\+\+ b\/(.+)$/);
+      if (plus) current.name = plus[1];
+      if (line.startsWith('@@')) current.firstHunk = current.lines.length;
+    }
+    current.lines.push(line);
+  }
+  return files.filter((file) => file.lines.length || file.header);
+}
+
+function renderDiffHtml(job) {
+  const diffText = String(job.diffText || '');
+  if (!diffText) {
+    const summary = (job.changedFiles || []).map((f) => `${f.status || 'M'} ${f.path}`).join('\n');
+    return `<div class="diff-source">工作区变更摘要${job.diffSource === 'git' ? ' · Git' : ''}</div>
+      <pre class="pre-box" style="max-height:180px;margin:0;" data-scroll-key="diff-pre:${esc(job.jobId)}">${esc(summary + (job.diffStat ? `\n\n${job.diffStat}` : ''))}</pre>`;
+  }
+  const files = splitUnifiedDiff(diffText);
+  const sourceLabel = job.diffSource === 'git' ? 'Git 工作区' : job.diffSource === 'turn' ? '本轮执行' : '变更';
+  return `
+    <div class="diff-toolbar">
+      <span class="diff-source">${esc(sourceLabel)} Diff · ${files.length} 个文件</span>
+      <button type="button" class="btn" data-copy-diff-all="1">复制整段 Diff</button>
+    </div>
+    ${diffText.length >= 64000 ? '<div class="diff-truncated">Diff 已按 64KB 上限截断，后续内容可能未显示。</div>' : ''}
+    <div class="diff-files">
+      ${files.map((file, index) => `
+        <div class="diff-file">
+          <div class="diff-file-head">
+            <strong title="${esc(file.name)}">${esc(file.name)}</strong>
+            <button type="button" class="btn" data-copy-diff-index="${index}">复制文件 Diff</button>
+          </div>
+          <div class="diff-body">
+            ${file.lines.map((line, index) => {
+              const inHunk = file.firstHunk >= 0 && index > file.firstHunk;
+              const cls = line.startsWith('@@') ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add' : inHunk && line.startsWith('-') ? 'diff-del' : line.startsWith('\\') ? 'diff-meta' : '';
+              return `<div class="diff-line ${cls}">${esc(line || ' ')}</div>`;
+            }).join('')}
+          </div>
+        </div>`).join('')}
+    </div>`;
+}
+
+function renderJobPlanHtml(job) {
+  const raw = job?.plan;
+  const steps = Array.isArray(raw) ? raw : Array.isArray(raw?.steps) ? raw.steps : Array.isArray(raw?.items) ? raw.items : [];
+  if (!steps.length) return '';
+  const items = steps.map((step, index) => {
+    const text = typeof step === 'string' ? step : step?.text || step?.label || step?.title || step?.step || `步骤 ${index + 1}`;
+    const status = String(typeof step === 'object' ? step?.status || step?.state || '' : '').toLowerCase();
+    const done = ['done', 'completed', 'complete', 'finished', 'success'].includes(status);
+    const current = ['in_progress', 'in-progress', 'running', 'active', 'current'].includes(status);
+    return `<li class="plan-step ${done ? 'is-done' : current ? 'is-current' : ''}"><span class="plan-mark">${done ? '✓' : current ? '▶' : '○'}</span><span>${esc(text)}</span></li>`;
+  }).join('');
+  return `<div class="job-plan"><div class="job-plan-title">执行计划</div><ol class="plan-list">${items}</ol></div>`;
+}
+
 function renderJobInspectorHtml(job, emptyMessage) {
   if (!job) {
     return `<section class="card"><div class="muted">${esc(emptyMessage)}</div></section>`;
   }
 
-  const phaseZhMap = {
-    starting: '准备中',
-    connecting: '连接服务中',
-    starting_thread: '创建会话中',
-    resuming_thread: '恢复会话中',
-    running_turn: '启动任务中',
-    thinking: '思考推理中',
-    running_command: '运行命令中',
-    running_tool: '调用工具中',
-    editing_files: '修改文件中',
-    responding: '生成回复中',
-    completed: '已完成',
-    cancelled: '已中止',
-    failed: '已失败',
-    interrupted: '已中断',
-  };
-
   const badgeCls = job.status === 'running' ? 'run' : job.status === 'completed' ? 'ok' : 'fail';
   const statusZh = job.status === 'running' ? '执行中' : job.status === 'completed' ? '已完成' : job.status === 'cancelled' ? '已中止' : '失败';
-  const phaseZh = phaseZhMap[job.phase] || job.phase || statusZh;
-  const replyText = job.responseText || job.liveText || job.error || '等待 Codex 响应...';
+  const phaseZh = PHASE_ZH[job.phase] || job.phase || statusZh;
+  const replyText = job.responseText || job.liveText || (job.error ? '（任务异常中断，未产生完整回复）' : '等待 Codex 响应...');
   const tu = job.tokenUsage;
   const inputTokens = tu?.inputTokens ?? 0;
   const cachedInputTokens = tu?.cachedInputTokens ?? 0;
@@ -1186,6 +1616,10 @@ function renderJobInspectorHtml(job, emptyMessage) {
 
   const badgeText = statusZh === phaseZh ? statusZh : `${statusZh} · ${phaseZh}`;
   const speed = deriveJobSpeed(job);
+  const elapsed = fmtDur(job.durationMs);
+  const elapsedHtml = job.status === 'running'
+    ? `<span data-live-dur="${esc(job.jobId)}" data-base-dur="${Number(job.durationMs) || 0}">${elapsed}</span>`
+    : elapsed;
   return `
     <section class="card">
       <div class="card-head inspector-head">
@@ -1193,13 +1627,13 @@ function renderJobInspectorHtml(job, emptyMessage) {
           <div class="row">
             <span class="badge ${badgeCls}">${esc(badgeText)}</span>
             <strong>${esc(job.model || 'default')} · ${esc(job.reasoningEffort || 'default')}</strong>
-            <span class="muted">${esc(job.sandbox || '')} · ${fmtDur(job.durationMs)}</span>
+            <span class="muted">${esc(job.sandbox || '')} · ${elapsedHtml}</span>
           </div>
           <div class="row">
             <button type="button" class="btn" id="btn-copy-prompt">复制 Prompt</button>
             <button type="button" class="btn" id="btn-copy-reply">复制回复</button>
             <button type="button" class="btn" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
-            ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}">中止任务</button>` : ''}
+            ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}" ${cancelPending.has(job.jobId) ? 'disabled' : ''}>${cancelPending.has(job.jobId) ? '中止中…' : '中止任务'}</button>` : ''}
           </div>
         </div>
         ${speed ? `
@@ -1208,6 +1642,16 @@ function renderJobInspectorHtml(job, emptyMessage) {
             ${speed.sub ? `<div class="speed-sub">${esc(speed.sub)}</div>` : ''}
           </div>` : ''}
       </div>
+
+      ${job.error ? `
+        <div class="job-error-banner" role="alert">
+          <div>
+            <strong>任务异常中断</strong>
+            <pre>${esc(job.error)}</pre>
+          </div>
+          <button type="button" class="btn" id="btn-copy-error">复制报错</button>
+        </div>
+      ` : ''}
 
       <div class="muted">
         工作目录：<code>${esc(job.cwd || '-')}</code> · 会话线程：<code>${esc(job.threadId || '生成中')}</code>
@@ -1219,9 +1663,9 @@ function renderJobInspectorHtml(job, emptyMessage) {
       </div>
 
       ${job.status === 'running' ? `
-        <div class="row">
-          <input type="text" id="wb-steer-input" value="${esc(steerDraft)}" placeholder="向运行中的 Codex 实时追加纠偏指令 (Steer)..." style="flex:1;" />
-          <button type="button" class="btn btn-primary" id="wb-steer-send" data-id="${esc(job.jobId)}">发送纠偏</button>
+        <div class="row steer-row">
+          <textarea id="wb-steer-input" rows="1" placeholder="向运行中的 Codex 实时追加纠偏指令（Enter 发送，Shift+Enter 换行）..." style="flex:1;min-height:38px;resize:vertical;">${esc(steerDrafts.get(job.jobId) || '')}</textarea>
+          <button type="button" class="btn btn-primary" id="wb-steer-send" data-id="${esc(job.jobId)}" ${steerPending.has(job.jobId) ? 'disabled' : ''} aria-busy="${steerPending.has(job.jobId)}">${steerPending.has(job.jobId) ? '发送中…' : '发送纠偏'}</button>
         </div>
       ` : ''}
 
@@ -1237,12 +1681,14 @@ function renderJobInspectorHtml(job, emptyMessage) {
         </div>
       </details>
 
+      ${renderJobPlanHtml(job)}
+
       ${timelineBlocks.length > 0 ? `
         <details class="tl-acc" data-detail-key="${esc(timelineKey)}" ${isDetailOpen(timelineKey, true) ? 'open' : ''}>
           <summary>
             <div class="row">
               <span class="tl-dot ${job.status === 'running' ? 'running' : job.status === 'completed' ? '' : 'failed'}"></span>
-              <span>${job.status === 'running' ? `正在执行 · ${esc(phaseZh)} ${fmtDur(job.durationMs)}` : `执行过程与命令摘要 · ${fmtDur(job.durationMs)}`}</span>
+              <span>${job.status === 'running' ? `正在执行 · ${esc(phaseZh)} ${elapsedHtml}` : `执行过程与命令摘要 · ${elapsed}`}</span>
               <span class="muted">${esc(summaryStats)}</span>
             </div>
             <span class="tl-chevron">›</span>
@@ -1273,21 +1719,24 @@ function renderJobInspectorHtml(job, emptyMessage) {
         </details>
       ` : ''}
 
-      ${(job.changedFiles && job.changedFiles.length) || job.diffStat ? `
+      ${(job.diffText || (job.changedFiles && job.changedFiles.length) || job.diffStat) ? `
         <details class="tl-acc" data-detail-key="${esc(diffKey)}" ${isDetailOpen(diffKey, true) ? 'open' : ''}>
           <summary>
-            <span>📁 文件改动摘要 (${(job.changedFiles || []).length} 个文件)</span>
+            <span>📁 ${job.diffText ? `文件改动 Diff (${splitUnifiedDiff(job.diffText).length} 个文件)` : `工作区变更摘要 (${(job.changedFiles || []).length} 个文件)`}</span>
             <span class="tl-chevron">›</span>
           </summary>
           <div class="tl-acc-body">
-            <pre class="pre-box" style="max-height:180px;margin:0;" data-scroll-key="diff-pre:${esc(job.jobId)}">${esc((job.changedFiles || []).map((f) => `${f.status || 'M'} ${f.path}`).join('\n') + (job.diffStat ? `\n\n${job.diffStat}` : ''))}</pre>
+            ${renderDiffHtml(job)}
           </div>
         </details>
       ` : ''}
 
       <div>
-        <div class="muted" style="margin-bottom:4px;">Codex 最终回复 (${replyText.length} 字)</div>
-        <div class="pre-box" data-scroll-key="reply-pre:${esc(job.jobId)}">${esc(replyText)}</div>
+        <div class="row reply-head">
+          <div class="muted" style="margin-bottom:4px;">Codex 最终回复 (${replyText.length} 字)</div>
+          <button type="button" class="btn reply-view-toggle" id="btn-reply-view" aria-pressed="${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw'}">${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw' ? '渲染视图' : '原始文本'}</button>
+        </div>
+        ${renderReplyViewHtml(job, replyText)}
       </div>
     </section>
   `;
@@ -1325,12 +1774,7 @@ function bindControlBarEvents() {
   document.getElementById('wb-set-default')?.addEventListener('click', () => {
     const cid = getCurrentConvId();
     if (!cid || state.conversationState?.conversationId !== cid) return;
-    const conv = state.conversationState;
-    void savePatch({
-      model: conv.model, reasoningEffort: conv.reasoningEffort,
-      sandbox: conv.sandbox || state.effectiveDefaults?.sandbox,
-      uiLockOverride: conv.uiLockOverride ?? state.settings.defaultUiLockOverride,
-    }, true);
+    void savePatch({}, true);
   });
   document.getElementById('wb-sync-toml')?.addEventListener('click', async () => {
     const cid = getCurrentConvId();
@@ -1361,27 +1805,95 @@ function bindInspectorEvents(job) {
   document.getElementById('btn-copy-reply')?.addEventListener('click', () => {
     void copyText(job?.responseText || job?.liveText || '');
   });
+  document.getElementById('btn-copy-error')?.addEventListener('click', () => {
+    void copyText(job?.error || '');
+  });
+  document.getElementById('btn-reply-view')?.addEventListener('click', () => {
+    if (!job?.jobId) return;
+    const current = replyViewPrefs.get(job.jobId) || 'rendered';
+    replyViewPrefs.set(job.jobId, current === 'raw' ? 'rendered' : 'raw');
+    lastInspectorSig = '';
+    renderActiveTab(true);
+  });
+  for (const button of document.querySelectorAll?.('.md-copy-code') || []) {
+    button.addEventListener?.('click', () => {
+      try {
+        void copyText(JSON.parse(button.getAttribute('data-copy-code') || '""'));
+      } catch {
+        showToast('复制失败，请手动选中复制');
+      }
+    });
+  }
+  for (const button of document.querySelectorAll?.('[data-copy-diff-all]') || []) {
+    button.addEventListener?.('click', () => void copyText(job?.diffText || ''));
+  }
+  const diffFiles = splitUnifiedDiff(job?.diffText || '');
+  for (const button of document.querySelectorAll?.('[data-copy-diff-index]') || []) {
+    button.addEventListener?.('click', () => {
+      const file = diffFiles[Number(button.getAttribute('data-copy-diff-index'))];
+      if (!file) return;
+      const diff = (file.header ? [file.header, ...file.lines] : file.lines).join('\n');
+      void copyText(diff.endsWith('\n') ? diff : `${diff}\n`);
+    });
+  }
   document.getElementById('btn-job-cancel')?.addEventListener('click', async (e) => {
-    const id = e.target.getAttribute('data-id');
-    if (!id) return;
-    await api('/api/cancel', { method: 'POST', body: { jobId: id } }).catch(() => {});
-    showToast('已发送中止指令');
-    await pollState(true);
+    const id = e.currentTarget?.getAttribute('data-id') || e.target?.getAttribute('data-id');
+    if (!id || cancelPending.has(id)) return;
+    cancelPending.add(id);
+    e.currentTarget?.setAttribute?.('disabled', '');
+    if (e.currentTarget) e.currentTarget.textContent = '中止中…';
+    try {
+      const res = await api('/api/cancel', { method: 'POST', body: { jobId: id } });
+      if (res?.alreadyFinished || res?.cancelAccepted === false) showToast('任务已结束');
+      else showToast('已请求中止任务');
+    } catch (err) {
+      showToast(`中止失败: ${err.message}`);
+    } finally {
+      cancelPending.delete(id);
+      await pollState(true);
+    }
   });
   const steerInp = document.getElementById('wb-steer-input');
   steerInp?.addEventListener('input', (e) => {
-    steerDraft = e.target.value;
+    if (job?.jobId) steerDrafts.set(job.jobId, e.target.value);
   });
-  document.getElementById('wb-steer-send')?.addEventListener('click', async (e) => {
-    const id = e.target.getAttribute('data-id');
-    const txt = steerDraft.trim();
-    if (!id || !txt) return;
-    steerDraft = '';
-    await api('/api/steer', { method: 'POST', body: { jobId: id, steer: txt } }).catch((err) => {
+  const sendSteer = async () => {
+    const id = job?.jobId;
+    const txt = String(steerDrafts.get(id) || '').trim();
+    if (!id || !txt || steerPending.has(id)) return;
+    steerPending.add(id);
+    const button = document.getElementById('wb-steer-send');
+    if (button) {
+      button.disabled = true;
+      button.textContent = '发送中…';
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      const res = await api('/api/steer', { method: 'POST', body: { jobId: id, steer: txt } });
+      if (res?.steerDelivered === false) throw new Error(res?.error || '任务已结束，纠偏未注入');
+      steerDrafts.delete(id);
+      showToast('纠偏指令已注入当前轮次');
+    } catch (err) {
       showToast(`纠偏失败: ${err.message}`);
-    });
-    showToast('纠偏指令已注入当前轮次');
-    await pollState(true);
+    } finally {
+      steerPending.delete(id);
+      const current = document.getElementById('wb-steer-send');
+      if (current) {
+        current.disabled = false;
+        current.textContent = '发送纠偏';
+        current.setAttribute('aria-busy', 'false');
+      }
+      await pollState(true);
+    }
+  };
+  steerInp?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      void sendSteer();
+    }
+  });
+  document.getElementById('wb-steer-send')?.addEventListener('click', () => {
+    void sendSteer();
   });
 }
 
@@ -1429,8 +1941,33 @@ function formatConvGroupLabel(cid, meta, fallbackTitle = '') {
   return `对话 ${shortId}`;
 }
 
+function historyClearMeta(currentOnly) {
+  const cid = getCurrentConvId();
+  const groups = (state.conversationGroups || []).filter((g) => !currentOnly || g.conversationId === cid);
+  const archivedCount = groups.reduce((total, g) => total + (Number(g.historyCount) || 0), 0);
+  const filtered = Boolean(historySearch || historyModel);
+  const target = currentOnly ? currentConversationLabel() : '全部对话';
+  const countText = archivedCount > 0
+    ? `${filtered ? '当前筛选显示' : '预计清理'} ${archivedCount} 条归档记录`
+    : '当前范围暂无归档记录';
+  const filterNotice = filtered ? '。当前搜索/模型筛选只影响显示；确认后将清空该作用范围内的全部归档记录，不仅是筛选结果' : '';
+  return {
+    title: currentOnly ? '清空当前对话历史？' : '清空全部对话历史？',
+    message: `作用对象：${target}。${countText}${filterNotice}。运行中的任务不会受影响。`,
+  };
+}
+
 function renderHistoryCard(row) {
   const badge = row.status === 'running' ? 'run' : row.status === 'completed' ? 'ok' : 'fail';
+  const time = formatClock(row.finishedAt || row.updatedAt || row.createdAt);
+  const changed = Number(row.changedFileCount ?? row.changedFiles?.length ?? 0);
+  const tps = Number(row.speed?.avgTps || 0);
+  const error = String(row.errorPreview || '').replace(/\s+/g, ' ').trim();
+  const clues = [
+    changed > 0 ? `改 ${changed} 文件` : '',
+    tps > 0 ? `${tps.toFixed(1)} tok/s` : '',
+    error ? `错误：${error.length > 48 ? `${error.slice(0, 45)}...` : error}` : '',
+  ].filter(Boolean).join(' · ');
   return `
     <button type="button" class="list-item ${row.jobId === manualSelectedJobId ? 'selected' : ''}" data-hist-id="${esc(row.jobId)}">
       <span class="row" style="justify-content:space-between;">
@@ -1438,6 +1975,7 @@ function renderHistoryCard(row) {
         <span class="badge ${badge}">${esc(row.status)} · ${fmtDur(row.durationMs)}</span>
       </span>
       <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(row.promptPreview || '')}</span>
+      <span class="history-meta">${time ? `<span>${esc(time)}</span>` : ''}${clues ? `<span>${esc(clues)}</span>` : ''}</span>
     </button>`;
 }
 
@@ -1463,6 +2001,14 @@ function renderHistoryGroups(groups, currentCid) {
           <div class="conv-group-body">${calls.map(renderHistoryCard).join('') || '<span class="muted">暂无调用记录</span>'}</div>
         </details>`;
     }).join('');
+}
+
+function updateTimeoutDirtyHint() {
+  const hint = document.getElementById('timeout-dirty-hint');
+  if (!hint) return;
+  const dirty = ['set-wait', 'set-idle', 'set-max'].some((id) => timeoutDrafts.has(id));
+  hint.hidden = !dirty;
+  hint.textContent = dirty ? '有未保存修改' : '';
 }
 
 function renderActiveTab(force = false) {
@@ -1522,11 +2068,13 @@ function renderActiveTab(force = false) {
           <div class="card-head"><span class="card-title">正在运行中的 Codex 任务 (${myActiveList.length})</span></div>
           ${myActiveList.map((j) => {
             const tps = j.speed?.currentTps || j.speed?.streamTps;
+            const rawPhase = `${j.phase || 'starting'} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}`;
+            const visiblePhase = `${esc(phaseZh(j.phase))} · <span data-live-dur="${esc(j.jobId)}" data-base-dur="${Number(j.durationMs) || 0}">${fmtDur(j.durationMs)}</span>${tps > 0 ? ` · ${formatTps(tps)}` : ''}`;
             return `
               <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
                 <span class="row" style="justify-content:space-between;">
                   <strong>${esc(j.model || 'default')} · ${esc(j.reasoningEffort || '')}</strong>
-                  <span class="badge run">${esc(j.phase)} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}</span>
+                  <span aria-label="${esc(`${phaseZh(j.phase)} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}`)}" title="${esc(j.phase || '')}" class="badge run">${esc(rawPhase)}<span class="phase-visible" data-phase="${esc(j.phase || '')}">${visiblePhase}</span></span>
                 </span>
                 <span class="muted">${esc(j.lastStep || j.promptPreview || '')}</span>
               </button>
@@ -1598,13 +2146,30 @@ function renderActiveTab(force = false) {
       const clear = async (currentOnly) => {
         const target = getCurrentConvId();
         if (currentOnly && (!target || target !== cid)) return pollState(true);
+        if (clearingHistory) return;
+        const meta = historyClearMeta(currentOnly);
+        const confirmed = await confirmDestructive({
+          title: meta.title,
+          message: meta.message,
+          confirmText: currentOnly ? '确认清空当前对话' : '确认清空全部',
+        });
+        if (!confirmed || clearingHistory) return;
+        clearingHistory = true;
         try {
-          await api('/api/history/clear', { method: 'POST', body: currentOnly ? { conversationId: target } : {} });
+          const res = await api('/api/history/clear', {
+            method: 'POST',
+            body: currentOnly ? { conversationId: target, scope: 'conversation' } : { scope: 'all' },
+          });
           manualSelectedJobId = null;
-          showToast(currentOnly ? '当前对话历史已清空' : '全部历史已清空');
+          const cleared = Number(res?.clearedCount);
+          showToast(Number.isFinite(cleared) && cleared >= 0
+            ? `已清理 ${cleared} 条调用记录`
+            : currentOnly ? '当前对话历史已清空' : '全部历史已清空');
           await pollState(true);
         } catch (err) {
           showToast(`清空失败: ${err.message}`);
+        } finally {
+          clearingHistory = false;
         }
       };
       document.getElementById('btn-clear-hist')?.addEventListener('click', () => clear(false));
@@ -1641,7 +2206,7 @@ function renderActiveTab(force = false) {
     const selectedTheme = pendingTheme ?? s.uiTheme ?? 'auto';
     const diag = state.diagnostics || {};
     const control = renderControlBarHtml();
-    const sig = JSON.stringify({ activeTab, control, s, diag, threads: state.threads, quota: state.quota });
+    const sig = JSON.stringify({ activeTab, control, s, diag, health: state.health, threads: state.threads, quota: state.quota });
     if (!force && sig === lastDynamicSig) return;
 
     const html = `
@@ -1689,15 +2254,15 @@ function renderActiveTab(force = false) {
             </div>
             <div>
               <div class="muted">单次 MCP 前台等待窗口（秒，10~120 防宿主超时，不影响总时长）</div>
-              <input type="number" id="set-wait" min="10" max="120" value="${esc(s.defaultWaitSec ?? 90)}" />
+              <input type="number" id="set-wait" min="10" max="120" value="${esc(timeoutDrafts.get('set-wait') ?? s.defaultWaitSec ?? 90)}" />
             </div>
             <div>
               <div class="muted">无事件卡死检测（秒，填 0 = 不限制；有输出时自动续期）</div>
-              <input type="number" id="set-idle" min="0" max="86400" value="${esc(s.idleTimeoutSec ?? 600)}" />
+              <input type="number" id="set-idle" min="0" max="86400" value="${esc(timeoutDrafts.get('set-idle') ?? s.idleTimeoutSec ?? 600)}" />
             </div>
             <div>
               <div class="muted">单任务最大总时长（秒，填 0 = 不限总时长）</div>
-              <input type="number" id="set-max" min="0" max="86400" value="${esc(s.maxRuntimeSec ?? 0)}" />
+              <input type="number" id="set-max" min="0" max="86400" value="${esc(timeoutDrafts.get('set-max') ?? s.maxRuntimeSec ?? 0)}" />
             </div>
           </div>
           <div class="row" style="justify-content:space-between;">
@@ -1705,6 +2270,7 @@ function renderActiveTab(force = false) {
               <input type="checkbox" id="set-autosync" ${s.syncToConfigToml ? 'checked' : ''} style="width:auto;" />
                <span>更改新对话默认模型或档位时同步写入 ~/.codex/config.toml</span>
             </label>
+            <span class="dirty-hint" id="timeout-dirty-hint" hidden>有未保存修改</span>
             <button type="button" class="btn btn-primary" id="set-save-timeouts">保存参数</button>
           </div>
         </section>
@@ -1712,18 +2278,23 @@ function renderActiveTab(force = false) {
         <section class="card">
           <div class="card-head"><span class="card-title">活跃会话线程 (${(state.threads || []).length})</span></div>
           <div style="display:grid;gap:6px;">
-            ${(state.threads || []).length === 0 ? '<div class="muted">暂无持久化会话线程</div>' : (state.threads || []).map((t) => `
-              <div class="list-item">
-                <div class="row" style="justify-content:space-between;">
-                  <code>${esc(t.threadId)}</code>
-                  <div class="row">
-                    <button type="button" class="btn" data-compact="${esc(t.threadId)}">压缩</button>
-                    <button type="button" class="btn btn-danger" data-close-tid="${esc(t.threadId)}">关闭</button>
+            ${(state.threads || []).length === 0 ? '<div class="muted">暂无持久化会话线程</div>' : (state.threads || []).map((t) => {
+              const pending = threadPending.has(t.threadId);
+              const conversation = t.conversationTitle || (t.conversationId ? `对话 #${t.conversationId.slice(0, 8)}` : '未关联对话');
+              const updatedMs = typeof t.updatedAt === 'number' ? t.updatedAt : Date.parse(t.updatedAt || '');
+              return `
+                <div class="list-item thread-item">
+                  <div class="row" style="justify-content:space-between;">
+                    <code>${esc(t.threadId)}</code>
+                    <div class="row">
+                      <button type="button" class="btn" data-compact="${esc(t.threadId)}" ${pending ? 'disabled' : ''}>${pending ? '处理中…' : '压缩'}</button>
+                      <button type="button" class="btn btn-danger" data-close-tid="${esc(t.threadId)}" data-thread-title="${esc(conversation)}" ${pending ? 'disabled' : ''}>关闭</button>
+                    </div>
                   </div>
-                </div>
-                <div class="muted">${esc(t.model || '')} · ${esc(t.sandbox || '')} · ${esc(t.cwd || '')}</div>
-              </div>
-            `).join('')}
+                  <div class="thread-meta">${esc(conversation)}${Number.isFinite(updatedMs) ? ` · <span data-relative-time="${updatedMs}">${esc(formatRelativeTime(updatedMs))}</span>` : ''}</div>
+                  <div class="muted">${esc(t.model || '')} · ${esc(t.sandbox || '')} · ${esc(t.cwd || '')}</div>
+                </div>`;
+            }).join('')}
           </div>
         </section>
 
@@ -1734,6 +2305,7 @@ function renderActiveTab(force = false) {
             appServerPid: diag.pid,
             codexExecutable: diag.resolvedBin,
             userAgent: diag.userAgent,
+            health: getHealthState(),
             configTomlDefaults: state.configDefaults,
           }, null, 2))}</div>
         </section>
@@ -1790,9 +2362,17 @@ function renderActiveTab(force = false) {
         await api('/api/settings', { method: 'POST', body: { settings: { syncToConfigToml: Boolean(e.target.checked) } } });
         showToast('已更新全局同步开关');
       });
+      for (const id of ['set-wait', 'set-idle', 'set-max']) {
+        document.getElementById(id)?.addEventListener('input', (e) => {
+          timeoutDrafts.set(id, e.target.value);
+          updateTimeoutDirtyHint();
+        });
+      }
+      updateTimeoutDirtyHint();
       document.getElementById('set-save-timeouts')?.addEventListener('click', async () => {
+        if (savingTimeouts) return;
         const readNum = (id, fallback) => {
-          const raw = document.getElementById(id)?.value;
+          const raw = timeoutDrafts.has(id) ? timeoutDrafts.get(id) : document.getElementById(id)?.value;
           if (raw === '' || raw === undefined || raw === null) return fallback;
           const n = Number(raw);
           return Number.isFinite(n) ? n : fallback;
@@ -1800,21 +2380,70 @@ function renderActiveTab(force = false) {
         const waitSec = readNum('set-wait', 90);
         const idleSec = readNum('set-idle', 600);
         const maxSec = readNum('set-max', 0);
-        await api('/api/settings', { method: 'POST', body: { settings: { defaultWaitSec: waitSec, idleTimeoutSec: idleSec, maxRuntimeSec: maxSec } } });
-        showToast(maxSec <= 0 ? '超时参数已保存（任务总时长：不限制）' : '超时参数已保存');
-        await pollState(true);
+        savingTimeouts = true;
+        const button = document.getElementById('set-save-timeouts');
+        if (button) {
+          button.disabled = true;
+          button.textContent = '保存中…';
+        }
+        try {
+          const result = await api('/api/settings', { method: 'POST', body: { settings: { defaultWaitSec: waitSec, idleTimeoutSec: idleSec, maxRuntimeSec: maxSec } } });
+          if (result?.settings) state.settings = result.settings;
+          timeoutDrafts.clear();
+          showToast(maxSec <= 0 ? '超时参数已保存（任务总时长：不限制）' : '超时参数已保存');
+          await pollState(true);
+        } catch (err) {
+          showToast(`保存失败: ${err.message}`);
+        } finally {
+          savingTimeouts = false;
+          const current = document.getElementById('set-save-timeouts');
+          if (current) {
+            current.disabled = false;
+            current.textContent = '保存参数';
+          }
+          updateTimeoutDirtyHint();
+        }
       });
       for (const b of container.querySelectorAll('[data-compact]')) {
         b.addEventListener('click', async () => {
-          await api('/api/thread', { method: 'POST', body: { action: 'compact', threadId: b.getAttribute('data-compact') } }).catch((err) => showToast(err.message));
-          showToast('已触发上下文压缩');
+          const threadId = b.getAttribute('data-compact');
+          if (!threadId || threadPending.has(threadId)) return;
+          threadPending.add(threadId);
+          b.disabled = true;
+          b.textContent = '处理中…';
+          try {
+            await api('/api/thread', { method: 'POST', body: { action: 'compact', threadId } });
+            showToast('已触发上下文压缩');
+          } catch (err) {
+            showToast(`压缩失败: ${err.message}`);
+          } finally {
+            threadPending.delete(threadId);
+            await pollState(true);
+          }
         });
       }
       for (const b of container.querySelectorAll('[data-close-tid]')) {
         b.addEventListener('click', async () => {
-          await api('/api/thread', { method: 'POST', body: { action: 'close', threadId: b.getAttribute('data-close-tid') } }).catch((err) => showToast(err.message));
-          showToast('线程已归档关闭');
-          await pollState(true);
+          const threadId = b.getAttribute('data-close-tid');
+          if (!threadId || threadPending.has(threadId)) return;
+          const conversation = b.getAttribute('data-thread-title') || '未关联对话';
+          const confirmed = await confirmDestructive({
+            title: '关闭会话线程？',
+            message: `线程 ${threadId}（${conversation}）将被归档关闭。之后不能从线程列表继续该线程，但历史调用记录仍会保留。`,
+            confirmText: '确认关闭线程',
+          });
+          if (!confirmed || threadPending.has(threadId)) return;
+          threadPending.add(threadId);
+          b.disabled = true;
+          try {
+            await api('/api/thread', { method: 'POST', body: { action: 'close', threadId } });
+            showToast('线程已归档关闭');
+          } catch (err) {
+            showToast(`关闭失败: ${err.message}`);
+          } finally {
+            threadPending.delete(threadId);
+            await pollState(true);
+          }
         });
       }
     })) lastDynamicSig = sig;
@@ -1851,17 +2480,21 @@ async function pollState(forceRender = false) {
       manualSelectedJobId = null;
       inspectorDetail = null;
       detailRequestKey = '';
-      steerDraft = '';
       if (!cid) historyScope = 'grouped';
       forceRender = true;
     }
     state = next;
+    stateReceivedAt = Date.now();
+    pollFailureCount = 0;
     applyTheme();
     updateAccessBanner();
+    updateHealthBanner();
     updateTopSub();
     renderActiveTab(forceRender);
+    updateLiveDurations();
   } catch {
-    // ignore transient poll errors
+    pollFailureCount++;
+    updateTopSub();
   } finally {
     if (currentPoll === poll) currentPoll = null;
   }
@@ -1869,5 +2502,8 @@ async function pollState(forceRender = false) {
 
 mountShell();
 void pollState(true);
+if (typeof document.querySelectorAll === 'function') {
+  liveTickTimer = setInterval(updateLiveDurations, 1000);
+}
 pollTimer = setInterval(() => void pollState(false), 1600);
 })();

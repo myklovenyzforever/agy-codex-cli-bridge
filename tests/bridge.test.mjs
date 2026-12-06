@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, normalize } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -15,15 +15,15 @@ import { getBridgePaths, getConversationStoragePaths, sanitizeConversationDirNam
 import { BridgeStore } from '../lib/store.mjs';
 
 function withTempDir(fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-codex-test-'));
+  const root = realpathSync(tmpdir());
+  const dir = mkdtempSync(join(root, 'agy-codex-test-'));
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => {
-      try {
-        rmSync(dir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
+      if (!existsSync(dir)) return;
+      const target = realpathSync(dir);
+      assert.equal(target, dir);
+      rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     });
 }
 
@@ -423,7 +423,17 @@ test('scoped settings and access persist independently, inherit defaults, and sy
       assert.equal(inherit.effectiveDefaults.reasoningEffort, hub._configDefaults.model_reasoning_effort);
       assert.equal(inherit.codexAccess.enabled, false);
       assert.equal(hub.getConversationAccess('untouched').enabled, true);
-      await post('settings', { settings: { model: 'new-default', syncToConfigToml: true } });
+
+      await post('settings', { conversationId: 'convB', conversationState: {}, setAsDefault: true });
+      const inheritedDefaults = new BridgeStore(dir).getSettings();
+      assert.equal(inheritedDefaults.defaultModel, inherit.effectiveDefaults.model);
+      assert.equal(inheritedDefaults.defaultReasoningEffort, inherit.effectiveDefaults.reasoningEffort);
+      hub._configDefaults = { model: 'external-model', model_reasoning_effort: 'low' };
+      await post('settings', { conversationId: 'convB', conversationState: {}, setAsDefault: true });
+      assert.equal(hub.store.getSettings().defaultModel, inheritedDefaults.defaultModel);
+      assert.equal(hub.store.getSettings().defaultReasoningEffort, inheritedDefaults.defaultReasoningEffort);
+
+      await post('settings', { settings: { model: 'new-default', defaultReasoningEffort: null, syncToConfigToml: true } });
       assert.deepEqual(writes[2], { model: 'new-default' });
       assert.equal(writes.length, 3);
       await assert.rejects(post('settings', { conversationState: { model: 'missing-id' } }), { statusCode: 400 });
@@ -456,8 +466,8 @@ test('job execution, last thread, terminal history and clear all use the owning 
     const api = new HttpBridgeServer({ hub });
     const { store } = hub;
     try {
-      await hub.updateConversationState('convA', configA);
-      await hub.updateConversationState('convB', configB);
+      await hub.updateConversationState('convA', { ...configA, title: 'Title for convA' });
+      await hub.updateConversationState('convB', { ...configB, title: 'Title for convB' });
       await assert.rejects(hub.startAndWaitJob({ conversationId: 'convB', cwd: dir, prompt: 'blocked' }), { statusCode: 403 });
       hub.setConversationAccess({ conversationId: 'convB', enabled: true });
       const results = await Promise.all(['convA', 'convB'].map((cid) =>
@@ -467,6 +477,10 @@ test('job execution, last thread, terminal history and clear all use the owning 
         assert.equal(result.status, 'completed');
         const tid = result.threadId;
         assert.equal(store.getConversationState(cid).lastThreadId, tid);
+        const savedThread = store.getThreads()[tid];
+        assert.equal(savedThread.conversationId, cid);
+        assert.equal(savedThread.conversationTitle, `Title for ${cid}`);
+        assert.ok(Number.isFinite(Date.parse(savedThread.updatedAt)));
         assert.equal(threads.get(tid).model, cfg.model);
         assert.equal(threads.get(tid).config.model_reasoning_effort, cfg.reasoningEffort);
         assert.equal(threads.get(tid).sandbox, cfg.sandbox);
@@ -487,8 +501,9 @@ test('job execution, last thread, terminal history and clear all use the owning 
       assert.deepEqual(store.listHistory({ conversationId: 'convA', search: 'convb' }), []);
       assert.deepEqual(store.listHistory({ model: configB.model }).map((r) => r.jobId), [results[1].jobId]);
       await assert.rejects(api.dispatchApi('POST', '/api/history/clear', {}, { conversationId: {} }), { statusCode: 400 });
+      await assert.rejects(api.dispatchApi('POST', '/api/history/clear', {}, { scope: 'conversation' }), { statusCode: 400 });
       assert.equal(store.listHistory().length, 2);
-      await api.dispatchApi('POST', '/api/history/clear', {}, { conversationId: 'convA' });
+      assert.deepEqual(await api.dispatchApi('POST', '/api/history/clear', {}, { conversationId: 'convA' }), { ok: true, clearedCount: 1 });
       assert.equal(store.getJob(results[0].jobId), null);
       assert.deepEqual(readRows(getConversationStoragePaths(dir, 'convA').historyFile), []);
       assert.equal(store.getJob('active-a').status, 'running');
@@ -496,7 +511,7 @@ test('job execution, last thread, terminal history and clear all use the owning 
       assert.equal(store.listHistory({ conversationId: 'convB' })[0].jobId, results[1].jobId);
       store.finishJob('active-a', { status: 'cancelled' });
       assert.equal(store.listConversationHistory('convA')[0].status, 'cancelled');
-      await api.dispatchApi('POST', '/api/history/clear', {}, {});
+      assert.deepEqual(await api.dispatchApi('POST', '/api/history/clear', {}, {}), { ok: true, clearedCount: 2 });
       assert.deepEqual(store.listHistory(), []);
       assert.equal(store.getJob(results[1].jobId), null);
       assert.equal(store.getConversationState('convB').lastThreadId, results[1].threadId);
@@ -543,6 +558,178 @@ async function withSpeedJob(t, verify) {
     }
   });
 }
+
+test('Steer records an acknowledged injection and rejects late requests through HTTP', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, turn, finish }) => {
+    const api = new HttpBridgeServer({ hub });
+    const { token } = await api.start();
+    const post = (route, body) => fetch(`${api.baseUrl}/api/${route}`, {
+      method: 'POST', headers: { 'X-Bridge-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId, ...body }),
+    });
+    const steerSteps = () => hub.store.getJob(jobId).steps.filter((step) => step.kind === 'steer');
+    const rpc = t.mock.method(hub.client, 'steerTurn', async () => {
+      throw new Error('fixture steer RPC failed');
+    });
+    try {
+      const failed = await post('steer', { steer: 'Retry the fixture check' });
+      assert.equal(failed.status, 500);
+      assert.match((await failed.json()).error, /fixture steer RPC failed/);
+      assert.deepEqual(steerSteps(), []);
+
+      rpc.mock.mockImplementation(async (request) => {
+        assert.equal(request.expectedTurnId, turn.id);
+        assert.deepEqual(request.input, [{ type: 'text', text: 'Retry the fixture check' }]);
+        assert.deepEqual(steerSteps(), []);
+        setImmediate(() => { void finish(1000); });
+      });
+      const delivered = await post('steer', { steer: '  Retry the fixture check  ' });
+      assert.equal(delivered.status, 200);
+      assert.equal((await delivered.json()).steerDelivered, true);
+      assert.deepEqual(steerSteps().map((step) => step.detail), ['Retry the fixture check']);
+
+      const late = await post('steer', { steer: 'Too late' });
+      assert.equal(late.status, 409);
+      assert.match((await late.json()).error, /任务已结束/);
+      const terminal = await (await post('wait', { steer: 'Too late' })).json();
+      assert.equal(terminal.status, 'completed');
+      assert.equal(terminal.steerDelivered, false);
+      assert.equal(terminal.steerRejectedReason, 'job_already_finished');
+      assert.equal(rpc.mock.callCount(), 2);
+    } finally {
+      await api.stop();
+    }
+  });
+});
+
+test('Cancel reports a failed interrupt while running and acknowledges a successful interrupt', async (t) => {
+  await withSpeedJob(t, async ({ hub, conversationId, jobId, turn, notify }) => {
+    const api = new HttpBridgeServer({ hub });
+    const cancel = () => api.dispatchApi('POST', '/api/cancel', {}, { jobId });
+    const rpc = t.mock.method(hub.client, 'interruptTurn', async () => { throw new Error('fixture interrupt RPC failed'); });
+    const wait = t.mock.method(hub, '_waitForJobOrTimeout', async (id, waitMs) => {
+      assert.equal(id, jobId);
+      assert.equal(waitMs, 3000);
+      return hub._buildJobToolResult(hub.store.getJob(id));
+    });
+    await assert.rejects(cancel(), { statusCode: 502, message: /fixture interrupt RPC failed/ });
+    assert.equal(hub.store.getJob(jobId).status, 'running');
+    assert.equal(hub._jobRuntime.get(jobId).cancelled, false);
+
+    const panel = mountSidecarFixture(hub, conversationId);
+    await panel.flush();
+    panel.node('btn-job-cancel').dispatchEvent(new Event('click'));
+    await panel.flush();
+    assert.match(panel.node('toast-box').textContent, /中止失败.*fixture interrupt RPC failed/);
+    assert.equal(panel.node('btn-job-cancel').disabled, false);
+    wait.mock.restore();
+
+    rpc.mock.mockImplementation(async ({ turnId }) => {
+      assert.equal(turnId, turn.id);
+      notify(500, 'turn/completed', { turn: { ...turn, status: 'interrupted' } });
+    });
+    const accepted = await cancel();
+    assert.equal(accepted.cancelAccepted, true);
+    assert.equal(accepted.status, 'cancelled');
+    const late = await cancel();
+    assert.equal(late.cancelAccepted, false);
+    assert.equal(late.alreadyFinished, true);
+    assert.equal(late.status, 'cancelled');
+    assert.equal(rpc.mock.callCount(), 3);
+  });
+});
+
+test('Thread close preserves metadata on RPC failure and removes every alias on archive', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const api = new HttpBridgeServer({ hub });
+    const close = (threadId) => api.dispatchApi('POST', '/api/thread', {}, { action: 'close', threadId });
+    hub.store.saveThreadMeta('thread-a', { sessionKey: 'primary-a', conversationId: 'conv-a' });
+    hub.store.saveThreadMeta('thread-b', { sessionKey: 'primary-b', conversationId: 'conv-b' });
+    hub._sessionMap.set('primary-a', 'thread-a');
+    hub._sessionMap.set('alias-a', 'thread-a');
+    hub._sessionMap.set('primary-b', 'thread-b');
+    const archive = t.mock.method(hub.client, 'archiveThread', async () => {
+      throw new Error('Codex RPC [thread/archive] error: method not found');
+    });
+    try {
+      await assert.rejects(close('thread-a'), /method not found/);
+      assert.ok(hub.store.getThreads()['thread-a']);
+      assert.equal(hub._sessionMap.get('primary-a'), 'thread-a');
+      assert.equal(hub._sessionMap.get('alias-a'), 'thread-a');
+
+      const panel = mountSidecarFixture(hub, 'conv-a');
+      await panel.flush();
+      await panel.showTab('settings');
+      const closeButton = () => panel.node('tab-content').querySelectorAll('[data-close-tid]')
+        .find((button) => button.getAttribute('data-close-tid') === 'thread-a');
+      closeButton().dispatchEvent(new Event('click'));
+      assert.deepEqual(panel.requests, []);
+      panel.node('inline-confirm-ok').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.match(panel.node('toast-box').textContent, /关闭失败.*method not found/);
+      assert.ok(closeButton());
+
+      archive.mock.mockImplementation(async () => ({}));
+      assert.deepEqual(await close('thread-a'), { closed: true, threadId: 'thread-a' });
+      assert.equal(hub.store.getThreads()['thread-a'], undefined);
+      assert.deepEqual([...hub._sessionMap], [['primary-b', 'thread-b']]);
+
+      archive.mock.mockImplementation(async () => { throw new Error('Thread thread-b is already archived'); });
+      assert.deepEqual(await close('thread-b'), { closed: true, threadId: 'thread-b' });
+      assert.deepEqual(readJson(hub.store.paths.threadsFile), {});
+      assert.equal(hub._sessionMap.size, 0);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Git job summary ignores existing dirty files and scopes the stat to actual changes', async (t) => {
+  await withTempDir(async (dir) => {
+    const cwd = join(dir, 'workspace');
+    mkdirSync(cwd);
+    const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+    const unchanged = 'existing edit.txt';
+    const edited = 'edited in turn.txt';
+    const deleted = 'deleted in turn.txt';
+    git('init', '--quiet', '--template=');
+    git('config', 'core.autocrlf', 'false');
+    for (const file of [unchanged, edited, deleted]) writeFileSync(join(cwd, file), 'baseline\n');
+    git('add', '--', unchanged, edited, deleted);
+    git('-c', 'user.name=Bridge Test', '-c', 'user.email=bridge@example.invalid', '-c', 'commit.gpgSign=false',
+      'commit', '--quiet', '-m', 'Baseline');
+    writeFileSync(join(cwd, unchanged), 'pre-existing unstaged change\n');
+    writeFileSync(join(cwd, edited), 'pre-existing edit\n');
+
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub.client, 'ensureStarted', async () => {});
+    t.mock.method(hub.client, 'startThread', async () => ({ thread: { id: 'git-thread' } }));
+    t.mock.method(hub.client, 'startTurn', async ({ threadId }) => {
+      writeFileSync(join(cwd, edited), 'original edit\nplus a longer change made during the turn\n');
+      rmSync(join(cwd, deleted));
+      const turn = { id: 'git-turn', status: 'completed' };
+      hub.client.emit('notification', { method: 'turn/completed', params: { threadId, turn } });
+      return { turn };
+    });
+    try {
+      const conversationId = 'git-conversation';
+      await hub.updateConversationState(conversationId, { enabled: true, sandbox: 'workspace-write' });
+      const { jobId, status } = await hub.startAndWaitJob({ conversationId, cwd, prompt: 'Edit the fixture' });
+      assert.equal(status, 'completed');
+      const job = hub.getJobDetail(jobId);
+      assert.deepEqual(job.changedFiles.map(({ path, status }) => [path, status]).sort(), [[deleted, 'D'], [edited, 'M']]);
+      assert.ok(job.diffStat.includes(edited) && job.diffStat.includes(deleted));
+      assert.ok(!job.diffStat.includes(unchanged));
+      assert.equal(job.diffSource, 'git');
+      assert.equal(hub.store.listConversationHistory(conversationId)[0].changedFileCount, 2);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
 
 test('Codex generation speed streams, excludes overlapping tools and persists exact samples', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -911,29 +1098,38 @@ test('passive state polls preserve focus and isolate explicit and cwd-inferred j
     mkdirSync(cwd, { recursive: true });
     try {
       hub.upsertConversationMeta('conv-a', { workspacePath: workspaceA, title: 'Alpha' });
-      hub.upsertConversationMeta('conv-idle', { workspacePath: cwd });
+      hub.upsertConversationMeta('conv-idle', { workspacePath: workspaceA, title: 'Active chat' });
       hub.setConversationAccess({ conversationId: 'conv-a', enabled: true });
       hub.setConversationAccess({ conversationId: 'conv-b', enabled: true });
-      hub.setActiveConversation('conv-idle');
+      hub.setConversationAccess({ conversationId: 'conv-idle', enabled: false });
       const meta = await state({ conversationId: 'conv-b', conversationTitle: 'Beta', workspacePath: join(dir, 'workspace-b') });
       assert.equal(meta.conversations['conv-b'].workspaceName, 'workspace-b');
       assert.equal(hub._activeConversationId, 'conv-idle');
       assert.equal(hub.resolveTargetConversationId({ cwd }), 'conv-idle');
       const matchCwd = process.platform === 'win32' ? cwd.toUpperCase() : cwd;
-      assert.equal(hub.resolveTargetConversationId({ cwd: matchCwd, preferEnabled: true }), 'conv-a');
-      assert.equal(hub.resolveTargetConversationId({ cwd: join(dir, 'unrelated') }), 'conv-idle');
+      assert.equal(hub.resolveTargetConversationId({ cwd: matchCwd }), 'conv-idle');
+      assert.equal(hub.resolveTargetConversationId({ cwd: join(dir, 'unrelated') }), null);
+      const blocked = await fetch(`${srv.baseUrl}/api/run`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cwd: workspaceA, prompt: 'Call from the active chat' }),
+      });
+      assert.equal(blocked.status, 403);
+      assert.match((await blocked.json()).error, /^CODEX_DISABLED/);
+      assert.equal(hub.store.listActiveJobs().length, 0);
       await assert.rejects(hub.startAndWaitJob({ conversationId: 'conv-idle', cwd: join(dir, 'missing') }),
         { statusCode: 403, message: /CODEX_DISABLED/ });
 
+      hub.setConversationAccess({ conversationId: 'conv-idle', enabled: true });
       const jobA = await hub.startAndWaitJob({ cwd, prompt: 'Inferred from workspace' });
       const jobB = await hub.startAndWaitJob({ conversationId: 'conv-b', cwd, prompt: 'Explicit destination' });
-      for (const [job, cid, title] of [[jobA, 'conv-a', 'Alpha'], [jobB, 'conv-b', 'Beta']]) {
+      for (const [job, cid, title] of [[jobA, 'conv-idle', 'Active chat'], [jobB, 'conv-b', 'Beta']]) {
         const saved = JSON.parse(readFileSync(join(hub.store.paths.jobsDir, job.jobId + '.json'), 'utf8'));
         assert.equal(saved.conversationId, cid);
         assert.equal(saved.conversationTitle, title);
       }
       const [a, b, other, global] = await Promise.all([
-        state({ conversationId: 'conv-a' }), state({ conversationId: 'conv-b' }),
+        state({ conversationId: 'conv-idle' }), state({ conversationId: 'conv-b' }),
         state({ conversationId: 'other_conv' }), state({}),
       ]);
       assert.equal(hub._activeConversationId, 'conv-idle');
@@ -946,11 +1142,11 @@ test('passive state polls preserve focus and isolate explicit and cwd-inferred j
       assert.deepEqual(global.conversationActiveJobs, global.activeJobs);
       hub.store.finishJob(jobA.jobId, { status: 'completed' });
       hub.store.finishJob(jobB.jobId, { status: 'failed' });
-      const finished = await state({ conversationId: 'conv-a', limit: 2 });
+      const finished = await state({ conversationId: 'conv-idle', limit: 2 });
       assert.deepEqual(finished.activeJobs, []);
       assert.ok(finished.history[0].finishedAt >= finished.history[1].finishedAt);
       assert.deepEqual(finished.history.map((j) => [j.conversationId, j.jobId, j.conversationTitle]).sort(),
-        [['conv-a', jobA.jobId, 'Alpha'], ['conv-b', jobB.jobId, 'Beta']]);
+        [['conv-b', jobB.jobId, 'Beta'], ['conv-idle', jobA.jobId, 'Active chat']]);
     } finally {
       await srv.stop();
       await hub.shutdown();
@@ -1055,10 +1251,12 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
   });
 });
 
-// Create fresh nodes for IDs in the rendered markup and keep their native event listeners.
+// Create fresh nodes when the panel replaces a slot, with the controls used by its event handlers.
 function createMarkupFixture(onWrite = () => {}) {
   const nodes = new Map();
   let activeElement = null;
+  const entities = { amp: '&', lt: '<', gt: '>', quot: '"' };
+  const unescapeText = (text) => text.replace(/&(amp|lt|gt|quot);/g, (_, entity) => entities[entity]);
   class MarkupNode extends EventTarget {
     constructor(id, tagName, attributes = new Map(), text = '') {
       super();
@@ -1068,13 +1266,16 @@ function createMarkupFixture(onWrite = () => {}) {
       this.text = text;
       this.html = '';
       this.children = [];
+      this.value = attributes.get('value') ?? (this.tagName === 'TEXTAREA' ? text : '');
+      this.hidden = attributes.has('hidden');
+      this.disabled = attributes.has('disabled');
       const classes = new Set((this.getAttribute('class') || '').split(/\s+/).filter(Boolean));
       this.classList = {
         add: (...names) => names.forEach((name) => classes.add(name)),
         remove: (...names) => names.forEach((name) => classes.delete(name)),
         contains: (name) => classes.has(name),
       };
-      nodes.set(id, this);
+      if (id) nodes.set(id, this);
     }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     setAttribute(name, value) { this.attributes.set(name, String(value)); }
@@ -1084,14 +1285,16 @@ function createMarkupFixture(onWrite = () => {}) {
     set innerHTML(html) {
       for (const child of this.children) child.remove();
       this.html = html;
-      this.children = Array.from(html.matchAll(/<([a-z][\w-]*)\b([^<>]*\sid="([^"]+)"[^<>]*)>([^<]*)/gi),
-        ([, tag, props, id, text]) => {
-          const attributes = new Map(Array.from(props.matchAll(/\s([\w-]+)="([^"]*)"/g), (match) => match.slice(1)));
-          const child = new MarkupNode(id, tag, attributes, text);
-          child.disabled = /\sdisabled(?:\s|$)/.test(props);
-          child.parentElement = this;
-          return child;
-        });
+      this.children = [];
+      for (const [, tag, props, text] of html.matchAll(/<([a-z][\w-]*)\b([^<>]*)>([^<]*)/gi)) {
+        const attributes = new Map(Array.from(props.matchAll(/\s([\w-]+)(?:="([^"]*)")?(?=\s|$|\/)/g),
+          ([, name, value = '']) => [name, unescapeText(value)]));
+        const id = attributes.get('id') || '';
+        if (!id && tag !== 'button') continue;
+        const child = new MarkupNode(id, tag, attributes, unescapeText(text));
+        child.parentElement = this;
+        this.children.push(child);
+      }
       onWrite();
     }
     get textContent() { return this.text; }
@@ -1103,16 +1306,32 @@ function createMarkupFixture(onWrite = () => {}) {
       return false;
     }
     querySelector(selector) {
-      const node = selector.startsWith('#') ? nodes.get(selector.slice(1)) : null;
-      return this.contains(node) ? node : null;
+      if (selector.startsWith('#')) {
+        const node = nodes.get(selector.slice(1));
+        return this.contains(node) ? node : null;
+      }
+      return this.querySelectorAll(selector)[0] || null;
     }
-    querySelectorAll() { return []; }
+    querySelectorAll(selector) {
+      const attribute = /^\[([\w-]+)\]$/.exec(selector)?.[1];
+      const className = selector.startsWith('.') ? selector.slice(1) : '';
+      if (!attribute && !className) return [];
+      const matches = [];
+      const visit = (node) => {
+        for (const child of node.children) {
+          if (attribute ? child.attributes.has(attribute) : child.classList.contains(className)) matches.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return matches;
+    }
     focus() { activeElement = this; }
     blur() { if (activeElement === this) activeElement = null; }
     remove() {
       for (const child of this.children) child.remove();
       this.blur();
-      nodes.delete(this.id);
+      if (this.id) nodes.delete(this.id);
       this.parentElement = null;
     }
   }
@@ -1120,6 +1339,66 @@ function createMarkupFixture(onWrite = () => {}) {
     create: (id, tag = 'div') => new MarkupNode(id, tag),
     getElementById: (id) => nodes.get(id) || null,
     get activeElement() { return activeElement; },
+  };
+}
+
+function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {}) {
+  const bridge = new HttpBridgeServer({ hub });
+  const fixture = createMarkupFixture();
+  const { create, getElementById: node } = fixture;
+  const markup = create('app');
+  const requests = [];
+  const copied = [];
+  const timers = new Map();
+  const document = {
+    documentElement: create('html', 'html'), getElementById: node,
+    get activeElement() { return fixture.activeElement; },
+    querySelectorAll: (selector) => markup.querySelectorAll(selector),
+  };
+  if (nativeDialog) {
+    document.body = { appendChild() {} };
+    document.createElement = (tag) => {
+      assert.equal(tag, 'dialog');
+      const dialog = create('fixture-dialog', tag);
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; };
+      return dialog;
+    };
+  }
+  const window = {
+    location: new URL('https://localhost/panel/'),
+    sidecar: {
+      conversationId,
+      async fetch(path, { method, body }) {
+        const { pathname, searchParams } = new URL(path, window.location);
+        const data = body === undefined ? undefined : JSON.parse(body);
+        if (method === 'POST') requests.push({ path: pathname, body: data });
+        try {
+          return Response.json(await bridge.dispatchApi(method, pathname, Object.fromEntries(searchParams), data));
+        } catch (err) {
+          return Response.json({ error: err.message }, { status: err.statusCode || 500 });
+        }
+      },
+    },
+  };
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  runInNewContext(source, {
+    document, window, URL, URLSearchParams, performance,
+    CSS: { escape: (id) => id },
+    navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } },
+    setInterval: (fn, delay) => timers.set(delay, fn),
+    setTimeout: () => 0, clearTimeout() {},
+  });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  return {
+    node, copied, requests, flush,
+    async poll() { timers.get(1600)(); await flush(); },
+    async showTab(tab) {
+      const event = new Event('click');
+      Object.defineProperty(event, 'target', { value: { closest: () => node(`tab-${tab}`) } });
+      node('tab-nav').dispatchEvent(event);
+      await flush();
+    },
   };
 }
 
@@ -1384,6 +1663,36 @@ test('capsule shows a short model, an effort-only tag, the brand vector and the 
   assert.match(root.innerHTML, /class="pill-wrap"/);
   assert.match(root.innerHTML, /class="pill-quota"><\/span>/);
   overlay.dispose();
+});
+
+test('Capsule gives the week window priority and marks critically low quota in text', () => {
+  const { load, byId } = createCapsuleWindow();
+  const overlay = load();
+  const base = overlay.getState();
+  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
+  const markup = () => shadow.getElementById('root').innerHTML;
+  const show = (weeklyPercent, ordinaryUsageAllowed = true) => overlay.updateState({
+    ...base,
+    quota: {
+      primary: { windowHours: 5, remainingPercent: 80 },
+      secondary: { windowHours: 168, remainingPercent: weeklyPercent },
+      ordinaryUsageAllowed,
+      fetchedAt: 1800000000000,
+    },
+  });
+  try {
+    show(5);
+    assert.match(markup(), /class="pill-quota is-warning">周 5%!<\/span>/);
+    assert.match(shadow.getElementById('cap-btn').getAttribute('title'), /5h 窗口：剩余 80%[\s\S]*7天周额度：剩余 5%/);
+    show(35);
+    assert.match(markup(), /class="pill-quota">周 35%<\/span>/);
+    show(36);
+    assert.match(markup(), /class="pill-quota">5h 80%<\/span>/);
+    show(50, false);
+    assert.match(markup(), /class="pill-quota is-warning">5h 80%!<\/span>/);
+  } finally {
+    overlay.dispose();
+  }
 });
 
 test('capsule live ticks preserve focused controls, follow each conversation and survive hot reload', () => {
@@ -2004,6 +2313,238 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
 });
 
+test('Sidecar sets effective defaults without freezing inherited conversation settings', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const conversationId = 'defaults-panel';
+    hub._configDefaults = { model: 'initial-model', model_reasoning_effort: 'medium' };
+    const panel = mountSidecarFixture(hub, conversationId);
+    try {
+      await panel.flush();
+      hub._configDefaults = { model: 'refreshed-model', model_reasoning_effort: 'high' };
+      panel.node('wb-set-default').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.deepEqual(panel.requests, [{
+        path: '/api/settings', body: { conversationId, conversationState: {}, setAsDefault: true },
+      }]);
+      const settings = hub.store.getSettings();
+      assert.equal(settings.defaultModel, 'refreshed-model');
+      assert.equal(settings.defaultReasoningEffort, 'high');
+      const saved = hub.store.getConversationState(conversationId);
+      assert.equal(saved.model, null);
+      assert.equal(saved.reasoningEffort, null);
+      assert.equal(saved.sandbox, null);
+      assert.equal(saved.uiLockOverride, null);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Sidecar retains timeout drafts after blur and applies them only when saved', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    let pid = 10;
+    Object.defineProperty(hub.client, 'diagnostics', { get: () => ({ connected: true, pid }) });
+    const panel = mountSidecarFixture(hub, 'timeout-panel');
+    const { node } = panel;
+    try {
+      await panel.flush();
+      await panel.showTab('settings');
+      const input = node('set-idle');
+      input.focus();
+      input.value = '137';
+      input.dispatchEvent(new Event('input'));
+      assert.equal(node('timeout-dirty-hint').hidden, false);
+      input.blur();
+
+      pid = 11;
+      await panel.poll();
+      assert.notEqual(node('set-idle'), input);
+      assert.equal(node('set-idle').value, '137');
+      assert.equal(node('timeout-dirty-hint').hidden, false);
+      assert.equal(hub.store.getSettings().idleTimeoutSec, 600);
+      assert.deepEqual(panel.requests, []);
+
+      node('set-save-timeouts').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.deepEqual(panel.requests, [{
+        path: '/api/settings', body: { settings: { defaultWaitSec: 90, idleTimeoutSec: 137, maxRuntimeSec: 0 } },
+      }]);
+      assert.equal(hub.store.getSettings().idleTimeoutSec, 137);
+      assert.equal(node('set-idle').value, '137');
+      assert.equal(node('timeout-dirty-hint').hidden, true);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Sidecar Enter sends Steer, skips IME composition, and keeps a failed draft', async (t) => {
+  await withSpeedJob(t, async ({ conversationId, hub, jobId }) => {
+    const panel = mountSidecarFixture(hub, conversationId);
+    const { node } = panel;
+    const instruction = '请先检查回归用例';
+    const steerSteps = () => hub.store.getJob(jobId).steps.filter((step) => step.kind === 'steer');
+    const rpc = t.mock.method(hub.client, 'steerTurn', async () => { throw new Error('fixture steer not delivered'); });
+    function enter(options = {}) {
+      const event = new Event('keydown', { cancelable: true });
+      Object.assign(event, { key: 'Enter', ...options });
+      node('wb-steer-input').dispatchEvent(event);
+      return event.defaultPrevented;
+    }
+    await panel.flush();
+    const draft = node('wb-steer-input');
+    draft.focus();
+    draft.value = instruction;
+    draft.dispatchEvent(new Event('input'));
+
+    assert.equal(enter({ isComposing: true }), false);
+    assert.equal(enter({ keyCode: 229 }), false);
+    assert.equal(enter({ shiftKey: true }), false);
+    assert.deepEqual(panel.requests, []);
+    assert.equal(enter(), true);
+    await panel.flush();
+    assert.deepEqual(panel.requests, [{ path: '/api/steer', body: { jobId, steer: instruction } }]);
+    assert.equal(node('wb-steer-input').value, instruction);
+    assert.equal(node('wb-steer-send').disabled, false);
+    assert.match(node('toast-box').textContent, /纠偏失败.*fixture steer not delivered/);
+    assert.deepEqual(steerSteps(), []);
+
+    rpc.mock.mockImplementation(async () => ({}));
+    const wait = t.mock.method(hub, '_waitForJobOrTimeout', async (id) => hub._buildJobToolResult(hub.store.getJob(id)));
+    try {
+      assert.equal(enter(), true);
+      await panel.flush();
+      assert.equal(panel.requests.length, 2);
+      assert.equal(node('wb-steer-input').value, '');
+      assert.deepEqual(steerSteps().map((step) => step.detail), [instruction]);
+      assert.match(node('toast-box').textContent, /已注入/);
+    } finally {
+      wait.mock.restore();
+    }
+  });
+});
+
+test('Sidecar requires history confirmation and reports the actual scoped clear count', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const conversationId = 'history-a';
+    hub.upsertConversationMeta(conversationId, { title: 'Alpha review' });
+    for (const [jobId, cid, prompt] of [
+      ['match', conversationId, 'visible subject'], ['hidden-by-filter', conversationId, 'unrelated subject'],
+      ['another-chat', 'history-b', 'another conversation'],
+    ]) {
+      hub.store.createJob({ jobId, conversationId: cid, prompt, cwd: dir });
+      hub.store.finishJob(jobId, { status: 'completed' });
+    }
+    hub.store.createJob({ jobId: 'still-running', conversationId, prompt: 'ongoing task', cwd: dir });
+    const panel = mountSidecarFixture(hub, conversationId, { nativeDialog: true });
+    const { node } = panel;
+    const open = (id) => {
+      node(id).dispatchEvent(new Event('click'));
+      const dialog = node('fixture-dialog');
+      assert.equal(dialog.open, true);
+      return dialog;
+    };
+    try {
+      await panel.flush();
+      await panel.showTab('history');
+      node('hist-search').value = 'visible';
+      node('hist-search').dispatchEvent(new Event('input'));
+      await panel.flush();
+      assert.match(node('hist-list-slot').innerHTML, /data-hist-id="match"/);
+      assert.doesNotMatch(node('hist-list-slot').innerHTML, /data-hist-id="hidden-by-filter"/);
+
+      const dialog = open('btn-clear-conv');
+      assert.match(dialog.innerHTML, /Alpha review[\s\S]*当前筛选显示 1 条归档记录/);
+      assert.deepEqual(panel.requests, []);
+      dialog.querySelector('[data-confirm-cancel]').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.equal(node('fixture-dialog'), null);
+      assert.deepEqual(panel.requests, []);
+      assert.equal(hub.store.listConversationHistory(conversationId).length, 2);
+
+      open('btn-clear-conv').querySelector('[data-confirm-ok]').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.deepEqual(panel.requests, [{ path: '/api/history/clear', body: { conversationId, scope: 'conversation' } }]);
+      assert.match(node('toast-box').textContent, /已清理 2 条调用记录/);
+      assert.equal(hub.store.getJob('hidden-by-filter'), null);
+      assert.equal(hub.store.getJob('another-chat').status, 'completed');
+
+      open('btn-clear-hist').querySelector('[data-confirm-ok]').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.deepEqual(panel.requests.at(-1), { path: '/api/history/clear', body: { scope: 'all' } });
+      assert.match(node('toast-box').textContent, /已清理 1 条调用记录/);
+      assert.equal(hub.store.getJob('another-chat'), null);
+      assert.equal(hub.store.getJob('still-running').status, 'running');
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Sidecar preserves a partial reply, renders per-file Diff and copies escaped Markdown code', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const conversationId = 'review-panel';
+    const jobId = 'partial-reply';
+    const code = 'const raw = "<fixture>&";\nconst partial = "' + String.fromCharCode(0xd800) + '";';
+    const reply = ['## 阶段摘要', '', '**部分结果** <fixture-text>', '', '```js', code, '```', ''].join('\n');
+    const diff = [
+      'diff --git a/src/first file.txt b/src/first file.txt', '--- a/src/first file.txt', '+++ b/src/first file.txt',
+      '@@ -1,2 +1,2 @@', '-old <entry>', '---old source', '+new <entry>', '+++ b/not-a-file',
+      'diff --git a/src/second.txt b/src/second.txt', '--- a/src/second.txt', '+++ b/src/second.txt',
+      '@@ -1 +1 @@', '-before', '+after', '',
+    ].join('\n');
+    hub.store.createJob({ jobId, conversationId, cwd: dir, prompt: 'Review fixture changes' });
+    hub.store.appendLiveDelta(jobId, 'liveText', reply);
+    const panel = mountSidecarFixture(hub, conversationId);
+    const { node } = panel;
+    const inspector = () => node('mon-inspector-slot');
+    try {
+      await panel.flush();
+      assert.match(inspector().innerHTML, /<h2>阶段摘要<\/h2>/);
+      assert.match(inspector().innerHTML, /data-live-dur=/);
+      assert.doesNotMatch(inspector().innerHTML, /job-error-banner/);
+
+      hub.store.finishJob(jobId, { status: 'failed', error: 'Fixture interrupted <fixture-error>', diffText: diff, diffSource: 'turn' });
+      await panel.poll();
+      const html = inspector().innerHTML;
+      assert.match(html, /class="job-error-banner" role="alert"[\s\S]*Fixture interrupted &lt;fixture-error&gt;/);
+      assert.match(html, /<strong>部分结果<\/strong> &lt;fixture-text&gt;/);
+      assert.match(html, /&lt;fixture&gt;&amp;/);
+      assert.doesNotMatch(html, /<fixture(?:>|-text>|-error>)|data-live-dur=/);
+      assert.equal((html.match(/class="diff-file"/g) || []).length, 2);
+      assert.match(html, /<strong title="src\/first file.txt">/);
+      assert.match(html, /<strong title="src\/second.txt">/);
+      assert.match(html, /class="diff-line diff-add">\+new &lt;entry&gt;/);
+      assert.match(html, /class="diff-line diff-add">\+\+\+ b\/not-a-file/);
+      assert.match(html, /class="diff-line diff-del">---old source/);
+
+      inspector().querySelector('.md-copy-code').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.deepEqual(panel.copied, [code]);
+      inspector().querySelectorAll('[data-copy-diff-index]')[1].dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.equal(panel.copied[1], diff.slice(diff.indexOf('diff --git a/src/second.txt')));
+
+      node('btn-reply-view').dispatchEvent(new Event('click'));
+      assert.equal(node('btn-reply-view').getAttribute('aria-pressed'), 'true');
+      assert.match(inspector().innerHTML, /## 阶段摘要[\s\S]*```js/);
+      assert.doesNotMatch(inspector().innerHTML, /<h2>|class="btn md-copy-code"|<fixture-text>/);
+      node('btn-reply-view').dispatchEvent(new Event('click'));
+      assert.match(inspector().innerHTML, /<h2>阶段摘要<\/h2>/);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
 test('Sidecar inspector updates live speed and cache usage and shows archived generation speed', async () => {
   const conversationId = 'speed-panel';
   const job = {
@@ -2259,11 +2800,34 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
     const sampleFile = join(dataDir, 'sample.txt');
     writeFileSync(sampleFile, 'line1\nline2\nline3\n', 'utf8');
 
+    const rpcResults = {
+      initialize: { userAgent: 'bridge-test-fixture' },
+      'model/list': { data: [{ id: 'fixture-model', displayName: 'Fixture Model' }] },
+      'account/rateLimits/read': { rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300 } } },
+      'account/read': { requiresOpenaiAuth: false },
+      'config/read': { config: { model: 'fixture-model', model_reasoning_effort: 'medium' } },
+    };
+    // The daemon launches CODEX_BIN with the script name app-server in this private working directory.
+    writeFileSync(join(dataDir, 'app-server'), `
+      const { createInterface } = require('node:readline');
+      const results = ${JSON.stringify(rpcResults)};
+      createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) return;
+        const answer = Object.hasOwn(results, method)
+          ? { result: results[method] }
+          : { error: { code: -32601, message: 'Unsupported test RPC' } };
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...answer }) + '\\n');
+      });
+    `, 'utf8');
+
     const mcpPath = join(PLUGIN_ROOT, 'mcp', 'server.mjs');
     const child = spawn(process.execPath, [mcpPath], {
+      cwd: dataDir,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
+        CODEX_BIN: process.execPath,
         AGY_CODEX_DATA_DIR: dataDir,
         AGY_CODEX_DISABLE_CDP: '1',
       },
@@ -2304,6 +2868,7 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
     try {
       const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
       assert.equal(init.result.serverInfo.name, 'agy-codex-bridge');
+      assert.equal(init.result.serverInfo.version, '1.3.0');
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
       const list = await rpc(2, 'tools/list');
@@ -2321,8 +2886,9 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
         name: 'codex_models',
         arguments: { forceRefresh: true, conversationId: 'conv-test-1' },
       });
-      assert.ok(Array.isArray(modelsRes.result.structuredContent.models));
-      assert.ok(modelsRes.result.structuredContent.models.length > 0);
+      assert.deepEqual(modelsRes.result.structuredContent.models.map(({ id }) => id), ['fixture-model']);
+      assert.equal(modelsRes.result.structuredContent.health.connected, true);
+      assert.ok(Number.isFinite(modelsRes.result.structuredContent.quota.fetchedAt));
       assert.equal(modelsRes.result.structuredContent.codexAccess.enabled, false);
 
       // Verify codex_run is blocked when switch is OFF
