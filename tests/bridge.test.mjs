@@ -2004,11 +2004,12 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
 });
 
-test('Sidecar inspector shows live and archived generation speed beside the header actions', async () => {
+test('Sidecar inspector updates live speed and cache usage and shows archived generation speed', async () => {
   const conversationId = 'speed-panel';
   const job = {
     jobId: 'speed-job', conversationId, status: 'running', phase: 'thinking',
     durationMs: 2500, updatedAt: '2026-01-01T00:00:02.500Z', model: 'fixture-model',
+    tokenUsage: { inputTokens: 144059, cachedInputTokens: 142464, outputTokens: 42, reasoningOutputTokens: 10 },
   };
   const otherJob = { ...job, jobId: 'another-job', speed: { currentTps: 9.5 } };
   let record = job;
@@ -2045,6 +2046,15 @@ test('Sidecar inspector shows live and archived generation speed beside the head
   assert.match(head, /id="btn-copy-prompt"[\s\S]*id="btn-copy-reply"[\s\S]*id="btn-inspector-bottom"[\s\S]*id="btn-job-cancel"[\s\S]*<div class="inspector-speed is-live"/);
   assert.match(inspector(), /class="speed-main">⚡ 测速中…<\/div>\s*<div class="speed-sub">等待首轮推理返回/);
   assert.match(activeList(), /class="badge run">thinking · 2\.5s · 9\.5 tok\/s/);
+  assert.match(inspector(), /Tokens: 输入 144059\s+<span title="缓存命中 142464 \/ 144059">\(缓存 98\.9%\)<\/span>\s+\/ 输出 42 \(思考 10\)/);
+
+  // Only the usage summary changes. The fetched detail still has the original counts.
+  for (const [inputTokens, cachedInputTokens, percent] of [[300, 240, 80], [0, 240, 0], [300, 400, 100], [300, -1, 0]]) {
+    record = { ...job, tokenUsage: { ...job.tokenUsage, inputTokens, cachedInputTokens } };
+    await tick();
+    const cache = `<span title="缓存命中 ${cachedInputTokens} / ${inputTokens}">(缓存 ${percent}%)</span>`;
+    assert.ok(inspector().includes(cache), `Expected ${cache} in the inspector`);
+  }
 
   record = { ...job, phase: 'running_command' };
   await tick();

@@ -872,6 +872,10 @@ function renderJobInspectorHtml(job, emptyMessage) {
   const phaseZh = phaseZhMap[job.phase] || job.phase || statusZh;
   const replyText = job.responseText || job.liveText || job.error || '等待 Codex 响应...';
   const tu = job.tokenUsage;
+  const inputTokens = tu?.inputTokens ?? 0;
+  const cachedInputTokens = tu?.cachedInputTokens ?? 0;
+  const cachePercent = inputTokens > 0 ? Math.min(100, Math.max(0, (cachedInputTokens / inputTokens) * 100)) : 0;
+  const cachePercentText = cachePercent.toFixed(1).replace(/\.0$/, '');
   const promptText = job.prompt || job.promptPreview || '';
   const promptOneLine = promptText.replace(/\s+/g, ' ').trim();
   const promptPreview = promptOneLine.length > 72 ? `${promptOneLine.slice(0, 69)}...` : promptOneLine;
@@ -1207,7 +1211,11 @@ function renderJobInspectorHtml(job, emptyMessage) {
 
       <div class="muted">
         工作目录：<code>${esc(job.cwd || '-')}</code> · 会话线程：<code>${esc(job.threadId || '生成中')}</code>
-        ${tu ? ` · Tokens: 输入 ${tu.inputTokens} (缓存 ${tu.cachedInputTokens}) / 输出 ${tu.outputTokens} (思考 ${tu.reasoningOutputTokens})` : ''}
+        ${tu ? `
+          · Tokens: 输入 ${esc(inputTokens)}
+          <span title="缓存命中 ${esc(cachedInputTokens)} / ${esc(inputTokens)}">(缓存 ${cachePercentText}%)</span>
+          / 输出 ${esc(tu.outputTokens)} (思考 ${esc(tu.reasoningOutputTokens)})
+        ` : ''}
       </div>
 
       ${job.status === 'running' ? `
@@ -1396,7 +1404,7 @@ function renderInspector(slotId, record, force, emptyMessage) {
     if (inspectorDetail?.jobId !== record?.jobId) inspectorDetail = null;
     if (record) void loadInspectorDetail(record.jobId, key);
   }
-  const sig = JSON.stringify([key, record?.durationMs, record?.phase, record?.speed]);
+  const sig = JSON.stringify([key, record?.durationMs, record?.phase, record?.speed, record?.tokenUsage]);
   if (!force && sig === lastInspectorSig) return;
   const hasDetail = record && inspectorDetail?.jobId === record.jobId
     && inspectorDetail.conversationId === record.conversationId && inspectorDetail.status === record.status;
@@ -1404,6 +1412,7 @@ function renderInspector(slotId, record, force, emptyMessage) {
   if (hasDetail && record.status === 'running') {
     job.phase = record.phase;
     job.speed = record.speed;
+    job.tokenUsage = record.tokenUsage;
   }
   if (patchSlotHtml(document.getElementById(slotId), renderJobInspectorHtml(job, emptyMessage), () => bindInspectorEvents(job))) {
     lastInspectorSig = sig;
