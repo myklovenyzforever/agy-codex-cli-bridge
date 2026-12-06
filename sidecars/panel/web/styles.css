@@ -135,6 +135,20 @@ code {
 
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-logo { flex: none; color: var(--cb-text); }
+.conn-bolt-btn {
+  width: 26px; height: 26px; padding: 0; margin-left: -4px;
+  border-radius: 999px; border: 1px solid var(--cb-border);
+  background: var(--cb-surface-2); color: #f59e0b;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; flex-shrink: 0;
+}
+.conn-bolt-btn:hover { background: var(--cb-chip-hover); border-color: var(--cb-accent); }
+.conn-bolt-btn:focus-visible { outline: 2px solid var(--cb-accent); outline-offset: 2px; }
+.conn-bolt-btn.is-testing { cursor: progress; animation: conn-bolt-pulse 1s ease-in-out infinite; }
+.conn-bolt-btn.is-ok { color: var(--cb-ok); border-color: var(--cb-ok); }
+.conn-bolt-btn.is-err { color: var(--cb-err); border-color: var(--cb-err); }
+@keyframes conn-bolt-pulse { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .conn-bolt-btn.is-testing { animation: none; } }
 .brand h1 { margin: 0; font-size: 15.5px; font-weight: 800; color: var(--cb-text); }
 .brand .sub { font-size: 12.5px; font-weight: 500; color: var(--cb-muted); }
 

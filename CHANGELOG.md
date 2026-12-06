@@ -6,6 +6,10 @@ All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
 ### ✨ 新增与改进 (Added & Changed)
 
+- **悬浮胶囊跨对话实时跳秒 + 右侧栏精简导航与闪电连接检测**
+  - 悬浮胶囊内置 `200ms` 实时跳秒计时器（局部更新 `#cap-label` 不打断按钮焦点），在切换 AGY 对话时立即切换为对应对话的实时运行耗时（空闲对话即时隐藏计时，热重载无缝延续）；
+  - 右侧栏顶部导航精简为单行 `实时监控`、`调用记录`、`模型设置` 与 `刷新`，界面配色主题收归 `模型设置` 页内即选即生效；
+  - 将原快速测试页改为紧邻无背景 Blossom 图标右侧的 **小闪电「测试连接」按钮（`⚡` `/api/test-connection`）**，一键实测本机 Codex CLI 与 `app-server` 连通状态、账号登录态、模型可用性与响应延迟（对未重启的旧侧栏自动回退兼容）。
 - **全处统一无背景新版 OpenAI Blossom 矢量图标**
   - 移除旧版深色圆角方框底板，采用 6 重旋转对称、7 处内部留白完全透明（中心六边形 + 6 个花瓣孔）的新版 OpenAI Blossom 纯矢量轮廓（`viewBox="0 0 24 24"`）；
   - 插件清单图标（`assets/logo.svg`）、顶栏胶囊徽标（`sidecars/panel/overlay-client.js`）、右侧栏标头图标（`sidecars/panel/web/app.js`）与网页 Favicon（`sidecars/panel/web/index.html`）共用同一条矢量路径，随浅色/深色主题自动切换高对比黑白前景且零底色遮挡。
