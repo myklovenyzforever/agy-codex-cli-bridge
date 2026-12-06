@@ -783,6 +783,68 @@ function renderQuotaCardHtml() {
   `;
 }
 
+function formatTps(tps) {
+  return `${tps.toFixed(1)} tok/s`;
+}
+
+function deriveJobSpeed(job) {
+  const speed = job.speed;
+  const firstResponse = speed?.ttftMs != null ? `首响 ${fmtDur(speed.ttftMs)}` : '';
+  const title = [
+    speed?.outputTokens > 0 ? `输出 ${speed.outputTokens} tok` : '',
+    speed?.llmDurationMs > 0 ? `推理耗时 ${fmtDur(speed.llmDurationMs)}` : '',
+    firstResponse,
+  ].filter(Boolean).join(' · ');
+
+  if (job.status === 'running') {
+    const lastTps = speed?.currentTps || speed?.avgTps;
+    if (job.phase === 'running_command' || job.phase === 'running_tool') {
+      const waiting = job.phase === 'running_command' ? '命令执行中' : '工具执行中';
+      return lastTps > 0
+        ? { tps: lastTps, sub: `上轮实测 · ${waiting}`, title }
+        : { text: waiting, title };
+    }
+
+    const streaming = speed?.streamTps > 0;
+    const tps = streaming ? speed.streamTps : lastTps;
+    if (!(tps > 0)) return { text: '测速中…', sub: '等待首轮推理返回', live: true, title };
+    const stats = speed.samples > 1
+      ? `均速 ${speed.avgTps.toFixed(1)} · 峰值 ${speed.peakTps.toFixed(1)}`
+      : firstResponse;
+    const label = streaming ? (speed.estimated ? '实时估算' : '实时') : '上轮实测';
+    return { tps, sub: [label, stats].filter(Boolean).join(' · '), live: true, title };
+  }
+
+  if (speed?.avgTps > 0) {
+    return { tps: speed.avgTps, sub: `均速 · 峰值 ${formatTps(speed.peakTps || speed.avgTps)}`, title };
+  }
+
+  const outputTokens = Number(job.tokenUsage?.outputTokens);
+  if (speed || !Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+  const finishedMs = Date.parse(job.finishedAt);
+  let lastToolMs = -Infinity;
+  if (Number.isFinite(finishedMs) && Array.isArray(job.steps)) {
+    const toolKinds = new Set(['command', 'file', 'tool', 'commandExecution', 'fileChange', 'mcpToolCall', 'webSearch']);
+    for (const step of job.steps) {
+      if (step?.status === 'running' || !toolKinds.has(step?.kind)) continue;
+      const ms = Date.parse(step.ts);
+      if (ms <= finishedMs && ms > lastToolMs) lastToolMs = ms;
+    }
+  }
+  const tailMs = finishedMs - lastToolMs;
+  if (Number.isFinite(tailMs) && tailMs >= 500) {
+    return {
+      tps: outputTokens * 1000 / tailMs,
+      sub: `末轮实测 · ${outputTokens} tok`,
+      title: '按最后一个工具步骤至任务完成的耗时估算',
+    };
+  }
+  if (job.durationMs >= 500) {
+    return { tps: outputTokens * 1000 / job.durationMs, sub: `平均产出 · ${outputTokens} tok` };
+  }
+  return null;
+}
+
 function renderJobInspectorHtml(job, emptyMessage) {
   if (!job) {
     return `<section class="card"><div class="muted">${esc(emptyMessage)}</div></section>`;
@@ -796,6 +858,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
     running_turn: '启动任务中',
     thinking: '思考推理中',
     running_command: '运行命令中',
+    running_tool: '调用工具中',
     editing_files: '修改文件中',
     responding: '生成回复中',
     completed: '已完成',
@@ -1118,20 +1181,28 @@ function renderJobInspectorHtml(job, emptyMessage) {
   ].filter(Boolean).join(' · ') || `${rawSteps.length} 条记录`;
 
   const badgeText = statusZh === phaseZh ? statusZh : `${statusZh} · ${phaseZh}`;
+  const speed = deriveJobSpeed(job);
   return `
     <section class="card">
-      <div class="card-head">
-        <div class="row">
-          <span class="badge ${badgeCls}">${esc(badgeText)}</span>
-          <strong>${esc(job.model || 'default')} · ${esc(job.reasoningEffort || 'default')}</strong>
-          <span class="muted">${esc(job.sandbox || '')} · ${fmtDur(job.durationMs)}</span>
+      <div class="card-head inspector-head">
+        <div class="inspector-head-main">
+          <div class="row">
+            <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+            <strong>${esc(job.model || 'default')} · ${esc(job.reasoningEffort || 'default')}</strong>
+            <span class="muted">${esc(job.sandbox || '')} · ${fmtDur(job.durationMs)}</span>
+          </div>
+          <div class="row">
+            <button type="button" class="btn" id="btn-copy-prompt">复制 Prompt</button>
+            <button type="button" class="btn" id="btn-copy-reply">复制回复</button>
+            <button type="button" class="btn" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
+            ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}">中止任务</button>` : ''}
+          </div>
         </div>
-        <div class="row">
-          <button type="button" class="btn" id="btn-copy-prompt">复制 Prompt</button>
-          <button type="button" class="btn" id="btn-copy-reply">复制回复</button>
-          <button type="button" class="btn" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
-          ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}">中止任务</button>` : ''}
-        </div>
+        ${speed ? `
+          <div class="inspector-speed${speed.live ? ' is-live' : ''}"${speed.title ? ` title="${esc(speed.title)}"` : ''}>
+            <div class="speed-main">⚡ ${speed.tps != null ? `${speed.tps.toFixed(1)} <span class="speed-unit">tok/s</span>` : esc(speed.text)}</div>
+            ${speed.sub ? `<div class="speed-sub">${esc(speed.sub)}</div>` : ''}
+          </div>` : ''}
       </div>
 
       <div class="muted">
@@ -1325,11 +1396,15 @@ function renderInspector(slotId, record, force, emptyMessage) {
     if (inspectorDetail?.jobId !== record?.jobId) inspectorDetail = null;
     if (record) void loadInspectorDetail(record.jobId, key);
   }
-  const sig = JSON.stringify([key, record?.durationMs]);
+  const sig = JSON.stringify([key, record?.durationMs, record?.phase, record?.speed]);
   if (!force && sig === lastInspectorSig) return;
   const hasDetail = record && inspectorDetail?.jobId === record.jobId
     && inspectorDetail.conversationId === record.conversationId && inspectorDetail.status === record.status;
   const job = hasDetail ? { ...record, ...inspectorDetail, durationMs: record.durationMs } : record;
+  if (hasDetail && record.status === 'running') {
+    job.phase = record.phase;
+    job.speed = record.speed;
+  }
   if (patchSlotHtml(document.getElementById(slotId), renderJobInspectorHtml(job, emptyMessage), () => bindInspectorEvents(job))) {
     lastInspectorSig = sig;
   }
@@ -1436,15 +1511,18 @@ function renderActiveTab(force = false) {
       const activeHtml = myActiveList.length > 0 ? `
         <section class="card">
           <div class="card-head"><span class="card-title">正在运行中的 Codex 任务 (${myActiveList.length})</span></div>
-          ${myActiveList.map((j) => `
-            <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
-              <span class="row" style="justify-content:space-between;">
-                <strong>${esc(j.model || 'default')} · ${esc(j.reasoningEffort || '')}</strong>
-                <span class="badge run">${esc(j.phase)} · ${fmtDur(j.durationMs)}</span>
-              </span>
-              <span class="muted">${esc(j.lastStep || j.promptPreview || '')}</span>
-            </button>
-          `).join('')}
+          ${myActiveList.map((j) => {
+            const tps = j.speed?.currentTps || j.speed?.streamTps;
+            return `
+              <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
+                <span class="row" style="justify-content:space-between;">
+                  <strong>${esc(j.model || 'default')} · ${esc(j.reasoningEffort || '')}</strong>
+                  <span class="badge run">${esc(j.phase)} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}</span>
+                </span>
+                <span class="muted">${esc(j.lastStep || j.promptPreview || '')}</span>
+              </button>
+            `;
+          }).join('')}
         </section>
       ` : '';
       const banner = otherActive ? `

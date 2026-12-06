@@ -178,6 +178,32 @@ code {
 .card-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
 }
+.inspector-head {
+  align-items: stretch; flex-wrap: nowrap; gap: 10px;
+}
+.inspector-head-main {
+  display: grid; gap: 8px; flex: 1 1 240px; min-width: 0;
+}
+.inspector-head-main .row { column-gap: 6px; overflow-wrap: anywhere; }
+.inspector-head-main .btn { padding-inline: 8px; white-space: nowrap; }
+.inspector-speed {
+  display: grid; align-content: center; gap: 4px;
+  width: clamp(126px, 35%, 164px); margin-left: auto; flex-shrink: 0;
+  padding: 8px; border: 1px solid var(--cb-border-soft); border-radius: 8px;
+  background: var(--cb-surface-2); color: var(--cb-text);
+  font-variant-numeric: tabular-nums;
+}
+.inspector-speed.is-live {
+  border-color: var(--cb-accent);
+  background: var(--cb-accent-soft); color: var(--cb-accent-soft-fg);
+}
+.speed-main { font-size: 16px; font-weight: 800; line-height: 1.25; white-space: nowrap; }
+.speed-unit { font-size: 0.75em; font-weight: 650; }
+.speed-sub { font-size: 11.5px; font-weight: 650; line-height: 1.4; color: var(--cb-muted); }
+@media (max-width: 350px) {
+  .inspector-head { flex-wrap: wrap; }
+  .inspector-speed { width: 100%; }
+}
 .card-title { font-size: 13.5px; font-weight: 800; color: var(--cb-text); }
 .muted { color: var(--cb-muted); font-size: 12.5px; font-weight: 500; }
 
