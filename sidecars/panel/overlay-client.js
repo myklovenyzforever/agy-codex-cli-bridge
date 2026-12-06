@@ -62,6 +62,8 @@
   let liveTickTimer = null;
   let lastRenderSig = '';
   let openingSidebar = false;
+  let refreshingQuota = false;
+  let failedQuotaRefreshFor;
   let currentTheme = 'dark';
   const pendingAccess = new Map();
   const acknowledgedAccess = new Map();
@@ -277,8 +279,9 @@
     if (cfg.transport === 'cdp') {
       return callViaCdp(path, method, body);
     }
+    let res;
     try {
-      const res = await fetch(`http://127.0.0.1:${cfg.port}${path}`, {
+      res = await fetch(`http://127.0.0.1:${cfg.port}${path}`, {
         method,
         headers: {
           'X-Bridge-Token': cfg.token || '',
@@ -286,13 +289,13 @@
         },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-      return data;
     } catch {
       cfg.transport = 'cdp';
       return callViaCdp(path, method, body);
     }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    return data;
   }
 
   // Create capsule host
@@ -353,11 +356,23 @@
       background: transparent; color: var(--cb-text); cursor: pointer; user-select: none;
     }
     .pill:hover { background: var(--cb-bg-pill-hover); }
+    .pill-refresh {
+      height: 100%; padding: 0 7px 0 5px; border: none;
+      border-left: 1px solid color-mix(in srgb, var(--cb-border) 55%, transparent);
+      background: transparent; color: var(--cb-muted); display: inline-flex;
+      align-items: center; justify-content: center; cursor: pointer; -webkit-app-region: no-drag;
+    }
+    .pill-refresh:hover { color: var(--cb-text); background: var(--cb-bg-pill-hover); }
+    .pill-refresh:disabled { cursor: progress; }
+    .pill-refresh.is-spinning svg { animation: cap-spin 0.75s linear infinite; }
+    @keyframes cap-spin { to { transform: rotate(360deg); } }
     button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
     .brand-icon { width: 13px; height: 13px; flex: none; color: var(--cb-text); }
     .brand-icon.running { animation: pulse 1.3s ease-in-out infinite; }
     @keyframes pulse { 50% { transform: scale(1.12); opacity: .65; } }
-    @media (prefers-reduced-motion: reduce) { .brand-icon.running { animation: none; } }
+    @media (prefers-reduced-motion: reduce) {
+      .brand-icon.running, .pill-refresh.is-spinning svg { animation: none; }
+    }
     .pill-tag {
       padding: 1px 6px; border-radius: 999px; background: var(--cb-accent-bg);
       color: var(--cb-accent-tag); border: 1px solid var(--cb-accent); font-size: 11px; font-weight: 700;
@@ -482,6 +497,30 @@
     }
   }
 
+  async function refreshCodexQuota() {
+    if (refreshingQuota) return;
+    const cid = getCurrentConversationId();
+    refreshingQuota = true;
+    failedQuotaRefreshFor = undefined;
+    renderCapsule();
+    try {
+      const res = await apiCall('/api/refresh', { method: 'POST', body: { conversationId: cid || undefined } });
+      if (disposed) return;
+      if (res.quota !== undefined) state.quota = res.quota;
+      if (res.models !== undefined) state.models = res.models;
+      if (res.configDefaults !== undefined) state.configDefaults = res.configDefaults;
+      if (getCurrentConversationId() === cid) {
+        if (res.effectiveDefaults !== undefined) state.effectiveDefaults = res.effectiveDefaults;
+        if (res.codexAccess !== undefined) state.codexAccess = res.codexAccess;
+      }
+    } catch {
+      failedQuotaRefreshFor = cid;
+    } finally {
+      refreshingQuota = false;
+      if (!disposed) renderCapsule();
+    }
+  }
+
   function quotaWinLabel(win, short = false, fallback = '主窗口') {
     const hrs = Number(win?.windowHours || 0);
     if (hrs >= 160 && hrs <= 176) return short ? '周' : '7天周额度';
@@ -518,7 +557,8 @@
     const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
 
     const pending = pendingAccess.has(cid);
-    const sig = `${cid}|${themeCls}|${isOn}|${pending}|${statusClass}|${mName}|${effort}|${qText}`;
+    const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
+    const sig = `${cid}|${themeCls}|${isOn}|${pending}|${statusClass}|${mName}|${effort}|${qText}|${refreshingQuota}|${refreshTitle}`;
     if (sig === lastRenderSig && capsuleRoot.firstChild) {
       const labelEl = capsuleShadow.getElementById('cap-label');
       if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
@@ -540,6 +580,12 @@
             <span class="pill-tag">${esc(effort)}</span>
             <span class="pill-quota">${esc(qText)}</span>
           </button>
+          <button type="button" class="pill-refresh ${refreshingQuota ? 'is-spinning' : ''}" id="cap-refresh" ${refreshingQuota ? 'disabled' : ''} title="${refreshTitle}" aria-label="刷新额度" aria-busy="${refreshingQuota}">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67"/>
+              <path d="M13.5 2.5v2.6h-2.6"/>
+            </svg>
+          </button>
         </div>
       </div>
     `;
@@ -550,6 +596,10 @@
     capsuleShadow.getElementById('cap-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       void openRightSidebar();
+    });
+    capsuleShadow.getElementById('cap-refresh')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void refreshCodexQuota();
     });
   }
 
