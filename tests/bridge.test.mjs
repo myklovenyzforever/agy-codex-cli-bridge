@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, normalize } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -502,6 +503,181 @@ test('job execution, last thread, terminal history and clear all use the owning 
     } finally {
       await hub.shutdown();
     }
+  });
+});
+
+async function withSpeedJob(t, verify) {
+  await withTempDir(async (dir) => {
+    const conversationId = 'speed-conversation';
+    const threadId = 'speed-thread';
+    const turn = { id: 'speed-turn', status: 'inProgress' };
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    let mono = 0;
+    const wallStart = Date.now();
+    t.mock.method(performance, 'now', () => mono);
+    t.mock.method(Date, 'now', () => wallStart + mono);
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub.client, 'ensureStarted', async () => {});
+    t.mock.method(hub.client, 'startThread', async () => ({ thread: { id: threadId } }));
+    t.mock.method(hub.client, 'startTurn', async () => ({ turn }));
+    await hub.updateConversationState(conversationId, configA);
+
+    const cwd = dir.replaceAll('\\', '/');
+    const done = hub.startAndWaitJob({ conversationId, cwd, prompt: 'Measure generation speed' });
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      const [{ jobId }] = hub.store.listActiveJobs();
+      const notify = (time, method, params = {}) => {
+        mono = time;
+        hub.client.emit('notification', { method, params: { threadId, turnId: turn.id, ...params } });
+      };
+      const finish = (time, status = 'completed') => {
+        notify(time, 'turn/completed', { turn: { ...turn, status } });
+        return done;
+      };
+      await verify({ dir, cwd, hub, conversationId, jobId, turn, notify, finish });
+    } finally {
+      hub.client.emit('disconnected');
+      await done;
+      await hub.shutdown();
+    }
+  });
+}
+
+test('Codex generation speed streams, excludes overlapping tools and persists exact samples', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withSpeedJob(t, async ({ dir, cwd, hub, conversationId, jobId, turn, notify, finish }) => {
+    const { store } = hub;
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, tokenUsage) => notify(time, 'thread/tokenUsage/updated', { tokenUsage });
+    const delta = (time, method = 'item/agentMessage/delta') => notify(time, method, { itemId: method, delta: 'x'.repeat(32) });
+    const itemEvent = (time, status, item) => notify(time, `item/${status}`, { item });
+
+    notify(0, 'turn/started', { turn });
+    assert.equal(job().phase, 'thinking');
+    assert.equal(job().speed, null);
+    delta(200, 'item/reasoning/summaryTextDelta');
+    assert.equal(job().speed.ttftMs, 200);
+    assert.equal(job().speed.streamTps, 40);
+    delta(500, 'item/reasoning/textDelta');
+    assert.equal(job().speed.streamTps, 66.7);
+    delta(700);
+    assert.equal(job().phase, 'responding');
+    assert.deepEqual(job().speed, {
+      currentTps: null, avgTps: null, peakTps: null, streamTps: 60,
+      outputTokens: 0, llmDurationMs: 0, ttftMs: 200, samples: 0, estimated: true,
+    });
+    const live = await hub.getState({ conversationId });
+    assert.deepEqual(live.conversationActiveJobs[0].speed, job().speed);
+
+    const firstUsage = {
+      last: { inputTokens: 300, cachedInputTokens: 240, outputTokens: 50, reasoningOutputTokens: 35, totalTokens: 350 },
+      total: { inputTokens: 2400, outputTokens: 800 },
+    };
+    usage(1000, firstUsage);
+    assert.deepEqual(job().tokenUsage, firstUsage.last);
+    const firstSpeed = {
+      currentTps: 50, avgTps: 50, peakTps: 50, streamTps: null,
+      outputTokens: 50, llmDurationMs: 1000, ttftMs: 200, samples: 1, estimated: false,
+    };
+    assert.deepEqual(job().speed, firstSpeed);
+
+    const command = { id: 'cmd', type: 'commandExecution', command: 'node --version' };
+    const file = { id: 'file', type: 'fileChange' };
+    const mcp = { id: 'mcp', type: 'mcpToolCall' };
+    const web = { id: 'web', type: 'webSearch' };
+    itemEvent(1100, 'started', command);
+    itemEvent(2000, 'started', file);
+    itemEvent(2500, 'started', mcp);
+    itemEvent(3000, 'started', web);
+    assert.equal(job().phase, 'running_command');
+    assert.deepEqual(job().speed, firstSpeed);
+    itemEvent(7000, 'completed', command);
+    assert.equal(job().phase, 'editing_files');
+    usage(7500, firstUsage);
+    delta(7700, 'item/reasoning/textDelta');
+    assert.deepEqual(job().speed, firstSpeed);
+    itemEvent(8000, 'completed', file);
+    itemEvent(9000, 'completed', mcp);
+    assert.equal(job().phase, 'running_tool');
+    itemEvent(10000, 'completed', web);
+    assert.equal(job().phase, 'thinking');
+
+    delta(10800);
+    delta(12250);
+    delta(13900);
+    assert.equal(job().speed.currentTps, 50);
+    assert.equal(job().speed.streamTps, 12.1);
+    assert.equal(job().speed.estimated, true);
+    const lastActivity = job().lastActivityMono;
+    t.mock.timers.tick(3000);
+    assert.deepEqual(job().speed, firstSpeed);
+    assert.equal(job().lastActivityMono, lastActivity);
+
+    itemEvent(17000, 'started', command);
+    usage(25000, { total: { inputTokens: 3000, outputTokens: 1220 } });
+    assert.equal(job().phase, 'running_command');
+    assert.deepEqual(job().speed, {
+      ...firstSpeed, currentTps: 60, avgTps: 58.8, peakTps: 60, outputTokens: 470, llmDurationMs: 8000, samples: 2,
+    });
+    assert.equal(job().tokenUsage.outputTokens, 1220);
+    itemEvent(29000, 'completed', command);
+    usage(29040, { input_tokens: 3200, output_tokens: 1230 });
+    const finalSpeed = {
+      ...firstSpeed, currentTps: 125, avgTps: 59.4, peakTps: 125, outputTokens: 480, llmDurationMs: 8080, samples: 3,
+    };
+    assert.deepEqual(job().speed, finalSpeed);
+
+    // A partially streamed request at finish keeps the exact samples and clears the estimate.
+    delta(29100);
+    assert.equal(job().speed.estimated, true);
+    const result = await finish(30000);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.tokenUsage.outputTokens, 1230);
+    assert.equal(result.cwd, normalize(cwd));
+    const saved = readJson(join(store.paths.jobsDir, jobId + '.json'));
+    assert.deepEqual(saved.speed, finalSpeed);
+    assert.deepEqual(readRows(getConversationStoragePaths(dir, conversationId).historyFile)[0].speed, finalSpeed);
+    assert.deepEqual(new BridgeStore(dir).getJob(jobId).speed, finalSpeed);
+    assert.deepEqual(store.listActiveJobs(), []);
+  });
+});
+
+test('Codex speed handles a turn without start or streaming notifications and mixed usage formats', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, tokenUsage) => notify(time, 'thread/tokenUsage/updated', { tokenUsage });
+    notify(400, 'item/completed', { item: { type: 'reasoning', id: 'reason', summary: ['Thinking'] } });
+    assert.equal(job().speed.ttftMs, 400);
+    assert.equal(job().speed.samples, 0);
+
+    usage(1000, { total: { outputTokens: 80 } });
+    assert.equal(job().speed.currentTps, 80);
+    usage(2000, { last: { outputTokens: 50 } });
+    assert.equal(job().speed.currentTps, 50);
+    usage(3000, { total: { outputTokens: 160 } });
+    assert.deepEqual(job().speed, {
+      currentTps: 30, avgTps: 53.3, peakTps: 80, streamTps: null,
+      outputTokens: 160, llmDurationMs: 3000, ttftMs: 400, samples: 3, estimated: false,
+    });
+    const tool = { type: 'mcpToolCall', id: 'lookup' };
+    notify(3500, 'item/started', { item: tool });
+    usage(4000, { last: { outputTokens: 30 } });
+    assert.equal(job().speed.currentTps, 60);
+    assert.equal(job().speed.llmDurationMs, 3500);
+    notify(4300, 'item/completed', { item: tool });
+
+    const nextTool = { type: 'fileChange', id: 'edit' };
+    notify(4800, 'item/started', { item: nextTool });
+    notify(5000, 'item/completed', { item: nextTool });
+    notify(5100, 'item/agentMessage/delta', { itemId: 'reply', delta: 'Done' });
+    usage(5600, { last: { outputTokens: 30 } });
+    const speed = job().speed;
+    assert.equal(speed.currentTps, 50);
+    assert.equal(speed.llmDurationMs, 4100);
+    const failed = await finish(5800, 'failed');
+    assert.equal(failed.status, 'failed');
+    assert.deepEqual(job().speed, speed);
   });
 });
 
@@ -1826,6 +2002,107 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   poll();
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
+});
+
+test('Sidecar inspector shows live and archived generation speed beside the header actions', async () => {
+  const conversationId = 'speed-panel';
+  const job = {
+    jobId: 'speed-job', conversationId, status: 'running', phase: 'thinking',
+    durationMs: 2500, updatedAt: '2026-01-01T00:00:02.500Z', model: 'fixture-model',
+  };
+  const otherJob = { ...job, jobId: 'another-job', speed: { currentTps: 9.5 } };
+  let record = job;
+  let detail = job;
+  const fixture = createMarkupFixture();
+  const getElementById = fixture.getElementById;
+  fixture.create('app');
+  const document = { documentElement: fixture.create('html', 'html'), getElementById };
+  const window = {
+    location: new URL('https://localhost/panel/'),
+    sidecar: {
+      conversationId,
+      fetch: async (path) => {
+        if (path.startsWith('/api/job?')) return Response.json({ job: detail });
+        const activeJobs = record.status === 'running' ? [record, otherJob] : [];
+        return Response.json({
+          conversationId, activeJobs, conversationActiveJobs: activeJobs,
+          conversationHistory: activeJobs.length ? [] : [record],
+        });
+      },
+    },
+  };
+  let poll;
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  runInNewContext(source, { document, window, URL, URLSearchParams, performance, setInterval: (fn) => { poll = fn; } });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const tick = async () => { poll(); await settle(); };
+  const inspector = () => getElementById('mon-inspector-slot').innerHTML.replace(/<span class="speed-unit">(tok\/s)<\/span>/g, '$1');
+  const activeList = () => getElementById('mon-active-slot').innerHTML;
+  await settle();
+
+  const head = inspector().split('工作目录')[0];
+  assert.match(head, /class="card-head inspector-head">\s*<div class="inspector-head-main">\s*<div class="row">/);
+  assert.match(head, /id="btn-copy-prompt"[\s\S]*id="btn-copy-reply"[\s\S]*id="btn-inspector-bottom"[\s\S]*id="btn-job-cancel"[\s\S]*<div class="inspector-speed is-live"/);
+  assert.match(inspector(), /class="speed-main">⚡ 测速中…<\/div>\s*<div class="speed-sub">等待首轮推理返回/);
+  assert.match(activeList(), /class="badge run">thinking · 2\.5s · 9\.5 tok\/s/);
+
+  record = { ...job, phase: 'running_command' };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 命令执行中/);
+
+  const streaming = { streamTps: 23.4, ttftMs: 350, samples: 0, estimated: true };
+  record = { ...job, phase: 'responding', speed: streaming };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 23\.4 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 首响 0\.3s/);
+  assert.match(activeList(), /class="badge run">responding · 2\.5s · 23\.4 tok\/s/);
+
+  const exact = {
+    currentTps: 40, avgTps: 35.5, peakTps: 40, streamTps: null, ttftMs: 350,
+    llmDurationMs: 4000, outputTokens: 142, samples: 2, estimated: false,
+  };
+  record = detail = { ...job, phase: 'responding', updatedAt: '2026-01-01T00:00:03Z',
+    speed: { ...exact, streamTps: 48, estimated: true } };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 48\.0 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 均速 35\.5 · 峰值 40\.0/);
+  assert.match(activeList(), /class="badge run">responding · 2\.5s · 40\.0 tok\/s/);
+
+  record = { ...record, speed: exact };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 40\.0 tok\/s/);
+  assert.doesNotMatch(inspector(), /实时估算/);
+
+  record = { ...record, phase: 'running_command' };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 40\.0 tok\/s<\/div>\s*<div class="speed-sub">上轮实测 · 命令执行中/);
+
+  for (const status of ['completed', 'cancelled', 'failed']) {
+    record = detail = { ...record, status, phase: status };
+    await tick();
+    assert.match(inspector(), /class="inspector-speed" title="输出 142 tok · 推理耗时 4\.0s · 首响 0\.3s"/);
+    assert.match(inspector(), /class="speed-main">⚡ 35\.5 tok\/s<\/div>\s*<div class="speed-sub">均速 · 峰值 40\.0 tok\/s/);
+    assert.doesNotMatch(inspector(), /id="btn-job-cancel"/);
+  }
+
+  record = {
+    ...job, jobId: 'legacy-job', status: 'completed', phase: 'completed',
+    finishedAt: '2026-01-01T00:00:10Z', durationMs: 10000, tokenUsage: { outputTokens: 120 },
+  };
+  detail = { ...record, steps: [
+    { kind: 'mcpToolCall', ts: '2026-01-01T00:00:08Z' },
+    { kind: 'command', ts: '2026-01-01T00:00:05Z' },
+    { kind: 'message', ts: '2026-01-01T00:00:09.700Z' },
+  ] };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 60\.0 tok\/s<\/div>\s*<div class="speed-sub">末轮实测 · 120 tok/);
+
+  record = { ...record, jobId: 'legacy-short-tail' };
+  detail = { ...record, steps: [...detail.steps, { kind: 'command', ts: '2026-01-01T00:00:09.800Z' }] };
+  await tick();
+  assert.match(inspector(), /class="speed-main">⚡ 12\.0 tok\/s<\/div>\s*<div class="speed-sub">平均产出 · 120 tok/);
+
+  record = detail = { ...record, jobId: 'legacy-no-output', tokenUsage: null };
+  await tick();
+  assert.doesNotMatch(inspector(), /class="inspector-speed/);
 });
 
 test('Sidecar bottom buttons follow growing polls and preserve manual reading positions', async () => {

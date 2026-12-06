@@ -2,6 +2,14 @@
 
 All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
+## [Unreleased]
+
+### ✨ 新增与改进 (Added & Changed)
+
+- **任务卡片右侧实时速度面板（`tok/s`）与全程推理测速统计**
+  - 在任务详情卡片右上角留白区（`.inspector-speed`）与运行中任务列表新增实时生成速度显示：流式输出期间按最近 3 秒滑动窗口动态展示实时估算 `tok/s`，每轮推理返回 `thread/tokenUsage/updated` 后自动更新实测单轮 `tok/s`、全程推理均速、峰值速度与首响延迟（TTFT）；
+  - 均速统计自动扣除本地命令与工具执行等待时间（避免长耗时终端命令拉低模型真实输出速度），并对旧版历史归档记录提供基于末轮工具完成时间的速度回退显示。
+
 ## [1.2.0] - 2026-12-06 — 按对话独立隔离、共享顶栏胶囊与界面交互升级
 
 ### ✨ 新增与改进 (Added & Changed)
