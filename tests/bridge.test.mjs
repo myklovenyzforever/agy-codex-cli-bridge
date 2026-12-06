@@ -729,14 +729,238 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
   });
 });
 
+function createCapsuleWindow() {
+  let mutations = 0;
+  const timers = new Set();
+  class Element {
+    constructor(id) {
+      this.id = id;
+      this.children = [];
+      this.parentElement = null;
+      let css = '';
+      this.style = {
+        get cssText() { return css; },
+        set cssText(value) { css = value; mutations++; },
+      };
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { return this.children.at(-1) || null; }
+    get nextElementSibling() {
+      const siblings = this.parentElement?.children || [];
+      return siblings[siblings.indexOf(this) + 1] || null;
+    }
+    get previousElementSibling() {
+      const siblings = this.parentElement?.children || [];
+      return siblings[siblings.indexOf(this) - 1] || null;
+    }
+    getAttribute(name) { return name === 'style' ? this.style.cssText : null; }
+    setAttribute(name, value) { assert.equal(name, 'style'); this.style.cssText = value; }
+    querySelector(selector) {
+      if (selector === ':scope > div.shrink-0') return this.lastElementChild;
+      for (const child of this.children) {
+        if ('#' + child.id === selector) return child;
+        const found = child.querySelector(selector);
+        if (found) return found;
+      }
+      return null;
+    }
+    querySelectorAll() { return this.children.filter((node) => node.textContent); }
+    remove() {
+      if (!this.parentElement) return;
+      const siblings = this.parentElement.children;
+      siblings.splice(siblings.indexOf(this), 1);
+      this.parentElement = null;
+      mutations++;
+    }
+    insertBefore(node, ref) {
+      assert.notEqual(node, ref, 'redundant self-insertion');
+      node.remove();
+      const index = ref ? this.children.indexOf(ref) : this.children.length;
+      assert.ok(index >= 0, 'reference is a child of this container');
+      this.children.splice(index, 0, node);
+      node.parentElement = this;
+      mutations++;
+    }
+    appendChild(node) { this.insertBefore(node, null); }
+    attachShadow() {
+      let html = '';
+      const root = {
+        get firstChild() { return Boolean(html); },
+        get innerHTML() { return html; },
+        set innerHTML(value) { html = value; mutations++; },
+      };
+      this.shadowRoot = { getElementById: (id) => id === 'root' ? root : null };
+      return this.shadowRoot;
+    }
+  }
+  function add(id, parent) {
+    const node = new Element(id);
+    parent?.appendChild(node);
+    return node;
+  }
+  const body = add('body');
+  const menuBar = add('window-menu', body);
+  add('menu-buttons', menuBar);
+  const controls = add('window-controls', body);
+  const pane = add('pane', body);
+  add('chat-title', pane);
+  const group = add('pane-actions', pane);
+  const usage = add('ag-usage-monitor-capsule', group);
+  const composer = add('composer', body);
+  const editor = add('editor', composer);
+  editor.getBoundingClientRect = () => ({ width: 300, height: 60 });
+  const auto = add('auto', composer);
+  auto.textContent = 'Auto';
+  const send = add('send', composer);
+  send.textContent = 'Send';
+  const byId = (id) => body.querySelector('#' + id);
+  const document = {
+    body, createElement: () => add(''), getElementById: byId,
+    querySelector(selector) {
+      if (selector === '[data-testid="title-menu-bar"]') return byId('window-menu');
+      if (selector === '[class*="@container/titlebar"]') return byId('pane');
+      return null;
+    },
+    querySelectorAll: () => [editor],
+  };
+  const window = { location: { pathname: '/c/current' }, addEventListener() {}, removeEventListener() {} };
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'), 'utf8');
+  const context = { window, document,
+    setInterval(fn) { timers.add(fn); return fn; },
+    clearInterval(fn) { timers.delete(fn); },
+  };
+  function load() {
+    runInNewContext(source, context);
+    return window.__AGYCodexBridgeOverlay;
+  }
+  function tick() { for (const fn of timers) fn(); }
+  function stable(parent, children) {
+    assert.deepEqual(parent.children.map((node) => node.id), children.map((node) => node.id));
+    const before = mutations;
+    tick(); tick();
+    assert.equal(mutations, before, 'stable ticks must not move, restyle, or redraw the capsule');
+  }
+  return { body, menuBar, controls, pane, group, usage, composer, editor, auto, send, add, byId, load, tick, stable, timers };
+}
+
+test('window menu co-docking survives either load order, hot reload and disposal', () => {
+  const slotId = 'agy-bridge-topbar-slot';
+  for (const peerFirst of [false, true]) {
+    const { body, menuBar, controls, group, usage, add, byId, load, tick, stable, timers } = createCapsuleWindow();
+    // A previous injector can leave its capsule in a slot outside the current menu.
+    const oldSlot = add(slotId, peerFirst ? body : menuBar);
+    const stale = add('agy-codex-bridge-capsule', oldSlot);
+    const peer = add('agy-stepcode-bridge-capsule', peerFirst ? oldSlot : null);
+    let overlay = load();
+    let own = byId('agy-codex-bridge-capsule');
+    const slot = byId(slotId);
+    assert.equal(stale.parentElement, null);
+    assert.equal(slot === oldSlot, peerFirst);
+    assert.equal(slot.parentElement, menuBar);
+    assert.equal(menuBar.lastElementChild, slot);
+    assert.equal(menuBar.nextElementSibling, controls);
+    assert.match(slot.style.cssText, /margin-left:auto/);
+    assert.match(slot.style.cssText, /-webkit-app-region:no-drag/);
+    assert.match(own.style.cssText, /-webkit-app-region:no-drag/);
+    if (!peerFirst) {
+      stable(slot, [own]);
+      slot.appendChild(peer);
+      tick();
+    }
+    stable(slot, [peer, own]);
+    stable(group, [usage]);
+    add('late-menu-item', menuBar);
+    tick();
+    assert.equal(menuBar.lastElementChild, slot);
+    overlay = load();
+    assert.equal(own.parentElement, null);
+    own = byId('agy-codex-bridge-capsule');
+    assert.equal(byId(slotId), slot);
+    assert.equal(timers.size, 1);
+    stable(slot, [peer, own]);
+    overlay.dispose();
+    assert.equal(byId(slotId), slot);
+    assert.deepEqual(slot.children, [peer]);
+    overlay = load();
+    peer.remove();
+    overlay.dispose();
+    assert.equal(byId(slotId), null);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(group.children, [usage]);
+  }
+});
+
+test('composer, pane with and without usage-monitor, and fixed fallback stay stable', () => {
+  const { body, menuBar, pane, group, usage, composer, editor, auto, send, add, byId, load, tick, stable } = createCapsuleWindow();
+  const overlay = load();
+  const own = byId('agy-codex-bridge-capsule');
+  const peer = add('agy-stepcode-bridge-capsule');
+  composer.insertBefore(peer, auto);
+  const state = overlay.getState();
+  overlay.updateState({ ...state, settings: { ...state.settings, capsuleDockMode: 'composer' } });
+  stable(composer, [editor, peer, own, auto, send]);
+  assert.equal(byId('agy-bridge-topbar-slot'), null);
+  menuBar.remove();
+  group.insertBefore(peer, usage);
+  overlay.updateState(state);
+  stable(group, [peer, own, usage]);
+  usage.remove();
+  tick();
+  stable(group, [own, peer]);
+  peer.remove();
+  tick();
+  stable(group, [own]);
+  pane.id = 'obsolete-pane';
+  tick();
+  assert.equal(own.parentElement, body);
+  assert.match(own.style.cssText, /position:fixed;top:4px;right:108px;/);
+  stable(body, [...body.children]);
+  overlay.dispose();
+  assert.equal(own.parentElement, null);
+});
+
+test('capsule shows a short model, an effort-only tag, the brand vector and the quota', () => {
+  const { load, byId } = createCapsuleWindow();
+  const overlay = load();
+  const root = byId('agy-codex-bridge-capsule').shadowRoot.getElementById('root');
+  const asset = readFileSync(join(PLUGIN_ROOT, 'assets/logo.svg'), 'utf8');
+  const path = asset.match(/<path [^>]*\bd="([^"]+)"/)[1];
+  const base = { ...overlay.getState(), settings: { uiTheme: 'light', defaultModel: 'gpt-6.2-astra', defaultReasoningEffort: 'max' } };
+  const current = { conversationId: 'current', model: 'gpt-6.2-astra', reasoningEffort: 'max', durationMs: 2400 };
+  overlay.updateState({ ...base, quota: { primary: { windowHours: 5, remainingPercent: 80 } } });
+  assert.match(root.innerHTML, /class="pill-wrap"/);
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  assert.match(root.innerHTML, /○ 关/);
+  assert.ok(root.innerHTML.includes('d="' + path + '"'));
+  assert.match(root.innerHTML, /<svg class="brand-icon" width="13" height="13"/);
+  assert.match(root.innerHTML, /<span>Codex · 6\.2-astra<\/span>\s*<span class="pill-tag">max<\/span>\s*<span class="pill-quota">5h 80%<\/span>/);
+  overlay.updateState({ ...base, settings: { ...base.settings, uiTheme: 'dark' },
+    conversationStates: { current: { enabled: true } }, quota: { secondary: { windowHours: 168, remainingPercent: 55 } }, activeJobs: [current] });
+  assert.match(root.innerHTML, /● 开/);
+  assert.match(root.innerHTML, /class="brand-icon running"/);
+  assert.match(root.innerHTML, /class="pill-wrap running"/);
+  assert.match(root.innerHTML, /<span>Codex · 6\.2-astra · 2\.4s<\/span>/);
+  assert.match(root.innerHTML, /class="pill-quota">周 55%</);
+  const failed = { conversationId: 'current', status: 'failed', finishedAt: new Date().toISOString() };
+  overlay.updateState({ ...base, history: [failed] });
+  assert.match(root.innerHTML, /class="pill-wrap failed"/);
+  overlay.updateState({ ...base, history: [{ ...failed, finishedAt: new Date(Date.now() - 31_000).toISOString() }] });
+  assert.match(root.innerHTML, /class="pill-wrap"/);
+  assert.match(root.innerHTML, /class="pill-quota"><\/span>/);
+  overlay.dispose();
+});
+
 test('capsule model, effort, timer and optimistic switch follow SPA navigation before the next state push', async () => {
   const root = { innerHTML: '', get firstChild() { return Boolean(this.innerHTML); } };
   let clickSwitch, reply;
   const button = { addEventListener: (name, fn) => { clickSwitch = fn; } };
   const shadow = { getElementById: (id) => id === 'root' ? root : id === 'cap-switch' ? button : null };
-  const host = { style: {}, attachShadow: () => shadow, remove() {} };
+  const host = {
+    getAttribute: () => host.css, setAttribute: (_, value) => { host.css = value; },
+    attachShadow: () => shadow, remove() {},
+  };
   const document = {
-    body: { contains: () => true },
+    body: { appendChild(node) { node.parentElement = this; } },
     querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: () => host,
   };
   const window = Object.assign(new EventTarget(), {
@@ -767,11 +991,11 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
       history: [{ conversationId: 'conv-failed', status: 'failed', finishedAt: new Date().toISOString() }],
     };
     capsule.updateState(structuredClone(snapshot));
-    assert.match(root.innerHTML, /Codex 运行中 2\.0s/);
+    assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
     assert.match(root.innerHTML, /● 开[\s\S]*6\.2-astra[\s\S]*>max</);
     navigate('/c/conv-b');
-    assert.match(root.innerHTML, /○ 关[\s\S]*Codex 已关 · 6\.2-sol[\s\S]*>low</);
-    assert.doesNotMatch(root.innerHTML, /Codex 运行中/);
+    assert.match(root.innerHTML, /○ 关[\s\S]*Codex · 6\.2-sol[\s\S]*>low</);
+    assert.doesNotMatch(root.innerHTML, /class="brand-icon running"/);
     clickSwitch({ stopPropagation() {} });
     assert.match(root.innerHTML, /● 开/);
     assert.deepEqual(requests[0].body, { conversationId: 'conv-b', enabled: true });
@@ -789,16 +1013,16 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     snapshot.conversationStates['conv-b'].updatedAt = 3;
     capsule.updateState(snapshot);
     assert.match(root.innerHTML, /○ 关/);
-    assert.match(root.innerHTML, /Codex 运行中 7\.0s · 6\.2-sol/);
+    assert.match(root.innerHTML, /Codex · 6\.2-sol · 7\.0s/);
     navigate('/c/conv-a');
-    assert.match(root.innerHTML, /Codex 运行中 2\.0s · 6\.2-astra/);
+    assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
     navigate('/c/idle');
-    assert.doesNotMatch(root.innerHTML, /Codex 已关|dot failed|dot running/);
+    assert.doesNotMatch(root.innerHTML, /class="pill-wrap (failed|running)"/);
     assert.match(root.innerHTML, /fallback[\s\S]*>medium</);
     navigate('/c/conv-failed');
-    assert.match(root.innerHTML, /dot failed/);
+    assert.match(root.innerHTML, /class="pill-wrap failed"/);
     navigate('/');
-    assert.doesNotMatch(root.innerHTML, /dot running|dot failed|Codex 运行中/);
+    assert.doesNotMatch(root.innerHTML, /class="pill-wrap (failed|running)"/);
     clickSwitch({ stopPropagation() {} });
     assert.equal(requests.length, 1);
   } finally {

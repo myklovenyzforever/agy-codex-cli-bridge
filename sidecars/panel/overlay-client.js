@@ -8,6 +8,20 @@
   const PORTAL_ID = 'agy-codex-bridge-portal';
   const USAGE_MONITOR_ID = 'ag-usage-monitor-capsule';
 
+  const TOPBAR_SLOT_ID = 'agy-bridge-topbar-slot';
+  const TOPBAR_SLOT_STYLE = 'margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding-right:8px;height:100%;flex-shrink:0;-webkit-app-region:no-drag;';
+  const DOCK_STYLE = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:0;-webkit-app-region:no-drag;';
+  const PANE_STYLE = DOCK_STYLE + 'margin-right:6px;';
+
+  function removeEmptyTopbarSlot() {
+    const slot = document.getElementById(TOPBAR_SLOT_ID);
+    if (slot && slot.children.length === 0) slot.remove();
+  }
+
+  function setDockStyle(node, cssText) {
+    if (node.getAttribute('style') !== cssText) node.setAttribute('style', cssText);
+  }
+
   // Dispose previous hot-reloaded instance cleanly while preserving cached state
   let carryState = null;
   try {
@@ -19,6 +33,7 @@
   } catch {}
   try {
     document.getElementById(CAPSULE_ID)?.remove();
+    removeEmptyTopbarSlot();
     document.getElementById(PORTAL_ID)?.remove();
   } catch {}
 
@@ -261,24 +276,24 @@
   // Create capsule host
   const capsuleHost = document.createElement('div');
   capsuleHost.id = CAPSULE_ID;
-  capsuleHost.style.cssText = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:0;';
   const capsuleShadow = capsuleHost.attachShadow({ mode: 'open' });
 
   const CAPSULE_CSS = `
     :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
     * { box-sizing: border-box; }
+    .theme-dark, .theme-light { display: flex; }
     .theme-dark {
       color-scheme: dark;
-      --cb-bg-pill: rgba(15, 23, 42, 0.94);
-      --cb-bg-pill-hover: rgba(30, 41, 59, 0.98);
+      --cb-bg-pill: #0f172a;
+      --cb-bg-pill-hover: #1e293b;
       --cb-border: #64748b;
       --cb-text: #f8fafc;
       --cb-muted: #cbd5e1;
-      --cb-accent: #0284c7;
-      --cb-accent-bg: rgba(56, 189, 248, 0.22);
-      --cb-accent-tag: #e0f2fe;
-      --cb-ok: #10b981;
-      --cb-err: #fb7185;
+      --cb-accent: #10a37f;
+      --cb-accent-bg: rgba(16, 163, 127, .22);
+      --cb-accent-tag: #a7f3d0;
+      --cb-off: #e11d48;
+      --cb-failed: #fb7185;
     }
     .theme-light {
       color-scheme: light;
@@ -287,43 +302,47 @@
       --cb-border: #94a3b8;
       --cb-text: #0f172a;
       --cb-muted: #334155;
-      --cb-accent: #1d4ed8;
-      --cb-accent-bg: #dbeafe;
-      --cb-accent-tag: #1e3a8a;
-      --cb-ok: #047857;
-      --cb-err: #be123c;
+      --cb-accent: #059669;
+      --cb-accent-bg: #d1fae5;
+      --cb-accent-tag: #065f46;
+      --cb-off: #dc2626;
+      --cb-failed: #e87991;
     }
     .pill-wrap {
-      display: inline-flex; align-items: center; border-radius: 999px;
-      border: 1.5px solid var(--cb-border); background: var(--cb-bg-pill);
-      backdrop-filter: blur(10px); overflow: hidden; -webkit-app-region: no-drag;
+      height: 24px; border-radius: 999px; border: 1px solid var(--cb-border);
+      display: inline-flex; align-items: center; overflow: hidden;
+      background: var(--cb-bg-pill); -webkit-app-region: no-drag;
     }
-    .pill-wrap:hover { border-color: var(--cb-accent); }
+    .pill-wrap:hover, .pill-wrap.running { border-color: var(--cb-accent); }
+    .pill-wrap.running { box-shadow: 0 0 0 2px var(--cb-accent-bg); }
+    .pill-wrap.failed { border-color: var(--cb-failed); }
+    .pill-switch, .pill { font-family: inherit; line-height: 1; }
     .pill-switch {
-      display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 9px;
-      border: none; border-right: 1.5px solid var(--cb-border); cursor: pointer;
-      font-size: 11px; font-weight: 800; color: #ffffff; background: var(--cb-err);
-      white-space: nowrap; transition: filter 120ms ease;
+      height: 100%; padding: 0 8px; font-size: 11px; font-weight: 700;
+      display: inline-flex; align-items: center; gap: 3px; border: none;
+      border-right: 1px solid var(--cb-border); cursor: pointer; white-space: nowrap;
+      background: var(--cb-off); color: #ffffff;
     }
-    .pill-switch.is-on { background: var(--cb-ok); }
+    .pill-switch.is-on { background: #059669; }
     .pill-switch:hover { filter: brightness(1.08); }
     .pill {
-      display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px;
-      border: none; background: transparent;
-      color: var(--cb-text); font-size: 12px; font-weight: 600; cursor: pointer;
-      user-select: none; transition: background 140ms ease;
-      white-space: nowrap; -webkit-app-region: no-drag;
+      height: 100%; padding: 0 9px; gap: 6px; font-size: 11.5px; font-weight: 600;
+      display: inline-flex; align-items: center; white-space: nowrap; border: none;
+      background: transparent; color: var(--cb-text); cursor: pointer; user-select: none;
     }
     .pill:hover { background: var(--cb-bg-pill-hover); }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--cb-ok); flex-shrink: 0; }
-    .dot.running { background: var(--cb-accent); box-shadow: 0 0 0 3px var(--cb-accent-bg); animation: pulse 1.3s infinite; }
-    .dot.failed { background: var(--cb-err); }
-    @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.28); opacity: .65; } }
+    button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+    .brand-icon { width: 13px; height: 13px; flex: none; color: var(--cb-accent); }
+    .theme-dark .brand-icon { color: #f8fafc; }
+    .brand-icon.running { animation: pulse 1.3s ease-in-out infinite; }
+    @keyframes pulse { 50% { transform: scale(1.12); opacity: .65; } }
+    @media (prefers-reduced-motion: reduce) { .brand-icon.running { animation: none; } }
     .pill-tag {
-      padding: 1px 7px; border-radius: 999px; background: var(--cb-accent-bg);
+      padding: 1px 6px; border-radius: 999px; background: var(--cb-accent-bg);
       color: var(--cb-accent-tag); border: 1px solid var(--cb-accent); font-size: 11px; font-weight: 700;
     }
     .pill-quota { color: var(--cb-muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .pill-quota:empty { display: none; }
   `;
 
   capsuleShadow.innerHTML = `<style>${CAPSULE_CSS}</style><div id="root"></div>`;
@@ -353,16 +372,38 @@
     return null;
   }
 
+  function dockInMenuBar(menuBar) {
+    let slot = menuBar.querySelector(`#${TOPBAR_SLOT_ID}`) || document.getElementById(TOPBAR_SLOT_ID);
+    if (!slot) {
+      slot = document.createElement('div');
+      slot.id = TOPBAR_SLOT_ID;
+    }
+    if (slot.parentElement !== menuBar || menuBar.lastElementChild !== slot) menuBar.appendChild(slot);
+    setDockStyle(slot, TOPBAR_SLOT_STYLE);
+    setDockStyle(capsuleHost, DOCK_STYLE);
+    if (capsuleHost.parentElement !== slot || slot.lastElementChild !== capsuleHost) {
+      slot.appendChild(capsuleHost);
+    }
+  }
+
   function ensureMounted() {
     if (disposed) return;
     const mode = state?.settings?.capsuleDockMode || 'dual';
     if (mode === 'composer') {
       const comp = findComposerToolbar();
       if (comp?.container && comp.refNode) {
-        if (capsuleHost.parentElement !== comp.container || capsuleHost.nextElementSibling !== comp.refNode) {
-          capsuleHost.style.cssText = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:0;margin-right:6px;';
-          comp.container.insertBefore(capsuleHost, comp.refNode);
+        const refNode = comp.refNode;
+        setDockStyle(capsuleHost, PANE_STYLE);
+        if (capsuleHost.parentElement !== comp.container || capsuleHost.nextElementSibling !== refNode) {
+          comp.container.insertBefore(capsuleHost, refNode);
         }
+        removeEmptyTopbarSlot();
+        return;
+      }
+    } else {
+      const menuBar = document.querySelector('[data-testid="title-menu-bar"]');
+      if (menuBar) {
+        dockInMenuBar(menuBar);
         return;
       }
     }
@@ -370,21 +411,20 @@
     const titlebar = document.querySelector('[class*="@container/titlebar"]');
     const rightGroup = titlebar?.querySelector(':scope > div.shrink-0') || titlebar?.lastElementChild || null;
     if (rightGroup && rightGroup !== titlebar?.firstElementChild) {
+      setDockStyle(capsuleHost, PANE_STYLE);
       const umNode = rightGroup.querySelector(`#${USAGE_MONITOR_ID}`);
-      const refNode = umNode || rightGroup.firstElementChild || null;
-      if (capsuleHost.parentElement !== rightGroup || (refNode && capsuleHost.nextElementSibling !== refNode)) {
-        capsuleHost.style.cssText = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:0;margin-right:6px;';
-        if (refNode) rightGroup.insertBefore(capsuleHost, refNode);
-        else rightGroup.appendChild(capsuleHost);
+      if (umNode) {
+        if (capsuleHost.parentElement !== rightGroup || capsuleHost.nextElementSibling !== umNode) {
+          rightGroup.insertBefore(capsuleHost, umNode);
+        }
+      } else if (rightGroup.firstElementChild !== capsuleHost) {
+        rightGroup.insertBefore(capsuleHost, rightGroup.firstElementChild);
       }
-      return;
+    } else {
+      setDockStyle(capsuleHost, 'position:fixed;top:4px;right:108px;z-index:2147482000;display:inline-flex;align-items:center;-webkit-app-region:no-drag;');
+      if (capsuleHost.parentElement !== document.body) document.body.appendChild(capsuleHost);
     }
-
-    // Fallback fixed top-right pill
-    if (!document.body.contains(capsuleHost)) {
-      capsuleHost.style.cssText = 'position:fixed;top:9px;right:155px;z-index:2147482000;display:inline-flex;align-items:center;';
-      document.body.appendChild(capsuleHost);
-    }
+    removeEmptyTopbarSlot();
   }
 
   async function toggleCodexAccess() {
@@ -451,31 +491,29 @@
       ? `${quotaWinLabel(qBadgeWin, true, qBadgeWin === qSec ? '周' : '5h')} ${qBadgeWin.remainingPercent}%`
       : '';
 
-    let dotCls = isOn ? 'dot' : 'dot failed';
-    let label = isOn ? `Codex · ${mName}` : `Codex 已关 · ${mName}`;
-    if (active) {
-      dotCls = 'dot running';
-      label = `Codex 运行中 ${fmtDur(active.durationMs)} · ${mName}`;
-    } else if (isOn && latestHist?.status === 'failed' && Date.now() - Date.parse(latestHist.finishedAt || 0) < 30000) {
-      dotCls = 'dot failed';
-    }
+    const label = active ? `Codex · ${mName} · ${fmtDur(active.durationMs)}` : `Codex · ${mName}`;
+    const failureAge = Date.now() - Date.parse(latestHist?.finishedAt);
+    const recentFailure = latestHist?.status === 'failed' && failureAge >= 0 && failureAge < 30_000;
+    const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
 
     const pending = pendingAccess.has(cid);
-    const sig = `${cid}|${themeCls}|${isOn}|${pending}|${dotCls}|${label}|${effort}|${qText}`;
+    const sig = `${cid}|${themeCls}|${isOn}|${pending}|${statusClass}|${label}|${effort}|${qText}`;
     if (sig === lastRenderSig && capsuleRoot.firstChild) return;
     lastRenderSig = sig;
 
     capsuleRoot.innerHTML = `
       <div class="${themeCls}">
-        <div class="pill-wrap">
-          <button type="button" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${isOn ? '当前对话允许并优先调用 Codex（开了就能用，点击关闭）' : '当前对话禁止调用 Codex（关了不能用，点击开启）'}">
+        <div class="pill-wrap${statusClass}">
+          <button type="button" role="switch" aria-checked="${isOn}" aria-label="当前对话的 Codex 开关" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用'}">
             <span>${isOn ? '● 开' : '○ 关'}</span>
           </button>
           <button type="button" class="pill" id="cap-btn" title="点击直接打开右侧 Codex Bridge 面板">
-            <span class="${dotCls}"></span>
+            <svg class="brand-icon${active ? ' running' : ''}" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="currentColor" fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>
+            </svg>
             <span>${esc(label)}</span>
             <span class="pill-tag">${esc(effort)}</span>
-            ${qText ? `<span class="pill-quota">${esc(qText)}</span>` : ''}
+            <span class="pill-quota">${esc(qText)}</span>
           </button>
         </div>
       </div>
@@ -540,7 +578,8 @@
       window.removeEventListener('hashchange', renderCapsule);
       window.navigation?.removeEventListener('currententrychange', renderCapsule);
       if (routeFrame !== null) window.cancelAnimationFrame(routeFrame);
-      try { capsuleHost.remove(); } catch {}
+      capsuleHost.remove();
+      removeEmptyTopbarSlot();
       try { document.getElementById(PORTAL_ID)?.remove(); } catch {}
       delete window[GLOBAL_KEY];
     },

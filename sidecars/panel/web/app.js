@@ -416,12 +416,7 @@ function mountShell() {
   rootEl.innerHTML = `
     <header class="topbar">
       <div class="brand">
-        <svg viewBox="0 0 128 128" width="26" height="26" fill="none" style="flex-shrink:0;">
-          <rect x="12" y="12" width="104" height="104" rx="26" fill="#0F172A" stroke="#38BDF8" stroke-width="5"/>
-          <path d="M38 46L58 64L38 82" stroke="#38BDF8" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M64 82H90" stroke="#10B981" stroke-width="9" stroke-linecap="round"/>
-          <circle cx="88" cy="46" r="9" fill="#10B981"/>
-        </svg>
+        <img src="/logo.svg" width="30" height="30" alt="OpenAI" style="flex-shrink:0;" />
         <div>
           <h1>AGY-Codex-Bridge</h1>
           <div class="sub" id="top-sub">正在连接本地 codex app-server...</div>
