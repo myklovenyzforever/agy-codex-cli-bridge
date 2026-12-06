@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, normalize } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -31,6 +31,123 @@ const configA = { enabled: true, model: 'gpt-6.2-astra', reasoningEffort: 'max',
 const configB = { enabled: false, model: 'gpt-6.2-sol', reasoningEffort: 'low', sandbox: 'danger-full-access', uiLockOverride: false };
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const readRows = (file) => readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+
+function withInstallerFixture(fn) {
+  return withTempDir((dir) => {
+    const source = join(dir, 'source & workspace');
+    const geminiDir = join(dir, 'gemini');
+    const target = join(geminiDir, 'config', 'plugins', 'agy-codex-bridge');
+    for (const rel of [
+      '.gitignore', 'assets', 'bridge-daemon.mjs', 'lib', 'mcp', 'mcp_config.json', 'package.json',
+      'plugin.json', 'rules/AGENTS.md', 'scripts/install.mjs', 'sidecars', 'skills/codex-bridge/SKILL.md',
+    ]) {
+      cpSync(join(PLUGIN_ROOT, rel), join(source, rel), { recursive: true });
+    }
+    function run(action, expectedStatus = 0, env = {}) {
+      const result = spawnSync(process.execPath, [join(source, 'scripts', 'install.mjs'), action], {
+        cwd: dir,
+        env: { ...process.env, CODEX_BIN: process.execPath, ...env, ANTIGRAVITY_GEMINI_DIR: geminiDir },
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.ifError(result.error);
+      const output = result.stdout + result.stderr;
+      assert.equal(result.status, expectedStatus, output);
+      return output;
+    }
+    return fn({ source, target, run });
+  });
+}
+
+function writeFixtureFile(root, rel, content) {
+  const file = join(root, rel);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content);
+}
+
+test('install mirrors the plugin, preserves private rules and Git metadata, and uninstall removes the isolated copy', async () => {
+  await withInstallerFixture(({ source, target, run }) => {
+    const excluded = [
+      '.git/config', 'AGENTS.local.md', 'nested/.git/config', 'nested/node_modules/broken.js',
+      '.vscode/broken.js', '.idea/broken.mjs', 'coverage/broken.js', 'nested/work.tmp', 'work.log',
+    ];
+    for (const rel of excluded) writeFixtureFile(source, rel, 'excluded fixture!');
+    writeFixtureFile(source, 'node_modules-notes.mjs', 'export default 1;');
+    writeFixtureFile(source, 'old-name.mjs', 'export default 2;');
+    writeFixtureFile(source, 'rules/shared.local.md', 'source rule');
+    writeFixtureFile(target, 'rules/shared.local.md', 'old rule');
+    writeFixtureFile(target, 'rules/installed.local.md', 'installed rule');
+    writeFixtureFile(target, 'obsolete/dead.mjs', 'invalid stale script!');
+
+    assert.ok(run('install').includes(`[doctor] Plugin directory: ${target}`));
+    for (const rel of [...excluded, '.git', 'obsolete']) assert.equal(existsSync(join(target, rel)), false, rel);
+    assert.deepEqual(readFileSync(join(target, '.gitignore')), readFileSync(join(source, '.gitignore')));
+    assert.equal(readFileSync(join(target, 'node_modules-notes.mjs'), 'utf8'), 'export default 1;');
+    assert.equal(readFileSync(join(target, 'rules/shared.local.md'), 'utf8'), 'source rule');
+    assert.equal(readFileSync(join(target, 'rules/installed.local.md'), 'utf8'), 'installed rule');
+
+    writeFixtureFile(target, '.git/config', 'installed git metadata');
+    writeFixtureFile(target, 'retired/.git/config', 'nested git metadata');
+    writeFixtureFile(target, 'retired/old.mjs', 'invalid stale script!');
+    renameSync(join(source, 'old-name.mjs'), join(source, 'new-name.mjs'));
+    renameSync(join(source, 'rules/shared.local.md'), join(source, 'rules/renamed.local.md'));
+    run('install');
+    assert.equal(existsSync(join(target, 'old-name.mjs')), false);
+    assert.equal(readFileSync(join(target, 'new-name.mjs'), 'utf8'), 'export default 2;');
+    assert.equal(readFileSync(join(target, '.git/config'), 'utf8'), 'installed git metadata');
+    assert.equal(readFileSync(join(target, 'retired/.git/config'), 'utf8'), 'nested git metadata');
+    assert.equal(existsSync(join(target, 'retired/old.mjs')), false);
+    assert.equal(readFileSync(join(target, 'rules/shared.local.md'), 'utf8'), 'source rule');
+    assert.equal(readFileSync(join(target, 'rules/renamed.local.md'), 'utf8'), 'source rule');
+    assert.equal(readFileSync(join(target, 'rules/installed.local.md'), 'utf8'), 'installed rule');
+    assert.doesNotMatch(run('doctor'), /installed plugin copy differs/);
+
+    writeFixtureFile(dirname(target), 'other-plugin/keep.txt', 'sibling');
+    run('uninstall');
+    assert.equal(existsSync(target), false);
+    assert.equal(readFileSync(join(dirname(target), 'other-plugin/keep.txt'), 'utf8'), 'sibling');
+    assert.equal(existsSync(join(source, 'plugin.json')), true);
+  });
+});
+
+test('doctor checks source before the installed copy, reports drift, and fails for damage on either side', async () => {
+  await withInstallerFixture(({ source, target, run }) => {
+    const sourceLine = `[doctor] Plugin directory: ${source}`;
+    const installedLine = `[doctor] Plugin directory: ${target}`;
+    const sourceOnly = run('doctor');
+    assert.ok(sourceOnly.includes(sourceLine));
+    assert.ok(!sourceOnly.includes(installedLine));
+    const noCodex = run('doctor', 1, { CODEX_BIN: '', PATH: '', Path: '', APPDATA: source });
+    assert.match(noCodex, /Codex CLI could not be resolved/);
+
+    run('install');
+    writeFixtureFile(target, 'sidecars/panel/web/styles.css', '/* installed version */');
+    const drift = run('doctor');
+    assert.ok(drift.includes(sourceLine) && drift.indexOf(sourceLine) < drift.indexOf(installedLine));
+    assert.ok(drift.includes('[doctor] Note: installed plugin copy differs from source; run "node scripts/install.mjs install" to sync.'));
+
+    rmSync(join(target, 'assets/logo.svg'));
+    writeFixtureFile(target, 'mcp_config.json', '{');
+    writeFixtureFile(target, 'nested/bad-installed.mjs', 'export const = 1;');
+    const badInstall = run('doctor', 1);
+    assert.doesNotMatch(badInstall, /All checks passed/);
+    assert.match(badInstall, /MISSING: assets\/logo\.svg/);
+    assert.match(badInstall, /mcp_config\.json:/);
+    assert.match(badInstall, /Syntax check failed: .*bad-installed\.mjs/);
+
+    run('install');
+    const manifests = ['plugin.json', 'package.json', 'mcp_config.json', 'sidecars/panel/sidecar.json'];
+    for (const rel of manifests) writeFixtureFile(source, rel, '{');
+    writeFixtureFile(source, 'nested/bad-source.js', 'const = ;');
+    writeFixtureFile(source, 'nested/bad-source.mjs', 'export const = 1;');
+    const badSource = run('doctor', 1);
+    assert.ok(badSource.includes(sourceLine) && badSource.includes(installedLine));
+    assert.doesNotMatch(badSource, /All checks passed/);
+    for (const rel of manifests) assert.ok(badSource.includes(`[doctor] ${rel}:`), badSource);
+    assert.match(badSource, /Syntax check failed: .*bad-source\.js/);
+    assert.match(badSource, /Syntax check failed: .*bad-source\.mjs/);
+  });
+});
 
 test('large file slice reader handles >100k lines and UTF-16LE without overflow', async () => {
   await withTempDir(async (dir) => {
