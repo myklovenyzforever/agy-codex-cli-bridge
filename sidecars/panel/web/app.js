@@ -84,6 +84,7 @@ let lastInspectorSig = '';
 let lastHistListSig = '';
 let pollTimer = null;
 let currentPoll = null;
+let refreshingQuota = false;
 
 // Preserve interactive UI state across 1.6s live polls so scrollbars & dropdowns never snap back
 const openDetailKeys = new Set();
@@ -453,16 +454,7 @@ function mountShell() {
 
   document.getElementById('btn-test-conn')?.addEventListener('click', testPanelConnection);
 
-  document.getElementById('btn-refresh-top')?.addEventListener('click', async () => {
-    showToast('正在刷新模型与官方额度...');
-    try {
-      await api('/api/refresh', { method: 'POST', body: { conversationId: getCurrentConvId() || undefined } });
-      await pollState(true);
-      showToast('已更新模型、思考档位与额度');
-    } catch (err) {
-      showToast(`刷新失败: ${err.message}`);
-    }
-  });
+  document.getElementById('btn-refresh-top')?.addEventListener('click', refreshPanelQuota);
 }
 
 async function testPanelConnection(event) {
@@ -674,8 +666,9 @@ function renderControlBarHtml() {
           `).join('')}
           ${cid && conv.sandbox ? '<button type="button" class="chip" data-sandbox="">跟随默认沙盒</button>' : ''}
         </div>
-        <div class="muted">
-          ${renderQuotaInlineHtml()}
+        <div class="row">
+          <span class="muted">${renderQuotaInlineHtml()}</span>
+          <button type="button" class="btn" id="wb-refresh-quota" style="padding:2px 8px;font-size:11.5px;" title="立即刷新剩余额度">↻ 刷新额度</button>
         </div>
       </div>
     </section>
@@ -722,9 +715,44 @@ function renderQuotaInlineHtml() {
   return esc(parts.join(' · ') || q.planType || 'Codex');
 }
 
+function updateQuotaRefreshButtons() {
+  for (const id of ['wb-refresh-quota', 'refresh-quota', 'btn-refresh-top']) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    button.disabled = refreshingQuota;
+    if (id === 'wb-refresh-quota') button.textContent = refreshingQuota ? '刷新中…' : '↻ 刷新额度';
+    if (id === 'refresh-quota') button.textContent = refreshingQuota ? '刷新中…' : '刷新额度';
+  }
+}
+
+async function refreshPanelQuota(event) {
+  if (refreshingQuota) return;
+  const cid = getCurrentConvId();
+  const fromHeader = event.currentTarget.id === 'btn-refresh-top';
+  refreshingQuota = true;
+  updateQuotaRefreshButtons();
+  try {
+    const res = await api('/api/refresh', { method: 'POST', body: { conversationId: cid || undefined } });
+    if (res.quota !== undefined) state.quota = res.quota;
+    if (getCurrentConvId() === cid) {
+      for (const key of ['models', 'configDefaults', 'effectiveDefaults']) {
+        if (res[key] !== undefined) state[key] = res[key];
+      }
+      updateTopSub();
+    }
+    renderActiveTab();
+    await pollState(true);
+    showToast(fromHeader ? '已更新模型、思考档位与额度' : '已刷新最新官方配额');
+  } catch (err) {
+    showToast(`刷新失败: ${err.message}`);
+  } finally {
+    refreshingQuota = false;
+    updateQuotaRefreshButtons();
+  }
+}
+
 function renderQuotaCardHtml() {
-  const q = state.quota;
-  if (!q || (!q.primary && !q.secondary)) return '';
+  const q = state.quota || {};
   const row = (label, win) => {
     if (!win) return '';
     const rem = win.remainingPercent ?? 0;
@@ -741,11 +769,16 @@ function renderQuotaCardHtml() {
   return `
     <section class="card">
       <div class="card-head">
-        <span class="card-title">Codex 官方实时配额 (${esc(q.planType || 'ChatGPT')})</span>
-        ${q.resetCreditsAvailable > 0 ? `<span class="badge ok">含 ${q.resetCreditsAvailable} 次重置券</span>` : ''}
+        <div class="row">
+          <span class="card-title">Codex 官方实时配额 (${esc(q.planType || 'ChatGPT')})</span>
+          ${q.resetCreditsAvailable > 0 ? `<span class="badge ok">含 ${q.resetCreditsAvailable} 次重置券</span>` : ''}
+        </div>
+        <button type="button" class="btn" id="refresh-quota">刷新额度</button>
       </div>
-      ${row(quotaWinLabel(q.primary, false, '主窗口'), q.primary)}
-      ${row(quotaWinLabel(q.secondary, false, '7 天周额度'), q.secondary)}
+      ${q.primary || q.secondary ? `
+        ${row(quotaWinLabel(q.primary, false, '主窗口'), q.primary)}
+        ${row(quotaWinLabel(q.secondary, false, '7 天周额度'), q.secondary)}
+      ` : '<div class="muted">暂无配额数据，点击右上角「刷新额度」立即拉取。</div>'}
     </section>
   `;
 }
@@ -1182,6 +1215,10 @@ function renderJobInspectorHtml(job, emptyMessage) {
 }
 
 function bindControlBarEvents() {
+  document.getElementById('wb-refresh-quota')?.addEventListener('click', refreshPanelQuota);
+  document.getElementById('refresh-quota')?.addEventListener('click', refreshPanelQuota);
+  updateQuotaRefreshButtons();
+
   const savePatch = async (patch, setAsDefault = false) => {
     const cid = getCurrentConvId();
     if (setAsDefault && !cid) return;

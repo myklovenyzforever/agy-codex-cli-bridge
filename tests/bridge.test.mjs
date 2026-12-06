@@ -641,6 +641,79 @@ test('connection probes use live RPC and scoped settings through the Hub and HTT
   });
 });
 
+test('manual quota refresh reads live rate limits with a warm cache and reports RPC failures', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const cid = 'quota-conversation';
+    const models = [{ id: 'fixture-model' }];
+    const config = { model: 'fixture-model', model_reasoning_effort: 'high' };
+    const quotaRpc = 'account/rateLimits/read';
+    const metadata = { 'model/list': { data: models }, 'config/read': { config }, 'account/read': {} };
+    let usedPercent = 20;
+    let quotaError;
+    let connectionError;
+    const rpc = t.mock.method(hub.client, 'request', async (method) => {
+      if (connectionError) throw connectionError;
+      if (method === quotaRpc) {
+        if (quotaError) throw quotaError;
+        return { rateLimits: { primary: { usedPercent, windowDurationMins: 300 } } };
+      }
+      return metadata[method];
+    });
+    const quotaReads = () => rpc.mock.calls.filter(({ arguments: [method] }) => method === quotaRpc).length;
+    const server = new HttpBridgeServer({ hub });
+    try {
+      const { token } = await server.start();
+      const headers = { 'Content-Type': 'application/json', 'X-Bridge-Token': token };
+      const refresh = () => fetch(`${server.baseUrl}/api/refresh`, {
+        method: 'POST', headers, body: JSON.stringify({ conversationId: cid }),
+      });
+      assert.equal((await hub.getModelsAndQuota()).quota.primary.remainingPercent, 80);
+      usedPercent = 35;
+      assert.equal((await hub.getModelsAndQuota()).quota.primary.remainingPercent, 80);
+      assert.equal(quotaReads(), 1);
+
+      const success = await refresh();
+      assert.equal(success.status, 200);
+      const result = await success.json();
+      assert.equal(result.quota.primary.remainingPercent, 65);
+      assert.deepEqual(result.models.map((model) => model.id), [models[0].id]);
+      assert.deepEqual(result.configDefaults, config);
+      assert.equal(result.codexAccess.conversationId, cid);
+      assert.equal(quotaReads(), 2);
+
+      quotaError = new Error('rate-limit RPC failed');
+      const failed = await refresh();
+      assert.equal(failed.status, 500);
+      assert.deepEqual(await failed.json(), { error: quotaError.message });
+      assert.equal(quotaReads(), 3);
+
+      connectionError = new Error('codex app-server disconnected');
+      const disconnected = await refresh();
+      assert.equal(disconnected.status, 500);
+      assert.deepEqual(await disconnected.json(), { error: connectionError.message });
+      assert.equal(quotaReads(), 4);
+
+      const discovery = await fetch(`${server.baseUrl}/api/models?force=1`, { headers });
+      assert.equal(discovery.status, 200);
+      const cached = await discovery.json();
+      assert.deepEqual(cached.models, result.models);
+      assert.deepEqual(cached.quota, result.quota);
+      assert.equal(quotaReads(), 5);
+
+      quotaError = connectionError = null;
+      usedPercent = 40;
+      const retry = await refresh();
+      assert.equal(retry.status, 200);
+      assert.equal((await retry.json()).quota.primary.remainingPercent, 60);
+      assert.equal(quotaReads(), 6);
+    } finally {
+      await server.stop();
+      await hub.shutdown();
+    }
+  });
+});
+
 test('passive state polls preserve focus and isolate explicit and cwd-inferred jobs', async (t) => {
   await withTempDir(async (dir) => {
     const archive = Array.from({ length: 125 }, (_, i) => JSON.stringify({ jobId: 'archived-' + i, status: 'completed' }));
@@ -1168,14 +1241,15 @@ test('capsule live ticks preserve focused controls, follow each conversation and
   assert.deepEqual(delays(), [200, 1500]);
   assert.equal(label(), 'Codex · alpha · 2.0s');
 
-  const controls = ['cap-label', 'cap-switch', 'cap-btn'].map(node);
-  const toggle = node('cap-switch');
-  toggle.focus();
+  const controlIds = ['cap-label', 'cap-switch', 'cap-btn', 'cap-refresh'];
+  const controls = controlIds.map(node);
+  const refresh = node('cap-refresh');
+  refresh.focus();
   now += 200;
   tick(200);
   assert.equal(label(), 'Codex · alpha · 2.2s');
-  ['cap-label', 'cap-switch', 'cap-btn'].forEach((id, i) => assert.equal(node(id), controls[i]));
-  assert.equal(shadow().activeElement, toggle);
+  controlIds.forEach((id, index) => assert.equal(node(id), controls[index]));
+  assert.equal(shadow().activeElement, refresh);
 
   now += 200;
   navigate('conv-b', 'currententrychange', window.navigation);
@@ -1211,6 +1285,116 @@ test('capsule live ticks preserve focused controls, follow each conversation and
   overlay.dispose();
   assert.equal(timers.size, 0);
   assert.equal(window.__AGYCodexBridgeOverlay, undefined);
+});
+
+test('capsule refresh posts once, preserves busy controls through live ticks and offers retry on failure', async () => {
+  const { context, byId, load, tick } = createCapsuleWindow();
+  let now = 1_800_000_000_000;
+  context.Date = class extends Date { static now() { return now; } };
+  const requests = [];
+  const replies = [];
+  context.fetch = (url, { method, body }) => {
+    requests.push({ path: new URL(url).pathname, method, body: JSON.parse(body) });
+    return new Promise((resolve, reject) => replies.push({ resolve, reject }));
+  };
+  context.setTimeout = () => 0;
+  context.clearTimeout = () => {};
+  const config = context.window.__AGYCodexBridgeConfig = { port: 12345 };
+  let sidebarLookups = 0;
+  const querySelector = context.document.querySelector;
+  context.document.querySelector = (selector) => {
+    if (selector === '[data-testid="toggle-aux-sidebar"]') sidebarLookups++;
+    return querySelector(selector);
+  };
+  const overlay = load();
+  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
+  const button = () => shadow.getElementById('cap-refresh');
+  const markup = () => shadow.getElementById('root').innerHTML;
+  const title = '立即刷新 Codex 剩余额度';
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const click = () => {
+    const event = new Event('click', { bubbles: true });
+    let stopped = false;
+    event.stopPropagation = () => { stopped = true; };
+    button().dispatchEvent(event);
+    assert.ok(stopped);
+    assert.equal(sidebarLookups, 0);
+  };
+  const respond = async (body, status = 200) => {
+    replies.shift().resolve(Response.json(body, { status }));
+    await settle();
+  };
+  const assertButton = (busy, expectedTitle = title) => {
+    assert.equal(button().disabled, busy);
+    assert.equal(button().classList.contains('is-spinning'), busy);
+    assert.equal(button().getAttribute('aria-busy'), String(busy));
+    assert.equal(button().getAttribute('title'), expectedTitle);
+  };
+
+  try {
+    overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'current', durationMs: 2000 }] });
+    assert.equal(button().getAttribute('aria-label'), '刷新额度');
+    assertButton(false);
+    click();
+    click();
+    assert.deepEqual(requests, [{ path: '/api/refresh', method: 'POST', body: { conversationId: 'current' } }]);
+    assertButton(true);
+
+    const controlIds = ['cap-refresh', 'cap-switch', 'cap-btn', 'cap-label'];
+    const controls = controlIds.map(shadow.getElementById);
+    for (const elapsed of ['2.2s', '2.4s']) {
+      now += 200;
+      tick(200);
+      controlIds.forEach((id, index) => assert.equal(shadow.getElementById(id), controls[index]));
+      assert.equal(shadow.getElementById('cap-label').textContent, `Codex · auto · ${elapsed}`);
+      assertButton(true);
+    }
+
+    const quota = { primary: { remainingPercent: 64, windowHours: 5 } };
+    const models = [{ id: 'live-model' }];
+    const configDefaults = { model: 'live-model', model_reasoning_effort: 'high' };
+    const effectiveDefaults = { model: 'scoped-model', reasoningEffort: 'max' };
+    const codexAccess = { conversationId: 'current', enabled: true };
+    await respond({ quota, models, configDefaults, effectiveDefaults, codexAccess });
+    assert.match(markup(), /class="pill-quota">5h 64%<\/span>/);
+    for (const [key, value] of Object.entries({ quota, models, configDefaults, effectiveDefaults, codexAccess })) {
+      assert.deepEqual(overlay.getState()[key], value);
+    }
+    assertButton(false);
+
+    click();
+    await respond({ error: 'app-server disconnected' }, 500);
+    assertButton(false, '额度刷新失败，点击重试');
+    assert.match(markup(), /class="pill-quota">5h 64%<\/span>/);
+    assert.equal(requests.length, 2);
+    assert.equal(config.rpcQueue.length, 0);
+
+    click();
+    assertButton(true);
+    replies.shift().reject(new TypeError('Failed to fetch'));
+    await settle();
+    assert.equal(config.rpcQueue.length, 1);
+    const [{ id, path, method, body }] = config.rpcQueue.splice(0);
+    assert.deepEqual({ path, method, conversationId: body.conversationId }, {
+      path: '/api/refresh', method: 'POST', conversationId: 'current',
+    });
+    context.window.location.pathname = '/c/other';
+    context.window.navigation.dispatchEvent(new Event('currententrychange'));
+    const otherAccess = { conversationId: 'other', enabled: false };
+    const otherEffective = { model: 'other-model', reasoningEffort: 'low' };
+    overlay.updateState({ ...overlay.getState(), codexAccess: otherAccess, effectiveDefaults: otherEffective });
+    overlay.deliverRpcResponses([{
+      id, ok: true, data: { quota: { secondary: { remainingPercent: 48, windowHours: 168 } }, effectiveDefaults, codexAccess },
+    }]);
+    await settle();
+    assertButton(false);
+    assert.match(markup(), /class="pill-quota">周 48%<\/span>/);
+    assert.equal(overlay.getState().codexAccess, otherAccess);
+    assert.equal(overlay.getState().effectiveDefaults, otherEffective);
+    assert.equal(requests.length, 3);
+  } finally {
+    overlay.dispose();
+  }
 });
 
 test('capsule checks the pathname on animation frames when the Navigation API is absent', () => {
@@ -1464,6 +1648,149 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.equal(theme(), 'dark');
   assert.equal(getElementById('set-theme').disabled, false);
   assert.equal(toast.textContent, '保存配色失败：写入失败');
+});
+
+test('Sidecar quota buttons share a refresh across polls, show the result immediately and recover from errors', async () => {
+  const cid = 'quota-conversation';
+  let snapshot = {
+    settings: {}, conversationId: cid, models: [], quota: null,
+    conversationActiveJobs: [], conversationHistory: [], activeJobs: [],
+  };
+  const fixture = createMarkupFixture();
+  const node = fixture.getElementById;
+  fixture.create('app');
+  const document = { documentElement: fixture.create('html', 'html'), getElementById: node };
+  const posts = [];
+  const refreshReplies = [];
+  const stateReplies = [];
+  let holdState = false;
+  const window = {
+    location: new URL('https://localhost/panel/'),
+    sidecar: {
+      conversationId: cid,
+      fetch(path, { method, body }) {
+        if (method === 'POST') {
+          posts.push({ path, method, body: JSON.parse(body) });
+          return new Promise((resolve) => refreshReplies.push(resolve));
+        }
+        assert.match(path, /\/api\/state\?.*conversationId=quota-conversation/);
+        if (holdState) return new Promise((resolve) => stateReplies.push(resolve));
+        return Promise.resolve(Response.json(snapshot));
+      },
+    },
+  };
+  let poll;
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  runInNewContext(source, {
+    document, window, URL, URLSearchParams, performance,
+    setTimeout: () => 0, clearTimeout() {},
+    setInterval(fn, delay) { assert.equal(delay, 1600); poll = fn; },
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const tick = async () => { poll(); await settle(); };
+  const showTab = (tab) => {
+    const event = new Event('click');
+    Object.defineProperty(event, 'target', { value: { closest: () => ({ getAttribute: () => tab }) } });
+    node('tab-nav').dispatchEvent(event);
+  };
+  const click = (id) => node(id).dispatchEvent(new Event('click'));
+  const control = () => node('wb-refresh-quota');
+  const card = () => node('refresh-quota');
+  const assertButtons = (busy) => {
+    assert.equal(node('btn-refresh-top').disabled, busy);
+    assert.equal(control().disabled, busy);
+    assert.equal(control().textContent, busy ? '刷新中…' : '↻ 刷新额度');
+    if (card()) {
+      assert.equal(card().disabled, busy);
+      assert.equal(card().textContent, busy ? '刷新中…' : '刷新额度');
+    }
+  };
+  const respond = async (body, status = 200) => {
+    refreshReplies.shift()(Response.json(body, { status }));
+    await settle();
+  };
+  const request = { path: '/api/refresh', method: 'POST', body: { conversationId: cid } };
+  const emptyQuotaMessage = /暂无配额数据，点击右上角「刷新额度」立即拉取。/;
+  await settle();
+  assert.equal(control().getAttribute('title'), '立即刷新剩余额度');
+  showTab('settings');
+  assert.ok(card());
+  assertButtons(false);
+  assert.match(node('tab-content').innerHTML, emptyQuotaMessage);
+
+  showTab('monitor');
+  assert.equal(card(), null);
+  click('wb-refresh-quota');
+  click('btn-refresh-top');
+  assert.deepEqual(posts, [request]);
+  assertButtons(true);
+
+  const monitorButton = control();
+  snapshot = { ...snapshot, configDefaults: { model: 'polled-model' } };
+  await tick();
+  assert.notEqual(control(), monitorButton);
+  assertButtons(true);
+
+  showTab('settings');
+  const cardButton = card();
+  assert.ok(cardButton);
+  assertButtons(true);
+  snapshot = { ...snapshot, quota: { planType: 'pro' } };
+  await tick();
+  assert.notEqual(card(), cardButton);
+  assert.match(node('tab-content').innerHTML, emptyQuotaMessage);
+  assertButtons(true);
+  click('refresh-quota');
+  click('wb-refresh-quota');
+  assert.deepEqual(posts, [request]);
+
+  holdState = true;
+  poll();
+  const fresh = {
+    quota: { primary: { remainingPercent: 84, windowHours: 5 } },
+    models: [{ id: 'live-model', displayName: 'Live Model' }],
+    configDefaults: { model: 'live-model', model_reasoning_effort: 'high' },
+    effectiveDefaults: { model: 'scoped-model', reasoningEffort: 'max' },
+  };
+  await respond(fresh);
+  assert.equal(stateReplies.length, 2);
+  const assertFreshDisplay = () => {
+    assert.match(node('tab-content').innerHTML, /5h 剩 84%/);
+    assert.match(node('tab-content').innerHTML, />剩 84%<\/span>/);
+    assert.match(node('tab-content').innerHTML, /默认 \(live-model\)[\s\S]*Live Model/);
+    assert.match(node('top-sub').textContent, /scoped-model \/ max/);
+  };
+  assertFreshDisplay();
+  assertButtons(true);
+  stateReplies.shift()(Response.json(snapshot));
+  await settle();
+  assertFreshDisplay();
+  snapshot = { ...snapshot, ...fresh };
+  holdState = false;
+  stateReplies.shift()(Response.json(snapshot));
+  await settle();
+  assertButtons(false);
+  assert.equal(node('toast-box').textContent, '已刷新最新官方配额');
+
+  click('refresh-quota');
+  click('wb-refresh-quota');
+  click('btn-refresh-top');
+  assert.deepEqual(posts, [request, request]);
+  assertButtons(true);
+  await respond({ error: 'app-server disconnected' }, 500);
+  assertFreshDisplay();
+  assertButtons(false);
+  assert.equal(node('toast-box').textContent, '刷新失败: app-server disconnected');
+
+  click('btn-refresh-top');
+  click('refresh-quota');
+  assert.deepEqual(posts, [request, request, request]);
+  assertButtons(true);
+  snapshot = { ...snapshot, quota: { secondary: { remainingPercent: 52, windowHours: 168 } } };
+  await respond({ quota: snapshot.quota });
+  assertButtons(false);
+  assert.match(node('tab-content').innerHTML, /周 剩 52%/);
+  assert.equal(node('toast-box').textContent, '已更新模型、思考档位与额度');
 });
 
 test('Sidecar starts polling with a pending workspace lookup and picks up a late host conversation ID', async () => {
