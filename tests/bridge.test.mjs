@@ -564,6 +564,83 @@ test('Hub resolves UI lock precedence and HttpBridge enforces auth token', async
   });
 });
 
+test('connection probes use live RPC and scoped settings through the Hub and HTTP bridge', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    hub.client.env = { CODEX_BIN: process.execPath };
+    Object.defineProperty(hub.client, 'diagnostics', { get: () => ({ connected: true }) });
+    const models = [{ id: configA.model, supportedReasoningEfforts: ['high', 'max'] }];
+    const quota = { rateLimits: { planType: 'pro', primary: { usedPercent: 12, windowDurationMins: 300 } } };
+    const config = { model: 'config-model', model_reasoning_effort: 'medium' };
+    let account = { requiresOpenaiAuth: true, account: { type: 'chatgpt' } };
+    let modelError;
+    const listModels = t.mock.method(hub.client, 'listModels', async () => {
+      if (modelError) throw modelError;
+      return models;
+    });
+    const readRateLimits = t.mock.method(hub.client, 'readRateLimits', async () => quota);
+    const readConfig = t.mock.method(hub.client, 'readConfig', async () => ({ config }));
+    const readAccount = t.mock.method(hub.client, 'readAccount', async () => account);
+    await hub.updateConversationState('conv-a', { ...configA, enabled: false });
+    await hub.updateConversationState('conv-b', configB);
+    hub.setActiveConversation('conv-a');
+    const server = new HttpBridgeServer({ hub });
+    try {
+      const connected = await hub.testConnection();
+      assert.ok(Number.isInteger(connected.apiLatencyMs) && connected.apiLatencyMs >= 0);
+      assert.deepEqual(connected, {
+        ok: true, model: configA.model, reasoningEffort: 'max', apiLatencyMs: connected.apiLatencyMs,
+        modelListed: true, cliFound: true, appServerConnected: true, quota,
+        message: `连接正常 · ${configA.model} / max · ${connected.apiLatencyMs}ms`,
+      });
+      assert.deepEqual([listModels, readRateLimits, readConfig, readAccount].map((rpc) => rpc.mock.callCount()), [1, 1, 1, 1]);
+      assert.equal(hub._modelsCache, models);
+      assert.equal(hub._quotaCache, quota);
+      assert.deepEqual(hub._configDefaults, config);
+      assert.equal(hub._accountInfo, account);
+      assert.equal(hub.getConversationAccess('conv-a').enabled, false);
+
+      const { token } = await server.start();
+      const post = async (conversationId) => {
+        const response = await fetch(`${server.baseUrl}/api/test-connection`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': token },
+          body: JSON.stringify({ conversationId }),
+        });
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const unlisted = await post('conv-b');
+      assert.equal(unlisted.ok, true);
+      assert.equal(unlisted.model, configB.model);
+      assert.equal(unlisted.reasoningEffort, configB.reasoningEffort);
+      assert.equal(unlisted.modelListed, false);
+      assert.match(unlisted.message, / · 模型未在列表$/);
+      assert.equal(hub.getConversationAccess().conversationId, 'conv-a');
+
+      modelError = new Error('codex app-server exited (code=1)');
+      const processFailure = { ok: false, error: modelError.message };
+      assert.deepEqual(await hub.testConnection(), processFailure);
+      assert.deepEqual(await post('conv-b'), processFailure);
+      modelError = null;
+      account = { requiresOpenaiAuth: true, account: null };
+      const unauthenticated = await post('conv-a');
+      assert.equal(unauthenticated.ok, false);
+      assert.match(unauthenticated.error, /尚未登录.*codex login/);
+      assert.equal(hub._accountInfo, account);
+
+      account = { requiresOpenaiAuth: false, account: null };
+      const configured = await post('conv-c');
+      assert.equal(configured.ok, true);
+      assert.equal(configured.model, config.model);
+      assert.equal(configured.reasoningEffort, config.model_reasoning_effort);
+    } finally {
+      await server.stop();
+      await hub.shutdown();
+    }
+  });
+});
+
 test('passive state polls preserve focus and isolate explicit and cwd-inferred jobs', async (t) => {
   await withTempDir(async (dir) => {
     const archive = Array.from({ length: 125 }, (_, i) => JSON.stringify({ jobId: 'archived-' + i, status: 'completed' }));
@@ -729,9 +806,78 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
   });
 });
 
+// Create fresh nodes for IDs in the rendered markup and keep their native event listeners.
+function createMarkupFixture(onWrite = () => {}) {
+  const nodes = new Map();
+  let activeElement = null;
+  class MarkupNode extends EventTarget {
+    constructor(id, tagName, attributes = new Map(), text = '') {
+      super();
+      this.id = id;
+      this.tagName = tagName.toUpperCase();
+      this.attributes = attributes;
+      this.text = text;
+      this.html = '';
+      this.children = [];
+      const classes = new Set((this.getAttribute('class') || '').split(/\s+/).filter(Boolean));
+      this.classList = {
+        add: (...names) => names.forEach((name) => classes.add(name)),
+        remove: (...names) => names.forEach((name) => classes.delete(name)),
+        contains: (name) => classes.has(name),
+      };
+      nodes.set(id, this);
+    }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    removeAttribute(name) { this.attributes.delete(name); }
+    get firstChild() { return Boolean(this.html); }
+    get innerHTML() { return this.html; }
+    set innerHTML(html) {
+      for (const child of this.children) child.remove();
+      this.html = html;
+      this.children = Array.from(html.matchAll(/<([a-z][\w-]*)\b([^<>]*\sid="([^"]+)"[^<>]*)>([^<]*)/gi),
+        ([, tag, props, id, text]) => {
+          const attributes = new Map(Array.from(props.matchAll(/\s([\w-]+)="([^"]*)"/g), (match) => match.slice(1)));
+          const child = new MarkupNode(id, tag, attributes, text);
+          child.disabled = /\sdisabled(?:\s|$)/.test(props);
+          child.parentElement = this;
+          return child;
+        });
+      onWrite();
+    }
+    get textContent() { return this.text; }
+    set textContent(value) { this.text = value; onWrite(); }
+    contains(node) {
+      for (let el = node; el; el = el.parentElement) {
+        if (el === this) return true;
+      }
+      return false;
+    }
+    querySelector(selector) {
+      const node = selector.startsWith('#') ? nodes.get(selector.slice(1)) : null;
+      return this.contains(node) ? node : null;
+    }
+    querySelectorAll() { return []; }
+    focus() { activeElement = this; }
+    blur() { if (activeElement === this) activeElement = null; }
+    remove() {
+      for (const child of this.children) child.remove();
+      this.blur();
+      nodes.delete(this.id);
+      this.parentElement = null;
+    }
+  }
+  return {
+    create: (id, tag = 'div') => new MarkupNode(id, tag),
+    getElementById: (id) => nodes.get(id) || null,
+    get activeElement() { return activeElement; },
+  };
+}
+
 function createCapsuleWindow() {
   let mutations = 0;
-  const timers = new Set();
+  const timers = new Map();
+  const frames = new Set();
   class Element {
     constructor(id) {
       this.id = id;
@@ -783,13 +929,13 @@ function createCapsuleWindow() {
     }
     appendChild(node) { this.insertBefore(node, null); }
     attachShadow() {
-      let html = '';
-      const root = {
-        get firstChild() { return Boolean(html); },
-        get innerHTML() { return html; },
-        set innerHTML(value) { html = value; mutations++; },
+      const markup = createMarkupFixture(() => { mutations++; });
+      const root = markup.create('shadow');
+      this.shadowRoot = {
+        set innerHTML(value) { root.innerHTML = value; },
+        getElementById: markup.getElementById,
+        get activeElement() { return markup.activeElement; },
       };
-      this.shadowRoot = { getElementById: (id) => id === 'root' ? root : null };
       return this.shadowRoot;
     }
   }
@@ -823,24 +969,37 @@ function createCapsuleWindow() {
     },
     querySelectorAll: () => [editor],
   };
-  const window = { location: { pathname: '/c/current' }, addEventListener() {}, removeEventListener() {} };
+  const window = Object.assign(new EventTarget(), {
+    location: { pathname: '/c/current' },
+    navigation: new EventTarget(),
+    requestAnimationFrame(fn) { frames.add(fn); return fn; },
+    cancelAnimationFrame(fn) { frames.delete(fn); },
+  });
   const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'), 'utf8');
   const context = { window, document,
-    setInterval(fn) { timers.add(fn); return fn; },
+    setInterval(fn, delay) { timers.set(fn, delay); return fn; },
     clearInterval(fn) { timers.delete(fn); },
   };
   function load() {
     runInNewContext(source, context);
     return window.__AGYCodexBridgeOverlay;
   }
-  function tick() { for (const fn of timers) fn(); }
+  function tick(delay) {
+    for (const [fn, interval] of timers) if (delay === undefined || delay === interval) fn();
+  }
+  function runFrame() {
+    for (const fn of [...frames]) {
+      frames.delete(fn);
+      fn();
+    }
+  }
   function stable(parent, children) {
     assert.deepEqual(parent.children.map((node) => node.id), children.map((node) => node.id));
     const before = mutations;
     tick(); tick();
     assert.equal(mutations, before, 'stable ticks must not move, restyle, or redraw the capsule');
   }
-  return { body, menuBar, controls, pane, group, usage, composer, editor, auto, send, add, byId, load, tick, stable, timers };
+  return { body, menuBar, controls, pane, group, usage, composer, editor, auto, send, add, byId, load, tick, stable, timers, context, frames, runFrame };
 }
 
 test('window menu co-docking survives either load order, hot reload and disposal', () => {
@@ -961,13 +1120,13 @@ test('capsule shows a short model, an effort-only tag, the brand vector and the 
   assert.match(root.innerHTML, /○ 关/);
   assertInlineBlossom(root.innerHTML, 'brand-icon');
   assert.match(root.innerHTML, /<svg class="brand-icon" width="13" height="13"/);
-  assert.match(root.innerHTML, /<span>Codex · 6\.2-astra<\/span>\s*<span class="pill-tag">max<\/span>\s*<span class="pill-quota">5h 80%<\/span>/);
+  assert.match(root.innerHTML, /<span id="cap-label">Codex · 6\.2-astra<\/span>\s*<span class="pill-tag">max<\/span>\s*<span class="pill-quota">5h 80%<\/span>/);
   overlay.updateState({ ...base, settings: { ...base.settings, uiTheme: 'dark' },
     conversationStates: { current: { enabled: true } }, quota: { secondary: { windowHours: 168, remainingPercent: 55 } }, activeJobs: [current] });
   assert.match(root.innerHTML, /● 开/);
   assert.match(root.innerHTML, /class="brand-icon running"/);
   assert.match(root.innerHTML, /class="pill-wrap running"/);
-  assert.match(root.innerHTML, /<span>Codex · 6\.2-astra · 2\.4s<\/span>/);
+  assert.match(root.innerHTML, /<span id="cap-label">Codex · 6\.2-astra · 2\.4s<\/span>/);
   assert.match(root.innerHTML, /class="pill-quota">周 55%</);
   const failed = { conversationId: 'current', status: 'failed', finishedAt: new Date().toISOString() };
   overlay.updateState({ ...base, history: [failed] });
@@ -976,6 +1135,102 @@ test('capsule shows a short model, an effort-only tag, the brand vector and the 
   assert.match(root.innerHTML, /class="pill-wrap"/);
   assert.match(root.innerHTML, /class="pill-quota"><\/span>/);
   overlay.dispose();
+});
+
+test('capsule live ticks preserve focused controls, follow each conversation and survive hot reload', () => {
+  const { context, byId, load, tick, timers } = createCapsuleWindow();
+  const { window } = context;
+  let now = 1_800_000_000_000;
+  context.Date = class extends Date { static now() { return now; } };
+  window.location.pathname = '/c/conv-a';
+  let overlay = load();
+  const shadow = () => byId('agy-codex-bridge-capsule').shadowRoot;
+  const node = (id) => shadow().getElementById(id);
+  const label = () => node('cap-label').textContent;
+  const delays = () => [...timers.values()].sort((a, b) => a - b);
+  const navigate = (cid, event, target = window) => {
+    window.location.pathname = `/c/${cid}`;
+    target.dispatchEvent(new Event(event));
+  };
+  assert.equal(overlay.getStateReceivedAt(), now);
+  assert.deepEqual(delays(), [1500]);
+
+  const snapshot = {
+    ...overlay.getState(), settings: { uiTheme: 'light', defaultModel: 'gpt-idle' },
+    activeJobs: [
+      { conversationId: 'conv-b', model: 'gpt-beta', startedAt: new Date(now - 5000).toISOString() },
+      { conversationId: 'conv-a', model: 'gpt-alpha', durationMs: 2000, startedAt: new Date(now - 9000).toISOString() },
+    ],
+  };
+  const receivedAt = now += 1000;
+  overlay.updateState(snapshot);
+  assert.equal(overlay.getStateReceivedAt(), receivedAt);
+  assert.deepEqual(delays(), [200, 1500]);
+  assert.equal(label(), 'Codex · alpha · 2.0s');
+
+  const controls = ['cap-label', 'cap-switch', 'cap-btn'].map(node);
+  const toggle = node('cap-switch');
+  toggle.focus();
+  now += 200;
+  tick(200);
+  assert.equal(label(), 'Codex · alpha · 2.2s');
+  ['cap-label', 'cap-switch', 'cap-btn'].forEach((id, i) => assert.equal(node(id), controls[i]));
+  assert.equal(shadow().activeElement, toggle);
+
+  now += 200;
+  navigate('conv-b', 'currententrychange', window.navigation);
+  assert.equal(label(), 'Codex · beta · 6.4s');
+  now += 200;
+  tick(200);
+  assert.equal(label(), 'Codex · beta · 6.6s');
+  navigate('conv-c', 'popstate');
+  assert.equal(label(), 'Codex · idle');
+  now += 200;
+  tick(200);
+  assert.equal(label(), 'Codex · idle');
+  navigate('conv-a', 'hashchange');
+  assert.equal(label(), 'Codex · alpha · 2.8s');
+
+  now += 300;
+  const oldTimers = [...timers.keys()];
+  overlay = load();
+  assert.equal(overlay.getStateReceivedAt(), receivedAt);
+  assert.equal(label(), 'Codex · alpha · 3.1s');
+  assert.deepEqual(delays(), [200, 1500]);
+  assert.ok(oldTimers.every((timer) => !timers.has(timer)));
+  now += 200;
+  tick(200);
+  assert.equal(label(), 'Codex · alpha · 3.3s');
+
+  overlay.updateState({ ...snapshot, activeJobs: [] });
+  assert.equal(overlay.getStateReceivedAt(), now);
+  assert.equal(label(), 'Codex · idle');
+  assert.deepEqual(delays(), [1500]);
+  overlay.updateState(snapshot);
+  assert.deepEqual(delays(), [200, 1500]);
+  overlay.dispose();
+  assert.equal(timers.size, 0);
+  assert.equal(window.__AGYCodexBridgeOverlay, undefined);
+});
+
+test('capsule checks the pathname on animation frames when the Navigation API is absent', () => {
+  const { context, byId, load, frames, runFrame } = createCapsuleWindow();
+  delete context.window.navigation;
+  let now = 1_800_000_000_000;
+  context.Date = class extends Date { static now() { return now; } };
+  const overlay = load();
+  overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'conv-b', durationMs: 7000 }] });
+  const label = () => byId('agy-codex-bridge-capsule').shadowRoot.getElementById('cap-label').textContent;
+  assert.equal(label(), 'Codex · auto');
+  context.window.location.pathname = '/c/conv-b';
+  now += 400;
+  runFrame();
+  assert.equal(label(), 'Codex · auto · 7.4s');
+  context.window.location.pathname = '/c/conv-c';
+  runFrame();
+  assert.equal(label(), 'Codex · auto');
+  overlay.dispose();
+  assert.equal(frames.size, 0);
 });
 
 test('capsule model, effort, timer and optimistic switch follow SPA navigation before the next state push', async () => {
@@ -1000,7 +1255,9 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     requests.push({ url, body: JSON.parse(options.body) });
     return new Promise((r) => { reply = (data) => r({ ok: true, json: async () => data }); });
   };
-  runInNewContext(source, { document, window, fetch, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0 });
+  const now = Date.now();
+  const clock = class extends Date { static now() { return now; } };
+  runInNewContext(source, { document, window, fetch, Date: clock, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0 });
   const capsule = window.__AGYCodexBridgeOverlay;
   const navigate = (pathname) => {
     window.location.pathname = pathname;
@@ -1016,7 +1273,7 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
       codexAccess: { conversationId: 'conv-a', enabled: true },
       effectiveDefaults: { model: configA.model, reasoningEffort: configA.reasoningEffort },
       activeJobs: [{ conversationId: 'elsewhere', durationMs: 9000 }, { conversationId: 'conv-a', durationMs: 2000 }],
-      history: [{ conversationId: 'conv-failed', status: 'failed', finishedAt: new Date().toISOString() }],
+      history: [{ conversationId: 'conv-failed', status: 'failed', finishedAt: new Date(now).toISOString() }],
     };
     capsule.updateState(structuredClone(snapshot));
     assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
@@ -1056,6 +1313,157 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
   } finally {
     capsule.dispose();
   }
+});
+
+test('Sidecar renders compact tabs, tests connections and saves the settings theme', async () => {
+  const cid = 'panel-conversation';
+  const quota = { primary: { windowHours: 5, remainingPercent: 88 } };
+  const state = {
+    settings: { uiTheme: 'light' }, conversationId: cid,
+    conversationActiveJobs: [], conversationHistory: [], activeJobs: [], diagnostics: { connected: false },
+  };
+  const fixture = createMarkupFixture();
+  const { getElementById } = fixture;
+  const app = fixture.create('app');
+  const document = {
+    documentElement: fixture.create('html', 'html'), getElementById,
+    get activeElement() { return fixture.activeElement; },
+  };
+  const posts = [];
+  const replies = new Map();
+  const respond = (path, data, status = 200) => {
+    const reply = replies.get(path);
+    assert.ok(reply, `expected a pending request to ${path}`);
+    replies.delete(path);
+    reply(Response.json(data, { status }));
+  };
+  let holdState = false;
+  const window = {
+    location: new URL('https://localhost/panel/'),
+    sidecar: {
+      conversationId: cid,
+      fetch: async (path, { method, body }) => {
+        if (method === 'POST') {
+          posts.push({ path, body: JSON.parse(body) });
+          return new Promise((resolve) => { replies.set(path, resolve); });
+        }
+        assert.match(path, /\/api\/state\?.*conversationId=panel-conversation/);
+        if (holdState) {
+          holdState = false;
+          return new Promise((resolve) => { replies.set('/api/state', resolve); });
+        }
+        return Response.json(state);
+      },
+    },
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  let now = 1_800_000_000_000;
+  let poll;
+  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  runInNewContext(source, {
+    document, window, URL, URLSearchParams, performance,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout: () => 0, clearTimeout() {}, setInterval(fn) { poll = fn; return 1; },
+  });
+  await settle();
+
+  const header = app.innerHTML.match(/<header\b[\s\S]+?<\/header>/)[0];
+  assert.deepEqual(Array.from(header.matchAll(/<button[^>]*data-tab="([^"]+)"[^>]*>([^<]+)<\/button>/g), (m) => m.slice(1)), [
+    ['monitor', '实时监控'], ['history', '调用记录'], ['settings', '模型设置'],
+  ]);
+  assert.match(header, /<\/nav>\s*<button[^>]*id="btn-refresh-top">刷新<\/button>/);
+  assert.doesNotMatch(header, /btn-theme-cycle|data-tab="quick"/);
+  assertInlineBlossom(header, 'brand-logo');
+  assert.match(header, /<svg[^>]*class="brand-logo"[\s\S]*?<\/svg>\s*<button[^>]*id="btn-test-conn"[\s\S]*?<\/button>\s*<div class="brand-text">/);
+  assert.match(header, /<path d="M9\.2 1\.2L3\.3 8\.9h4\.1l-\.6 5\.9 5\.9-7\.7H8\.6l\.6-5\.9z"\/>/);
+  assert.equal(getElementById('set-theme'), null);
+
+  const bolt = getElementById('btn-test-conn');
+  const toast = getElementById('toast-box');
+  const clickBolt = () => bolt.dispatchEvent(new Event('click'));
+  const assertBoltIdle = (status, message) => {
+    assert.equal(bolt.disabled, false);
+    assert.equal(bolt.getAttribute('aria-busy'), 'false');
+    assert.equal(bolt.classList.contains('is-testing'), false);
+    assert.equal(bolt.classList.contains('is-ok'), status === 'ok');
+    assert.equal(bolt.classList.contains('is-err'), status === 'err');
+    assert.equal(toast.textContent, message);
+  };
+  assert.equal(bolt.getAttribute('aria-label'), '测试连接');
+  assert.equal(bolt.getAttribute('aria-busy'), 'false');
+  clickBolt();
+  clickBolt();
+  assert.ok(bolt.disabled && bolt.classList.contains('is-testing'));
+  assert.equal(bolt.getAttribute('aria-busy'), 'true');
+  assert.deepEqual(posts, [{ path: '/api/test-connection', body: { conversationId: cid } }]);
+
+  holdState = true;
+  respond('/api/test-connection', {
+    ok: true, appServerConnected: true, message: '连接正常 · fixture-model / high · 210ms',
+    quota: { rateLimits: { primary: { usedPercent: 12, windowDurationMins: 300 } } },
+  });
+  await settle();
+  assert.ok(replies.has('/api/state'));
+  assert.match(getElementById('mon-control-slot').innerHTML, /5h 剩 88%/);
+  assert.match(getElementById('top-sub').textContent, /app-server 已连接/);
+  state.quota = quota;
+  state.diagnostics = { connected: true };
+  respond('/api/state', state);
+  await settle();
+  assertBoltIdle('ok', '⚡ 连接正常 · fixture-model / high · 210ms');
+
+  clickBolt();
+  respond('/api/test-connection', { ok: false, error: 'Codex CLI 尚未登录' });
+  await settle();
+  assertBoltIdle('err', '⚡ 连接失败：Codex CLI 尚未登录');
+  assert.equal(posts.length, 2);
+
+  clickBolt();
+  respond('/api/test-connection', { error: 'Route not registered' }, 404);
+  await settle();
+  assert.deepEqual(posts.slice(2), [
+    { path: '/api/test-connection', body: { conversationId: cid } },
+    { path: '/api/refresh', body: { conversationId: cid } },
+  ]);
+  assert.ok(bolt.disabled && bolt.classList.contains('is-testing'));
+  now += 85;
+  respond('/api/refresh', {
+    ok: true, diagnostics: { connected: true }, quota,
+    effectiveDefaults: { model: 'legacy-model', reasoningEffort: 'medium' },
+  });
+  await settle();
+  assertBoltIdle('ok', '⚡ 连接正常 · legacy-model / medium · 85ms');
+
+  const tabClick = new Event('click');
+  Object.defineProperty(tabClick, 'target', { value: { closest: () => ({ getAttribute: () => 'settings' }) } });
+  getElementById('tab-nav').dispatchEvent(tabClick);
+  const chooseTheme = (value) => {
+    const select = getElementById('set-theme');
+    assert.ok(select);
+    select.value = value;
+    select.dispatchEvent(new Event('change'));
+  };
+  const theme = () => document.documentElement.getAttribute('data-cb-theme');
+  assert.equal(theme(), 'light');
+  chooseTheme('dark');
+  assert.equal(theme(), 'dark');
+  assert.deepEqual(posts.at(-1), { path: '/api/settings', body: { settings: { uiTheme: 'dark' } } });
+  poll();
+  await settle();
+  assert.equal(theme(), 'dark');
+  state.settings.uiTheme = 'dark';
+  respond('/api/settings', { ok: true, settings: state.settings });
+  await settle();
+  assert.equal(theme(), 'dark');
+  assert.equal(toast.textContent, '已更新高对比配色方案');
+
+  chooseTheme('light');
+  assert.equal(theme(), 'light');
+  respond('/api/settings', { error: '写入失败' }, 500);
+  await settle();
+  assert.equal(theme(), 'dark');
+  assert.equal(getElementById('set-theme').disabled, false);
+  assert.equal(toast.textContent, '保存配色失败：写入失败');
 });
 
 test('Sidecar starts polling with a pending workspace lookup and picks up a late host conversation ID', async () => {

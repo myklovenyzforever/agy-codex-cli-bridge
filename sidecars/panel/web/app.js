@@ -32,7 +32,7 @@ try {
   });
 } catch {}
 
-let activeTab = 'monitor'; // 'monitor' | 'history' | 'quick' | 'settings'
+let activeTab = 'monitor';
 let state = {
   settings: {
     defaultModel: null,
@@ -73,8 +73,8 @@ let detailRequestKey = '';
 let historySearch = '';
 let historyModel = '';
 let historyScope = 'grouped';
-let quickDraft = { cwd: '', prompt: '', filePath: '', startLine: '', endLine: '', mode: 'code' };
 let steerDraft = '';
+let pendingTheme = null;
 let toastTimer = null;
 let lastDynamicSig = '';
 let lastAccessSig = '';
@@ -334,7 +334,7 @@ async function api(path, { method = 'GET', body } = {}) {
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { statusCode: res.status });
   return data;
 }
 
@@ -377,7 +377,7 @@ function parseColorLum(raw) {
 }
 
 function resolveThemeMode() {
-  const pref = state?.settings?.uiTheme || 'auto';
+  const pref = pendingTheme ?? state.settings?.uiTheme ?? 'auto';
   if (pref === 'dark' || pref === 'light') return pref;
   try {
     const scheme = String(document.documentElement.style.getPropertyValue('color-scheme') || '').toLowerCase();
@@ -398,11 +398,6 @@ function applyTheme() {
     document.body.style.background = 'var(--cb-bg)';
     document.body.style.color = 'var(--cb-text)';
   }
-  const btn = document.getElementById('btn-theme-cycle');
-  if (btn) {
-    const pref = state?.settings?.uiTheme || 'auto';
-    btn.textContent = pref === 'dark' ? '配色: 深色' : pref === 'light' ? '配色: 浅色' : '配色: 高对比自动';
-  }
 }
 
 window.addEventListener?.('message', (event) => {
@@ -419,19 +414,22 @@ function mountShell() {
         <svg class="brand-logo" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="OpenAI">
           <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
         </svg>
-        <div>
+        <button type="button" class="conn-bolt-btn" id="btn-test-conn" title="测试 Codex CLI 与 app-server 连接" aria-label="测试连接" aria-busy="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+            <path d="M9.2 1.2L3.3 8.9h4.1l-.6 5.9 5.9-7.7H8.6l.6-5.9z"/>
+          </svg>
+        </button>
+        <div class="brand-text">
           <h1>AGY-Codex-Bridge</h1>
           <div class="sub" id="top-sub">正在连接本地 codex app-server...</div>
         </div>
       </div>
       <div class="row">
         <nav class="tabs" id="tab-nav">
-          <button type="button" class="tab-btn active" data-tab="monitor">实时监控与问答</button>
-          <button type="button" class="tab-btn" data-tab="history">调用记录 (按对话)</button>
-          <button type="button" class="tab-btn" data-tab="quick">快速测试 / 传大文件</button>
-          <button type="button" class="tab-btn" data-tab="settings">模型与设置</button>
+          <button type="button" class="tab-btn active" data-tab="monitor">实时监控</button>
+          <button type="button" class="tab-btn" data-tab="history">调用记录</button>
+          <button type="button" class="tab-btn" data-tab="settings">模型设置</button>
         </nav>
-        <button type="button" class="btn" id="btn-theme-cycle" title="一键切换高对比浅色/深色界面">配色: 高对比自动</button>
         <button type="button" class="btn" id="btn-refresh-top">刷新</button>
       </div>
     </header>
@@ -453,22 +451,7 @@ function mountShell() {
     if (btn) switchTab(btn.getAttribute('data-tab'));
   });
 
-  document.getElementById('btn-theme-cycle')?.addEventListener('click', async () => {
-    const order = ['auto', 'dark', 'light'];
-    const cur = state?.settings?.uiTheme || 'auto';
-    const next = order[(order.indexOf(cur) + 1) % order.length];
-    try {
-      const res = await api('/api/settings', { method: 'POST', body: { settings: { uiTheme: next } } });
-      if (res?.settings) state.settings = res.settings;
-      else state.settings = { ...(state.settings || {}), uiTheme: next };
-      applyTheme();
-      const sel = document.getElementById('set-theme');
-      if (sel) sel.value = next;
-      showToast(next === 'dark' ? '已切换：护眼深色高对比' : next === 'light' ? '已切换：清晰浅色高对比' : '已切换：跟随宿主高对比');
-    } catch (err) {
-      showToast(`切换失败: ${err.message}`);
-    }
-  });
+  document.getElementById('btn-test-conn')?.addEventListener('click', testPanelConnection);
 
   document.getElementById('btn-refresh-top')?.addEventListener('click', async () => {
     showToast('正在刷新模型与官方额度...');
@@ -480,6 +463,56 @@ function mountShell() {
       showToast(`刷新失败: ${err.message}`);
     }
   });
+}
+
+async function testPanelConnection(event) {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  const cid = getCurrentConvId();
+  const request = { method: 'POST', body: { conversationId: cid || undefined } };
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.classList.remove('is-ok', 'is-err');
+  button.classList.add('is-testing');
+  try {
+    let result;
+    try {
+      result = await api('/api/test-connection', request);
+    } catch (err) {
+      const status = err?.statusCode ?? err?.status;
+      if (status !== 404 && (status != null || !/\b404\b/.test(err?.message || ''))) throw err;
+      // A running Sidecar can still have the old route table.
+      const startedAt = Date.now();
+      const refreshed = await api('/api/refresh', request);
+      const apiLatencyMs = Math.max(0, Date.now() - startedAt);
+      const { model, reasoningEffort } = refreshed.effectiveDefaults || {};
+      result = {
+        ...refreshed,
+        message: `连接正常 · ${model || 'auto'} / ${reasoningEffort || 'auto'} · ${apiLatencyMs}ms`,
+      };
+    }
+    if (result.ok !== true) throw new Error(result.error || '连接测试未返回结果。');
+    if (cid === getCurrentConvId()) {
+      if (result.quota !== undefined) state.quota = connectionQuotaForPanel(result.quota);
+      state.diagnostics = { ...state.diagnostics, connected: result.appServerConnected ?? result.diagnostics?.connected ?? true };
+      updateTopSub();
+      renderActiveTab();
+    }
+    await pollState(true);
+    if (cid === getCurrentConvId()) {
+      button.classList.add('is-ok');
+      showToast(`⚡ ${result.message || '连接正常'}`);
+    }
+  } catch (err) {
+    if (cid === getCurrentConvId()) {
+      button.classList.add('is-err');
+      showToast(`⚡ 连接失败：${err.message}`);
+    }
+  } finally {
+    button.classList.remove('is-testing');
+    button.setAttribute('aria-busy', 'false');
+    button.disabled = false;
+  }
 }
 
 function switchTab(tab) {
@@ -658,6 +691,26 @@ function quotaWinLabel(win, short = false, fallback = '主窗口') {
   }
   if (hrs > 0) return short ? `${hrs}h` : `${hrs} 小时窗口`;
   return fallback;
+}
+
+function connectionQuotaForPanel(quota) {
+  const limits = quota?.rateLimits || quota?.rateLimitsByLimitId?.codex;
+  if (!limits) return quota;
+  const formatWindow = (win) => {
+    if (!win) return null;
+    const mins = Number(win.windowDurationMins ?? 0);
+    return {
+      remainingPercent: Math.max(0, 100 - Number(win.usedPercent ?? 0)),
+      windowHours: mins > 0 ? Math.round((mins / 60) * 10) / 10 : null,
+      resetsAt: win.resetsAt || null,
+    };
+  };
+  return {
+    planType: limits.planType || null,
+    primary: formatWindow(limits.primary),
+    secondary: formatWindow(limits.secondary),
+    resetCreditsAvailable: Number(quota.rateLimitResetCredits?.availableCount ?? 0),
+  };
 }
 
 function renderQuotaInlineHtml() {
@@ -1459,104 +1512,9 @@ function renderActiveTab(force = false) {
     return;
   }
 
-  if (activeTab === 'quick') {
-    const control = renderControlBarHtml();
-    if (container.querySelector('#quick-form')) {
-      if (control !== lastControlSig && patchSlotHtml(document.getElementById('quick-control'), control, bindControlBarEvents)) lastControlSig = control;
-      return;
-    }
-    lastControlSig = control;
-    container.innerHTML = `
-      <div style="display:grid;gap:12px;">
-        <div id="quick-control">${control}</div>
-        <section class="card" id="quick-form">
-          <div class="card-head">
-            <span class="card-title">直接向 Codex 发问 / 测试大文件切片</span>
-            <span class="muted">将使用上方选定的模型与思考档位</span>
-          </div>
-          <div class="grid-2">
-            <div>
-              <div class="muted">工作目录 (cwd)</div>
-              <input type="text" id="q-cwd" value="${esc(quickDraft.cwd)}" placeholder="例如: D:\\Projects\\my-app" />
-            </div>
-            <div>
-              <div class="muted">任务模式</div>
-              <select id="q-mode">
-                <option value="code" ${quickDraft.mode === 'code' ? 'selected' : ''}>code (按当前沙盒执行)</option>
-                <option value="ask" ${quickDraft.mode === 'ask' ? 'selected' : ''}>ask (只读分析问答)</option>
-                <option value="review" ${quickDraft.mode === 'review' ? 'selected' : ''}>review (只读代码审查)</option>
-              </select>
-            </div>
-          </div>
-          <div class="grid-2">
-            <div>
-              <div class="muted">附带大文件路径（可选，自动切片避免截断）</div>
-              <input type="text" id="q-file" value="${esc(quickDraft.filePath)}" placeholder="例如: D:\\Projects\\my-app\\src\\main.py" />
-            </div>
-            <div class="row">
-              <div style="flex:1;">
-                <div class="muted">起始行</div>
-                <input type="number" id="q-start" value="${esc(quickDraft.startLine)}" placeholder="1" />
-              </div>
-              <div style="flex:1;">
-                <div class="muted">结束行</div>
-                <input type="number" id="q-end" value="${esc(quickDraft.endLine)}" placeholder="250" />
-              </div>
-            </div>
-          </div>
-          <div>
-            <div class="muted">给 Codex 的指令 (Prompt)</div>
-            <textarea id="q-prompt" placeholder="输入你想让 Codex 分析或编写的任务...">${esc(quickDraft.prompt)}</textarea>
-          </div>
-          <div class="row" style="justify-content:flex-end;">
-            <button type="button" class="btn btn-primary" id="q-submit">发送到 Codex 执行</button>
-          </div>
-        </section>
-      </div>
-    `;
-    bindControlBarEvents();
-    document.getElementById('q-cwd')?.addEventListener('input', (e) => { quickDraft.cwd = e.target.value; });
-    document.getElementById('q-mode')?.addEventListener('change', (e) => { quickDraft.mode = e.target.value; });
-    document.getElementById('q-file')?.addEventListener('input', (e) => { quickDraft.filePath = e.target.value; });
-    document.getElementById('q-start')?.addEventListener('input', (e) => { quickDraft.startLine = e.target.value; });
-    document.getElementById('q-end')?.addEventListener('input', (e) => { quickDraft.endLine = e.target.value; });
-    document.getElementById('q-prompt')?.addEventListener('input', (e) => { quickDraft.prompt = e.target.value; });
-    document.getElementById('q-submit')?.addEventListener('click', async () => {
-      const target = getCurrentConvId();
-      if (!target) return showToast('等待当前对话标识后即可发送');
-      if (!quickDraft.prompt.trim()) return showToast('请输入任务 Prompt');
-      const files = [];
-      if (quickDraft.filePath.trim()) {
-        const f = { path: quickDraft.filePath.trim() };
-        if (quickDraft.startLine) f.startLine = Number(quickDraft.startLine);
-        if (quickDraft.endLine) f.endLine = Number(quickDraft.endLine);
-        files.push(f);
-      }
-      showToast('已提交给 Codex，正在切换到实时监控...');
-      manualSelectedJobId = null;
-      switchTab('monitor');
-      try {
-        await api('/api/run', {
-          method: 'POST',
-          body: {
-            prompt: quickDraft.prompt,
-            cwd: quickDraft.cwd.trim() || undefined,
-            conversationId: target,
-            mode: quickDraft.mode,
-            files,
-            waitSec: 15,
-          },
-        });
-        await pollState(true);
-      } catch (err) {
-        showToast(`启动失败: ${err.message}`);
-      }
-    });
-    return;
-  }
-
   if (activeTab === 'settings') {
     const s = state.settings || {};
+    const selectedTheme = pendingTheme ?? s.uiTheme ?? 'auto';
     const diag = state.diagnostics || {};
     const control = renderControlBarHtml();
     const sig = JSON.stringify({ activeTab, control, s, diag, threads: state.threads, quota: state.quota });
@@ -1591,10 +1549,10 @@ function renderActiveTab(force = false) {
           <div class="grid-2">
             <div>
               <div class="muted">界面高对比配色方案</div>
-              <select id="set-theme">
-                <option value="auto" ${(s.uiTheme || 'auto') === 'auto' ? 'selected' : ''}>高对比自动（跟随宿主深浅）</option>
-                <option value="dark" ${s.uiTheme === 'dark' ? 'selected' : ''}>护眼深色高对比</option>
-                <option value="light" ${s.uiTheme === 'light' ? 'selected' : ''}>清晰浅色高对比</option>
+              <select id="set-theme" ${pendingTheme !== null ? 'disabled' : ''}>
+                <option value="auto" ${selectedTheme === 'auto' ? 'selected' : ''}>高对比自动（跟随宿主深浅）</option>
+                <option value="dark" ${selectedTheme === 'dark' ? 'selected' : ''}>护眼深色高对比</option>
+                <option value="light" ${selectedTheme === 'light' ? 'selected' : ''}>清晰浅色高对比</option>
               </select>
             </div>
             <div>
@@ -1675,9 +1633,28 @@ function renderActiveTab(force = false) {
         });
       }
       document.getElementById('set-theme')?.addEventListener('change', async (e) => {
-        await api('/api/settings', { method: 'POST', body: { settings: { uiTheme: e.target.value } } });
+        if (pendingTheme !== null) return;
+        const select = e.currentTarget;
+        const uiTheme = select.value;
+        pendingTheme = uiTheme;
+        select.disabled = true;
         applyTheme();
-        showToast('已更新高对比配色方案');
+        try {
+          const result = await api('/api/settings', { method: 'POST', body: { settings: { uiTheme } } });
+          currentPoll = null;
+          state.settings = result.settings || { ...state.settings, uiTheme };
+          showToast('已更新高对比配色方案');
+        } catch (err) {
+          showToast(`保存配色失败：${err.message}`);
+        } finally {
+          pendingTheme = null;
+          applyTheme();
+          const current = document.getElementById('set-theme');
+          if (current) {
+            current.disabled = false;
+            current.value = state.settings?.uiTheme || 'auto';
+          }
+        }
         await pollState(true);
       });
       document.getElementById('set-dock')?.addEventListener('change', async (e) => {
