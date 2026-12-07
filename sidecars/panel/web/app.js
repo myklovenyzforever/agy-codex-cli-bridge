@@ -85,6 +85,7 @@ const threadPending = new Set();
 const replyViewPrefs = new Map();
 const timeoutDrafts = new Map();
 let pendingTheme = null;
+let savingCapsuleSettings = false;
 let toastTimer = null;
 let lastDynamicSig = '';
 let lastAccessSig = '';
@@ -113,7 +114,7 @@ let activeSelectEl = null;
 let selectGraceUntil = 0;
 
 rootEl.addEventListener?.('toggle', (e) => {
-  updateScrollBottomButton();
+  updateScrollButtons();
   const det = e.target;
   if (det?.tagName !== 'DETAILS') return;
   const key = det.getAttribute('data-detail-key');
@@ -172,6 +173,10 @@ function isNearBottom(el, threshold = 36) {
   return (el?.scrollHeight ?? 0) - (el?.scrollTop ?? 0) - (el?.clientHeight ?? 0) <= threshold;
 }
 
+function isNearTop(el, threshold = 36) {
+  return (el?.scrollTop ?? 0) <= threshold;
+}
+
 function primaryScrollBoxes() {
   const boxes = Array.from(document.querySelectorAll?.('[data-scroll-key^="reply-pre:"]') || []);
   if (activeTab === 'history' && !manualSelectedJobId) {
@@ -181,11 +186,14 @@ function primaryScrollBoxes() {
   return boxes.filter((box) => box.clientHeight > 0);
 }
 
-function updateScrollBottomButton() {
-  const button = document.getElementById('btn-scroll-bottom');
-  if (!button) return;
-  button.hidden = isNearBottom(pageScroller(), 64) &&
-    primaryScrollBoxes().every((box) => isNearBottom(box, 48));
+function updateScrollButtons() {
+  const topButton = document.getElementById('btn-scroll-top');
+  const bottomButton = document.getElementById('btn-scroll-bottom');
+  if (!topButton && !bottomButton) return;
+  const scroller = pageScroller();
+  const boxes = primaryScrollBoxes();
+  if (topButton) topButton.hidden = isNearTop(scroller, 64) && boxes.every((box) => isNearTop(box, 48));
+  if (bottomButton) bottomButton.hidden = isNearBottom(scroller, 64) && boxes.every((box) => isNearBottom(box, 48));
 }
 
 function setScrollTop(el, top) {
@@ -227,7 +235,7 @@ function handleScroll(event) {
   if (target && target.scrollTop !== lastScrollTops.get(target)) {
     recordManualScroll(target, scroller);
   }
-  updateScrollBottomButton();
+  updateScrollButtons();
 }
 
 function scrollToBottom() {
@@ -238,7 +246,18 @@ function scrollToBottom() {
     setScrollTop(box, box.scrollHeight);
     rememberBoxScroll(box, true);
   }
-  updateScrollBottomButton();
+  updateScrollButtons();
+}
+
+function scrollToTop() {
+  followBottom = false;
+  const scroller = pageScroller();
+  if (scroller) setScrollTop(scroller, 0);
+  for (const box of primaryScrollBoxes()) {
+    setScrollTop(box, 0);
+    rememberBoxScroll(box, false, true);
+  }
+  updateScrollButtons();
 }
 
 function keyedScrollBoxes(slotEl) {
@@ -254,11 +273,12 @@ function patchSlotHtml(slotEl, html, onBound) {
   const pageScrollTop = scroller?.scrollTop;
   // A poll can finish after a manual scroll but before its native event is delivered.
   if (hasPendingScroll(scroller)) recordManualScroll(scroller, scroller);
+  // Small overflows can be within the bottom threshold even at an offset of zero.
   const shouldStickPageBottom = followBottom ||
-    (scroller && scroller.scrollHeight > scroller.clientHeight + 20 && isNearBottom(scroller));
+    (pageScrollTop > 0 && scroller.scrollHeight > scroller.clientHeight + 20 && isNearBottom(scroller));
 
   for (const box of keyedScrollBoxes(slotEl)) {
-    const pinnedBottom = box.scrollHeight > box.clientHeight + 10 && isNearBottom(box, 24);
+    const pinnedBottom = box.scrollTop > 0 && box.scrollHeight > box.clientHeight + 10 && isNearBottom(box, 24);
     rememberBoxScroll(box, pinnedBottom, hasPendingScroll(box));
   }
 
@@ -297,7 +317,7 @@ function patchSlotHtml(slotEl, html, onBound) {
     }
   }
   if (scroller) setScrollTop(scroller, shouldStickPageBottom ? scroller.scrollHeight : pageScrollTop);
-  updateScrollBottomButton();
+  updateScrollButtons();
   return true;
 }
 
@@ -644,6 +664,7 @@ function mountShell() {
           <button type="button" class="tab-btn" id="tab-history" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">调用记录</button>
           <button type="button" class="tab-btn" id="tab-settings" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">模型设置</button>
         </nav>
+        <button type="button" class="btn" id="btn-toggle-capsule">隐藏胶囊</button>
         <button type="button" class="btn" id="btn-refresh-top">刷新</button>
       </div>
     </header>
@@ -651,17 +672,22 @@ function mountShell() {
     <section class="access-banner" id="access-banner"></section>
     <div id="confirm-slot"></div>
     <main id="tab-content" role="tabpanel" aria-labelledby="tab-monitor"></main>
-    <button type="button" class="scroll-bottom-fab" id="btn-scroll-bottom" hidden aria-label="一键下滑到底" title="一键下滑到最底部查看最新进度与回复">↓ 一键到底</button>
+    <div class="scroll-fab-group">
+      <button type="button" class="scroll-fab" id="btn-scroll-top" hidden aria-label="一键回到顶部" title="一键回到顶部">↑ 一键到顶</button>
+      <button type="button" class="scroll-fab" id="btn-scroll-bottom" hidden aria-label="一键下滑到底" title="一键下滑到最底部查看最新进度与回复">↓ 一键到底</button>
+    </div>
     <div class="toast" id="toast-box" hidden role="status" aria-live="polite"></div>
   `;
 
   updateAccessBanner();
   updateHealthBanner();
+  updateCapsuleToggleButton();
+  document.getElementById('btn-scroll-top')?.addEventListener?.('click', scrollToTop);
   document.getElementById('btn-scroll-bottom')?.addEventListener?.('click', scrollToBottom);
   window.addEventListener?.('scroll', handleScroll, { passive: true });
-  window.addEventListener?.('resize', updateScrollBottomButton, { passive: true });
+  window.addEventListener?.('resize', updateScrollButtons, { passive: true });
   rootEl.addEventListener?.('scroll', handleScroll, { capture: true, passive: true });
-  updateScrollBottomButton();
+  updateScrollButtons();
 
   document.getElementById('tab-nav')?.addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-tab]');
@@ -696,7 +722,61 @@ function mountShell() {
 
   document.getElementById('btn-test-conn')?.addEventListener('click', testPanelConnection);
 
+  document.getElementById('btn-toggle-capsule')?.addEventListener('click', toggleCapsule);
   document.getElementById('btn-refresh-top')?.addEventListener('click', refreshPanelQuota);
+}
+
+function isCapsuleVisible(settings) {
+  return settings?.enableWindowOverlay !== false && settings?.capsuleDockMode !== 'sidebar';
+}
+
+function selectedCapsuleDockMode(settings) {
+  if (!isCapsuleVisible(settings)) return 'sidebar';
+  return settings?.capsuleDockMode === 'composer' ? 'composer' : 'dual';
+}
+
+function updateCapsuleToggleButton() {
+  const button = document.getElementById('btn-toggle-capsule');
+  if (!button) return;
+  const hidden = !isCapsuleVisible(state.settings);
+  const label = hidden ? '显示胶囊' : '隐藏胶囊';
+  if (button.textContent !== label) button.textContent = label;
+  button.setAttribute('aria-pressed', String(hidden));
+  button.setAttribute('title', hidden ? '悬浮胶囊当前已隐藏，点击一键恢复显示' : '一键隐藏主窗口悬浮胶囊');
+  toggleClass(button, 'is-capsule-hidden', hidden);
+  button.disabled = savingCapsuleSettings;
+}
+
+function toggleCapsule() {
+  const enableWindowOverlay = !isCapsuleVisible(state.settings);
+  const settings = { enableWindowOverlay };
+  if (enableWindowOverlay && state.settings?.capsuleDockMode === 'sidebar') settings.capsuleDockMode = 'dual';
+  return saveCapsuleSettings(settings, enableWindowOverlay ? '已显示悬浮胶囊' : '已隐藏悬浮胶囊');
+}
+
+async function saveCapsuleSettings(settings, message) {
+  if (savingCapsuleSettings) return;
+  savingCapsuleSettings = true;
+  updateCapsuleToggleButton();
+  const select = document.getElementById('set-dock');
+  if (select) select.disabled = true;
+  try {
+    const result = await api('/api/settings', { method: 'POST', body: { settings } });
+    currentPoll = null;
+    state.settings = result?.settings || { ...state.settings, ...settings };
+    renderActiveTab();
+    showToast(message);
+  } catch (err) {
+    showToast(`保存悬浮胶囊设置失败：${err.message}`);
+  } finally {
+    savingCapsuleSettings = false;
+    updateCapsuleToggleButton();
+    const current = document.getElementById('set-dock');
+    if (current) {
+      current.value = selectedCapsuleDockMode(state.settings);
+      current.disabled = false;
+    }
+  }
 }
 
 async function testPanelConnection(event) {
@@ -776,7 +856,7 @@ function switchTab(tab) {
   panel?.setAttribute?.('aria-labelledby', `tab-${tab}`);
   lastDynamicSig = '';
   renderActiveTab(true);
-  updateScrollBottomButton();
+  updateScrollButtons();
   if (refreshHistory) void pollState(true);
 }
 
@@ -1757,6 +1837,9 @@ function renderJobInspectorHtml(job, emptyMessage) {
         </div>
         ${renderReplyViewHtml(job, replyText)}
       </div>
+      <div class="inspector-foot">
+        <button type="button" class="btn" id="btn-inspector-top" title="一键回到当前任务卡片与面板顶部">↑ 到顶部</button>
+      </div>
     </section>
   `;
 }
@@ -1820,6 +1903,7 @@ function bindControlBarEvents() {
 
 function bindInspectorEvents(job) {
   document.getElementById('btn-inspector-bottom')?.addEventListener?.('click', scrollToBottom);
+  document.getElementById('btn-inspector-top')?.addEventListener?.('click', scrollToTop);
   document.getElementById('btn-copy-prompt')?.addEventListener('click', () => {
     void copyText(job?.prompt || job?.promptPreview || '');
   });
@@ -2226,6 +2310,7 @@ function renderActiveTab(force = false) {
   if (activeTab === 'settings') {
     const s = state.settings || {};
     const selectedTheme = pendingTheme ?? s.uiTheme ?? 'auto';
+    const selectedDock = selectedCapsuleDockMode(s);
     const diag = state.diagnostics || {};
     const control = renderControlBarHtml();
     const sig = JSON.stringify({ activeTab, control, s, diag, health: state.health, threads: state.threads, quota: state.quota });
@@ -2268,10 +2353,10 @@ function renderActiveTab(force = false) {
             </div>
             <div>
               <div class="muted">悬浮胶囊停靠位置</div>
-              <select id="set-dock">
-                <option value="dual" ${s.capsuleDockMode === 'dual' ? 'selected' : ''}>双栖：主窗口顶栏胶囊 + 右侧辅助栏</option>
-                <option value="composer" ${s.capsuleDockMode === 'composer' ? 'selected' : ''}>输入栏：聊天输入框底部 + 右侧辅助栏</option>
-                <option value="sidebar" ${s.capsuleDockMode === 'sidebar' ? 'selected' : ''}>仅右侧辅助栏（隐藏悬浮胶囊）</option>
+              <select id="set-dock" ${savingCapsuleSettings ? 'disabled' : ''}>
+                <option value="dual" ${selectedDock === 'dual' ? 'selected' : ''}>双栖：主窗口顶栏胶囊 + 右侧辅助栏</option>
+                <option value="composer" ${selectedDock === 'composer' ? 'selected' : ''}>输入栏：聊天输入框底部 + 右侧辅助栏</option>
+                <option value="sidebar" ${selectedDock === 'sidebar' ? 'selected' : ''}>仅右侧辅助栏（隐藏悬浮胶囊）</option>
               </select>
             </div>
             <div>
@@ -2375,10 +2460,9 @@ function renderActiveTab(force = false) {
         }
         await pollState(true);
       });
-      document.getElementById('set-dock')?.addEventListener('change', async (e) => {
-        await api('/api/settings', { method: 'POST', body: { settings: { capsuleDockMode: e.target.value, enableWindowOverlay: e.target.value !== 'sidebar' } } });
-        showToast('已更新悬浮胶囊停靠位置');
-        await pollState(true);
+      document.getElementById('set-dock')?.addEventListener('change', (e) => {
+        const capsuleDockMode = e.currentTarget.value;
+        void saveCapsuleSettings({ capsuleDockMode, enableWindowOverlay: capsuleDockMode !== 'sidebar' }, '已更新悬浮胶囊停靠位置');
       });
       document.getElementById('set-autosync')?.addEventListener('change', async (e) => {
         await api('/api/settings', { method: 'POST', body: { settings: { syncToConfigToml: Boolean(e.target.checked) } } });
@@ -2508,6 +2592,7 @@ async function pollState(forceRender = false) {
     state = next;
     stateReceivedAt = Date.now();
     pollFailureCount = 0;
+    updateCapsuleToggleButton();
     applyTheme();
     updateAccessBanner();
     updateHealthBanner();

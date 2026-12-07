@@ -186,6 +186,8 @@ code {
 }
 .inspector-head-main .row { column-gap: 6px; overflow-wrap: anywhere; }
 .inspector-head-main .btn { padding-inline: 8px; white-space: nowrap; }
+.inspector-foot { display: flex; justify-content: flex-end; }
+.inspector-foot .btn { padding: 4px 8px; }
 .inspector-speed {
   display: grid; align-content: center; gap: 4px;
   width: clamp(126px, 35%, 164px); margin-left: auto; flex-shrink: 0;
@@ -248,6 +250,9 @@ textarea { min-height: 92px; resize: vertical; }
   font-size: 12.5px; font-weight: 650; cursor: pointer;
 }
 .btn:hover { background: var(--cb-chip-hover); border-color: var(--cb-accent); }
+.btn.is-capsule-hidden, .btn.is-capsule-hidden:hover {
+  border-color: var(--cb-accent); background: var(--cb-accent-soft); color: var(--cb-accent-soft-fg);
+}
 .btn-primary {
   background: var(--cb-accent);
   color: var(--cb-accent-fg);
@@ -424,17 +429,20 @@ textarea { min-height: 92px; resize: vertical; }
 .conv-group-body { padding: 7px; border-top: 1px solid var(--cb-border-soft); }
 button.list-item { min-width: 0; text-align: start; color: var(--cb-text); font: inherit; }
 
-.scroll-bottom-fab {
+.scroll-fab-group {
   position: fixed; right: 16px; bottom: 16px; z-index: 950;
+  display: flex; align-items: center; gap: 8px;
+}
+.scroll-fab {
   border: 1px solid var(--cb-accent-hover); border-radius: 999px; padding: 7px 14px;
   background: var(--cb-accent); color: var(--cb-accent-fg);
   background-color: color-mix(in srgb, var(--cb-accent) 90%, black);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); cursor: pointer;
   font-family: inherit; font-size: 12.5px; font-weight: 700; line-height: 1.4; white-space: nowrap;
 }
-.scroll-bottom-fab:hover { background: var(--cb-accent-hover); }
-.scroll-bottom-fab:focus-visible { outline: 2px solid var(--cb-text); outline-offset: 2px; }
-.scroll-bottom-fab[hidden] { display: none !important; }
+.scroll-fab:hover { background: var(--cb-accent-hover); }
+.scroll-fab:focus-visible { outline: 2px solid var(--cb-text); outline-offset: 2px; }
+.scroll-fab[hidden] { display: none !important; }
 
 .toast {
   position: fixed; right: 16px; bottom: 58px; padding: 9px 15px; border-radius: 10px;

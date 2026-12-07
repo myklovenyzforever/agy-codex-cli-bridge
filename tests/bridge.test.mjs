@@ -1538,6 +1538,73 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
   });
 });
 
+test('Global settings writes request immediate CDP sync even during a running sync', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const syncedSettings = [];
+    const server = new HttpBridgeServer({ hub, onSettingsUpdated(settings) {
+      syncedSettings.push(settings);
+      return injector.syncNow({ rerunIfBusy: true });
+    } });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
+    const mountOverlay = () => {
+      window.__AGYCodexBridgeOverlay = {
+        version: 'test',
+        updateState(snapshot) { snapshots.push(snapshot.settings); },
+        dispose() { delete window.__AGYCodexBridgeOverlay; },
+      };
+    };
+    const window = {};
+    const snapshots = [];
+    mountOverlay();
+    const document = { hasFocus: () => true, visibilityState: 'visible' };
+    let entered, release;
+    const started = new Promise((resolve) => { entered = resolve; });
+    const gate = new Promise((resolve) => { release = resolve; });
+    let pauseUpdate = true;
+    injector._sessions.set('one', {
+      wsUrl: 'one', close() {},
+      async evaluate(expr) {
+        if (pauseUpdate && expr.includes('updateState?.')) {
+          pauseUpdate = false;
+          entered();
+          await gate;
+        }
+        return { result: { value: runInNewContext(expr, { window, document, mountOverlay }) } };
+      },
+    });
+    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'one', url: 'https://localhost/c/convA' }]);
+    t.mock.method(injector, '_loadOverlaySource', () => ({ version: 'test', code: 'mountOverlay();' }));
+    const save = (settings) => server.dispatchApi('POST', '/api/settings', {}, { settings });
+    try {
+      hub.store.updateSettings({ capsuleDockMode: 'composer' });
+      const syncing = injector.syncNow();
+      await started;
+      await server.dispatchApi('POST', '/api/settings', {}, { conversationId: 'convA', conversationState: {} });
+      assert.equal(syncedSettings.length, 0);
+      const hidden = await save({ enableWindowOverlay: false });
+      assert.deepEqual(syncedSettings, [hidden.settings]);
+      assert.equal(hidden.settings.capsuleDockMode, 'composer');
+      assert.equal(new BridgeStore(dir).getSettings().enableWindowOverlay, false);
+      release();
+      await syncing;
+      assert.equal(window.__AGYCodexBridgeOverlay, undefined);
+
+      const shown = await save({ enableWindowOverlay: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(syncedSettings, [hidden.settings, shown.settings]);
+      assert.ok(window.__AGYCodexBridgeOverlay);
+      assert.equal(snapshots.at(-1).enableWindowOverlay, true);
+      assert.equal(snapshots.at(-1).capsuleDockMode, 'composer');
+    } finally {
+      release();
+      await injector.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
 // Create fresh nodes when the panel replaces a slot, with the controls used by its event handlers.
 function createMarkupFixture(onWrite = () => {}) {
   const nodes = new Map();
@@ -1891,6 +1958,83 @@ test('composer, pane with and without usage-monitor, and fixed fallback stay sta
   stable(body, [...body.children]);
   overlay.dispose();
   assert.equal(own.parentElement, null);
+});
+
+test('Capsule hide unmounts immediately, saves its dock preference, and rolls back on failure', async () => {
+  for (const mode of ['dual', 'composer']) {
+    const { byId, load, tick, composer, context } = createCapsuleWindow();
+    const capsuleId = 'agy-codex-bridge-capsule';
+    const slotId = 'agy-bridge-topbar-slot';
+    let now = 1_800_000_000_000;
+    context.Date = class extends Date { static now() { return now; } };
+    context.window.__AGYCodexBridgeConfig = { port: 1234 };
+    const requests = [];
+    let respond;
+    context.fetch = (url, { method, body }) => {
+      requests.push({ path: new URL(url).pathname, method, body: JSON.parse(body) });
+      return new Promise((resolve) => { respond = resolve; });
+    };
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const overlay = load();
+    const visible = { ...overlay.getState(), settings: { capsuleDockMode: mode, enableWindowOverlay: true } };
+    try {
+      overlay.updateState(visible);
+      const capsule = byId(capsuleId);
+      const parent = mode === 'composer' ? composer : byId(slotId);
+      assert.ok(parent);
+      assert.equal(capsule.parentElement, parent);
+      const button = () => capsule.shadowRoot.getElementById('cap-hide');
+      const hide = (control = button()) => {
+        const ev = new Event('click');
+        let stopped = false;
+        ev.stopPropagation = () => { stopped = true; };
+        control.dispatchEvent(ev);
+        assert.ok(stopped);
+      };
+      assert.equal(button().getAttribute('aria-label'), '隐藏悬浮胶囊');
+      assert.equal(button().getAttribute('title'), '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）');
+      const control = button();
+      hide(control);
+      assert.equal(byId(capsuleId), null);
+      assert.equal(byId(slotId), null);
+      hide(control);
+      overlay.updateState(structuredClone(visible));
+      tick(1500);
+      assert.equal(byId(capsuleId), null);
+      const hideRequest = { path: '/api/settings', method: 'POST', body: { settings: { enableWindowOverlay: false } } };
+      assert.deepEqual(requests, [hideRequest]);
+
+      respond(Response.json({ error: '写入失败' }, { status: 500 }));
+      await settle();
+      assert.equal(byId(capsuleId), capsule);
+      assert.equal(capsule.parentElement, mode === 'composer' ? composer : byId(slotId));
+      assert.equal(overlay.getState().settings.enableWindowOverlay, true);
+      assert.match(button().getAttribute('title'), /隐藏悬浮胶囊失败：写入失败/);
+      assert.match(capsule.shadowRoot.getElementById('cap-btn').getAttribute('title'), /隐藏悬浮胶囊失败：写入失败/);
+      now += 4001;
+      tick(1500);
+      assert.doesNotMatch(button().getAttribute('title'), /写入失败/);
+
+      hide();
+      assert.deepEqual(requests, [hideRequest, hideRequest]);
+      respond(Response.json(mode === 'dual' ? { settings: { capsuleDockMode: mode, enableWindowOverlay: false } } : {}));
+      await settle();
+      assert.equal(overlay.getState().settings.enableWindowOverlay, false);
+      assert.equal(overlay.getState().settings.capsuleDockMode, mode);
+      tick(1500);
+      assert.equal(byId(capsuleId), null);
+      overlay.updateState({ ...visible, settings: { ...visible.settings, enableWindowOverlay: false } });
+      assert.equal(byId(capsuleId), null);
+      overlay.updateState(visible);
+      assert.equal(byId(capsuleId), capsule);
+      assert.equal(capsule.parentElement, mode === 'composer' ? composer : byId(slotId));
+      overlay.updateState({ ...visible, settings: { ...visible.settings, capsuleDockMode: 'sidebar' } });
+      assert.equal(byId(capsuleId), null);
+      assert.equal(byId(slotId), null);
+    } finally {
+      overlay.dispose();
+    }
+  }
 });
 
 function assertInlineBlossom(html, className) {
@@ -2368,7 +2512,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.deepEqual(Array.from(header.matchAll(/<button[^>]*data-tab="([^"]+)"[^>]*>([^<]+)<\/button>/g), (m) => m.slice(1)), [
     ['monitor', '实时监控'], ['history', '调用记录'], ['settings', '模型设置'],
   ]);
-  assert.match(header, /<\/nav>\s*<button[^>]*id="btn-refresh-top">刷新<\/button>/);
+  assert.match(header, /<\/nav>\s*<button[^>]*id="btn-toggle-capsule">隐藏胶囊<\/button>\s*<button[^>]*id="btn-refresh-top">刷新<\/button>/);
   assert.doesNotMatch(header, /btn-theme-cycle|data-tab="quick"/);
   assertInlineBlossom(header, 'brand-logo');
   assert.match(header, /<svg[^>]*class="brand-logo"[\s\S]*?<\/svg>\s*<button[^>]*id="btn-test-conn"[\s\S]*?<\/button>\s*<div class="brand-text">/);
@@ -2461,6 +2605,82 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.equal(theme(), 'dark');
   assert.equal(getElementById('set-theme').disabled, false);
   assert.equal(toast.textContent, '保存配色失败：写入失败');
+});
+
+test('Sidecar toggles capsule visibility and keeps the dock selector in sync across tabs and polls', async (t) => {
+  await withTempDir(async (dir) => {
+    const cid = 'capsule-panel';
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    hub.store.updateSettings({ capsuleDockMode: 'composer' });
+    const { node, requests, flush, poll, showTab } = mountSidecarFixture(hub, cid);
+    const toggle = node('btn-toggle-capsule');
+    const clickToggle = () => toggle.dispatchEvent(new Event('click'));
+    const assertToggle = (hidden) => {
+      assert.equal(toggle.textContent, hidden ? '显示胶囊' : '隐藏胶囊');
+      assert.equal(toggle.getAttribute('aria-pressed'), String(hidden));
+      assert.equal(toggle.classList.contains('is-capsule-hidden'), hidden);
+      assert.equal(toggle.getAttribute('title'), hidden ? '悬浮胶囊当前已隐藏，点击一键恢复显示' : '一键隐藏主窗口悬浮胶囊');
+      assert.equal(toggle.disabled, false);
+    };
+    const assertDock = (mode) => {
+      const dock = node('tab-content').innerHTML.match(/<select id="set-dock"[^>]*>([\s\S]*?)<\/select>/)?.[1];
+      assert.ok(dock);
+      assert.deepEqual(Array.from(dock.matchAll(/<option value="(\w+)" selected>/g), (m) => m[1]), [mode]);
+      assert.equal(node('set-dock').disabled, false);
+    };
+    const chooseDock = async (mode) => {
+      const select = node('set-dock');
+      select.value = mode;
+      select.dispatchEvent(new Event('change'));
+      assert.equal(toggle.disabled, true);
+      await flush();
+      assert.equal(node('set-dock').value, mode);
+      assertDock(mode);
+    };
+    try {
+      await flush();
+      assertToggle(false);
+      clickToggle();
+      clickToggle();
+      assert.equal(toggle.disabled, true);
+      await flush();
+      assert.deepEqual(requests, [{ path: '/api/settings', body: { settings: { enableWindowOverlay: false } } }]);
+      assertToggle(true);
+      assert.equal(node('toast-box').textContent, '已隐藏悬浮胶囊');
+      assert.equal(hub.store.getSettings().capsuleDockMode, 'composer');
+
+      await showTab('settings');
+      assertDock('sidebar');
+      clickToggle();
+      await flush();
+      assert.deepEqual(requests.at(-1).body.settings, { enableWindowOverlay: true });
+      assertToggle(false);
+      assertDock('composer');
+      assert.equal(node('toast-box').textContent, '已显示悬浮胶囊');
+
+      await chooseDock('sidebar');
+      assertToggle(true);
+      clickToggle();
+      await flush();
+      assert.deepEqual(requests.at(-1).body.settings, { enableWindowOverlay: true, capsuleDockMode: 'dual' });
+      assertToggle(false);
+      assertDock('dual');
+
+      hub.store.updateSettings({ enableWindowOverlay: false });
+      await poll();
+      assertToggle(true);
+      assertDock('sidebar');
+      for (const mode of ['composer', 'dual']) {
+        await chooseDock('sidebar');
+        await chooseDock(mode);
+        assert.deepEqual(requests.at(-1).body.settings, { capsuleDockMode: mode, enableWindowOverlay: true });
+        assertToggle(false);
+      }
+    } finally {
+      await hub.shutdown();
+    }
+  });
 });
 
 test('Sidecar quota buttons share a refresh across polls, show the result immediately and recover from errors', async () => {
@@ -3060,7 +3280,7 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
   assert.doesNotMatch(inspector(), /class="inspector-speed/);
 });
 
-test('Sidecar bottom buttons follow growing polls and preserve manual reading positions', async () => {
+test('Sidecar scroll buttons jump in both directions and preserve reading positions across polls', async () => {
   function scrollBox(key, scrollHeight, clientHeight) {
     let top = 0;
     return {
@@ -3072,7 +3292,8 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
   }
 
   const page = scrollBox(null, 300, 300);
-  const fab = new EventTarget();
+  const topFab = new EventTarget();
+  const bottomFab = new EventTarget();
   const captured = new Map();
   const root = {
     addEventListener(type, handler, options) {
@@ -3081,14 +3302,15 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
   };
   const job = { jobId: 'job-live', conversationId: 'conv-live', status: 'running', updatedAt: 0, liveText: 'x'.repeat(100) };
   let pageHeight = page.clientHeight;
-  let reply, inspectorButton, poll;
+  let reply, inspectorTop, inspectorBottom, poll;
   const inspector = {
     querySelector: () => null,
     querySelectorAll: (selector) => selector === '[data-scroll-key]' && reply ? [reply] : [],
     set innerHTML(html) {
       const match = html.match(/data-scroll-key="(reply-pre:[^"]+)">([^<]*)<\/div>/);
       reply = match ? scrollBox(match[1], match[2].length, 100) : null;
-      inspectorButton = html.includes('id="btn-inspector-bottom"') ? new EventTarget() : null;
+      inspectorTop = /Codex 最终回复[\s\S]*<div class="inspector-foot">\s*<button[^>]+id="btn-inspector-top"[^>]*>↑ 到顶部<\/button>/.test(html) ? new EventTarget() : null;
+      inspectorBottom = html.includes('id="btn-inspector-bottom"') ? new EventTarget() : null;
       page.scrollHeight = pageHeight;
     },
   };
@@ -3096,7 +3318,8 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
     scrollingElement: page, documentElement: { setAttribute() {} },
     getElementById: (id) => ({
       app: root, 'tab-content': { getAttribute: () => 'monitor' }, 'mon-inspector-slot': inspector,
-      'btn-scroll-bottom': fab, 'btn-inspector-bottom': inspectorButton,
+      'btn-scroll-top': topFab, 'btn-scroll-bottom': bottomFab,
+      'btn-inspector-top': inspectorTop, 'btn-inspector-bottom': inspectorBottom,
     })[id],
     querySelectorAll: (selector) => selector === '[data-scroll-key^="reply-pre:"]' && reply ? [reply] : [],
   };
@@ -3126,35 +3349,38 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
   const assertFollowing = () => {
     assert.equal(page.scrollTop, page.scrollHeight - page.clientHeight);
     assert.equal(reply.scrollTop, reply.scrollHeight - reply.clientHeight);
-    assert.equal(fab.hidden, true);
+    assert.equal(topFab.hidden, false);
+    assert.equal(bottomFab.hidden, true);
   };
   await settle();
-  assert.match(root.innerHTML, /<button[^>]+id="btn-scroll-bottom"[^>]+hidden[^>]+aria-label="一键下滑到底"/);
-  assert.equal(fab.hidden, true);
+  assert.match(root.innerHTML, /<div class="scroll-fab-group">\s*<button[^>]+id="btn-scroll-top"[^>]+hidden[^>]+aria-label="一键回到顶部"[^>]*>↑ 一键到顶<\/button>\s*<button[^>]+id="btn-scroll-bottom"[^>]+hidden[^>]+aria-label="一键下滑到底"/);
+  assert.equal(topFab.hidden, true);
+  assert.equal(bottomFab.hidden, true);
 
   page.scrollHeight += 64;
   window.dispatchEvent(new Event('resize'));
-  assert.equal(fab.hidden, true);
+  assert.equal(bottomFab.hidden, true);
   page.scrollHeight++;
   window.dispatchEvent(new Event('resize'));
-  assert.equal(fab.hidden, false);
+  assert.equal(bottomFab.hidden, false);
   page.scrollHeight = page.clientHeight;
   reply.scrollHeight += 48;
   captured.get('toggle')({ target: {} });
-  assert.equal(fab.hidden, true);
+  assert.equal(bottomFab.hidden, true);
   reply.scrollHeight++;
   captured.get('toggle')({ target: {} });
-  assert.equal(fab.hidden, false);
+  assert.equal(bottomFab.hidden, false);
   reply.clientHeight = 0;
   window.dispatchEvent(new Event('resize'));
-  assert.equal(fab.hidden, true);
+  assert.equal(bottomFab.hidden, true);
   reply.clientHeight = 100;
 
   await grow();
   assert.equal(page.scrollTop, 0);
   assert.equal(reply.scrollTop, 0);
-  assert.equal(fab.hidden, false);
-  fab.dispatchEvent(new Event('click'));
+  assert.equal(topFab.hidden, true);
+  assert.equal(bottomFab.hidden, false);
+  bottomFab.dispatchEvent(new Event('click'));
   assertFollowing();
   // Layout may grow before the browser delivers the scroll events queued by the click.
   page.scrollHeight += 90;
@@ -3166,7 +3392,7 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
   reply.scrollTop = 35;
   reply.scrollLeft = 9;
   captured.get('scroll')({ target: reply });
-  assert.equal(fab.hidden, false);
+  assert.equal(bottomFab.hidden, false);
   await grow();
   assert.equal(reply.scrollTop, 35);
   assert.equal(reply.scrollLeft, 9);
@@ -3177,9 +3403,10 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
   await grow();
   assert.equal(page.scrollTop, 73);
   assert.equal(reply.scrollTop, 35);
-  assert.equal(fab.hidden, false);
+  assert.equal(topFab.hidden, false);
+  assert.equal(bottomFab.hidden, false);
 
-  inspectorButton.dispatchEvent(new Event('click'));
+  inspectorBottom.dispatchEvent(new Event('click'));
   assertFollowing();
   await grow();
   assertFollowing();
@@ -3191,12 +3418,49 @@ test('Sidecar bottom buttons follow growing polls and preserve manual reading po
   assert.equal(page.scrollTop, 73);
   assert.equal(reply.scrollTop, 41);
   window.dispatchEvent(new Event('scroll'));
-  assert.equal(fab.hidden, false);
+  assert.equal(bottomFab.hidden, false);
   page.scrollTop = page.scrollHeight - page.clientHeight - 36;
   window.dispatchEvent(new Event('scroll'));
   page.scrollHeight += 90;
   await grow();
   assertFollowing();
+
+  const assertAtTop = () => {
+    assert.equal(page.scrollTop, 0);
+    assert.equal(reply.scrollTop, 0);
+    assert.equal(topFab.hidden, true);
+    assert.equal(bottomFab.hidden, false);
+  };
+  inspectorTop.dispatchEvent(new Event('click'));
+  assertAtTop();
+  page.scrollHeight += 90;
+  await grow();
+  assertAtTop();
+  window.dispatchEvent(new Event('scroll'));
+  captured.get('scroll')({ target: reply });
+  await grow();
+  assertAtTop();
+
+  page.scrollTop = 64;
+  reply.scrollTop = 48;
+  window.dispatchEvent(new Event('scroll'));
+  assert.equal(topFab.hidden, true);
+  reply.scrollTop++;
+  captured.get('scroll')({ target: reply });
+  assert.equal(topFab.hidden, false);
+  reply.scrollTop = 0;
+  page.scrollTop++;
+  window.dispatchEvent(new Event('scroll'));
+  assert.equal(topFab.hidden, false);
+  topFab.dispatchEvent(new Event('click'));
+  assertAtTop();
+
+  page.scrollHeight = page.clientHeight + 30;
+  reply.scrollHeight = reply.clientHeight + 20;
+  inspectorBottom.dispatchEvent(new Event('click'));
+  inspectorTop.dispatchEvent(new Event('click'));
+  await grow();
+  assertAtTop();
 });
 
 test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to-end', async () => {

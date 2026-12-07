@@ -82,12 +82,20 @@ const hub = new CodexBridgeHub({ dataDir: DATA_DIR });
 let sawClientRegistration = false;
 const bootTime = Date.now();
 
+// Keep CDP detached from temporary data directories and honor explicit opt-out.
+const tmpRoot = resolve(tmpdir()).toLowerCase();
+const isTempDataDir = paths.dataDir.toLowerCase().startsWith(tmpRoot);
+const disableCdp = process.env.AGY_CODEX_DISABLE_CDP === '1' || isTempDataDir;
+
 const httpBridge = new HttpBridgeServer({
   hub,
   onClientHeartbeat: (info) => {
     if (info?.pid) {
       sawClientRegistration = true;
     }
+  },
+  onSettingsUpdated: () => {
+    if (!disableCdp) return cdpInjector.syncNow({ rerunIfBusy: true });
   },
 });
 
@@ -139,10 +147,6 @@ writeJsonAtomicSync(paths.leaseFile, {
 // Warm models/quota asynchronously in background
 void hub.warmMetadata({ force: true });
 
-// Never attach CDP capsule injection from test/temp sandboxes or when explicitly disabled
-const tmpRoot = resolve(tmpdir()).toLowerCase();
-const isTempDataDir = paths.dataDir.toLowerCase().startsWith(tmpRoot);
-const disableCdp = process.env.AGY_CODEX_DISABLE_CDP === '1' || isTempDataDir;
 if (!disableCdp) {
   cdpInjector.start();
 }

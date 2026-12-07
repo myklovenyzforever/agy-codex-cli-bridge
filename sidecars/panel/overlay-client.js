@@ -63,6 +63,9 @@
   let liveTickTimer = null;
   let lastRenderSig = '';
   let openingSidebar = false;
+  let hidingCapsule = false;
+  let savingCapsuleHide = false;
+  let failedCapsuleHide;
   let refreshingQuota = false;
   let failedQuotaRefreshFor;
   let currentTheme = 'dark';
@@ -251,7 +254,7 @@
   }
 
   function syncLiveTick() {
-    if (!disposed && state.activeJobs?.length) {
+    if (!disposed && !hidingCapsule && isCapsuleVisible(state.settings) && state.activeJobs?.length) {
       liveTickTimer ??= setInterval(renderCapsule, 200);
     } else if (liveTickTimer !== null) {
       clearInterval(liveTickTimer);
@@ -367,13 +370,14 @@
       background: transparent; color: var(--cb-text); cursor: pointer; user-select: none;
     }
     .pill:hover { background: var(--cb-bg-pill-hover); }
-    .pill-refresh {
+    .pill-refresh, .pill-hide {
       height: 100%; padding: 0 7px 0 5px; border: none;
       border-left: 1px solid color-mix(in srgb, var(--cb-border) 55%, transparent);
       background: transparent; color: var(--cb-muted); display: inline-flex;
       align-items: center; justify-content: center; cursor: pointer; -webkit-app-region: no-drag;
     }
-    .pill-refresh:hover { color: var(--cb-text); background: var(--cb-bg-pill-hover); }
+    .pill-refresh:hover, .pill-hide:hover { color: var(--cb-text); background: var(--cb-bg-pill-hover); }
+    .pill-hide { padding-inline: 5px 7px; }
     .pill-refresh:disabled { cursor: progress; }
     .pill-refresh.is-spinning svg { animation: cap-spin 0.75s linear infinite; }
     @keyframes cap-spin { to { transform: rotate(360deg); } }
@@ -438,8 +442,21 @@
     }
   }
 
+  function isCapsuleVisible(settings) {
+    return settings?.enableWindowOverlay !== false && settings?.capsuleDockMode !== 'sidebar';
+  }
+
+  function unmountCapsule() {
+    capsuleHost.remove();
+    removeEmptyTopbarSlot();
+  }
+
   function ensureMounted() {
     if (disposed) return;
+    if (hidingCapsule || !isCapsuleVisible(state.settings)) {
+      unmountCapsule();
+      return;
+    }
     const mode = state?.settings?.capsuleDockMode || 'dual';
     if (mode === 'composer') {
       const comp = findComposerToolbar();
@@ -477,6 +494,29 @@
       if (capsuleHost.parentElement !== document.body) document.body.appendChild(capsuleHost);
     }
     removeEmptyTopbarSlot();
+  }
+
+  async function hideCapsule() {
+    if (hidingCapsule || !isCapsuleVisible(state.settings)) return;
+    hidingCapsule = true;
+    savingCapsuleHide = true;
+    failedCapsuleHide = undefined;
+    unmountCapsule();
+    syncLiveTick();
+    try {
+      const res = await apiCall('/api/settings', { method: 'POST', body: { settings: { enableWindowOverlay: false } } });
+      if (!disposed) state.settings = res?.settings || { ...state.settings, enableWindowOverlay: false };
+    } catch (err) {
+      if (disposed) return;
+      hidingCapsule = false;
+      const message = String(err?.message || '连接异常').replace(/\s+/g, ' ').slice(0, 160);
+      failedCapsuleHide = { message, expiresAt: Date.now() + 4000 };
+      ensureMounted();
+      renderCapsule();
+      syncLiveTick();
+    } finally {
+      savingCapsuleHide = false;
+    }
   }
 
   async function toggleCodexAccess() {
@@ -565,6 +605,7 @@
   }
 
   function renderCapsule() {
+    if (hidingCapsule || !isCapsuleVisible(state.settings)) return;
     const prefTheme = state?.settings?.uiTheme || 'auto';
     currentTheme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : detectTheme();
     const themeCls = currentTheme === 'light' ? 'theme-light' : 'theme-dark';
@@ -609,6 +650,7 @@
     const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
     const failure = failedAccess.get(cid);
     const accessError = failure?.expiresAt > now ? `开关切换失败：${failure.message}` : '';
+    const hideError = failedCapsuleHide?.expiresAt > now ? `隐藏悬浮胶囊失败：${failedCapsuleHide.message}` : '';
     const phase = active?.phase ? (PHASE_LABELS[active.phase] || active.phase) : '';
     const streamTps = active?.speed?.streamTps;
     const tps = streamTps || active?.speed?.currentTps;
@@ -630,12 +672,14 @@
       `配额更新：${formatQuotaTime(state.quota?.fetchedAt) || '暂无时间'}`,
       quotaBlocked && '当前额度已受限',
       accessError,
+      hideError,
     ].filter(Boolean).join('\n');
 
     const pending = pendingAccess.has(cid);
     const switchTitle = accessError || (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用');
     const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
-    const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, accessError]);
+    const hideTitle = hideError || '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）';
+    const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, accessError, hideError]);
     if (sig === lastRenderSig && capsuleRoot.firstChild) {
       const labelEl = capsuleShadow.getElementById('cap-label');
       if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
@@ -649,7 +693,7 @@
 
     capsuleRoot.innerHTML = `
       <div class="${themeCls}">
-        <div class="pill-wrap${statusClass}${accessError ? ' access-error' : ''}">
+        <div class="pill-wrap${statusClass}${accessError || hideError ? ' access-error' : ''}">
           <button type="button" role="switch" aria-checked="${isOn}" aria-label="当前对话的 Codex 开关" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${esc(switchTitle)}">
             <span>${isOn ? '● 开' : '○ 关'}${accessError ? ' !' : ''}</span>
           </button>
@@ -668,6 +712,11 @@
               <path d="M13.5 2.5v2.6h-2.6"/>
             </svg>
           </button>
+          <button type="button" class="pill-hide" id="cap-hide" title="${esc(hideTitle)}" aria-label="隐藏悬浮胶囊">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 4l8 8m0-8-8 8"/>
+            </svg>
+          </button>
         </div>
       </div>
     `;
@@ -682,6 +731,10 @@
     capsuleShadow.getElementById('cap-refresh')?.addEventListener('click', (e) => {
       e.stopPropagation();
       void refreshCodexQuota();
+    });
+    capsuleShadow.getElementById('cap-hide')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void hideCapsule();
     });
   }
 
@@ -722,7 +775,15 @@
       if (disposed || !next) return;
       state = next;
       stateReceivedAt = Date.now();
+      // A snapshot received during the save can still describe the visible capsule.
+      if (!savingCapsuleHide && state.settings?.enableWindowOverlay === true && isCapsuleVisible(state.settings)) {
+        hidingCapsule = false;
+      }
       syncLiveTick();
+      if (hidingCapsule || !isCapsuleVisible(state.settings)) {
+        unmountCapsule();
+        return;
+      }
       // HTTP acknowledgements can arrive ahead of an older CDP snapshot already in flight.
       for (const [cid, summary] of acknowledgedAccess) {
         if (getConvSummary(cid)?.updatedAt >= summary.updatedAt) acknowledgedAccess.delete(cid);
@@ -744,8 +805,7 @@
       window.removeEventListener('hashchange', renderCapsule);
       window.navigation?.removeEventListener('currententrychange', renderCapsule);
       if (routeFrame !== null) window.cancelAnimationFrame(routeFrame);
-      capsuleHost.remove();
-      removeEmptyTopbarSlot();
+      unmountCapsule();
       try { document.getElementById(PORTAL_ID)?.remove(); } catch {}
       delete window[GLOBAL_KEY];
     },
