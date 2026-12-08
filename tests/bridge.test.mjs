@@ -1581,7 +1581,7 @@ test('Global settings writes request immediate CDP sync even during a running sy
       hub.store.updateSettings({ capsuleDockMode: 'composer' });
       const syncing = injector.syncNow();
       await started;
-      await server.dispatchApi('POST', '/api/settings', {}, { conversationId: 'convA', conversationState: {} });
+      await assert.rejects(server.dispatchApi('POST', '/api/settings', {}, { conversationState: {} }), /conversationId/);
       assert.equal(syncedSettings.length, 0);
       const hidden = await save({ enableWindowOverlay: false });
       assert.deepEqual(syncedSettings, [hidden.settings]);
@@ -1599,6 +1599,65 @@ test('Global settings writes request immediate CDP sync even during a running sy
       assert.equal(snapshots.at(-1).capsuleDockMode, 'composer');
     } finally {
       release();
+      await injector.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('CDP keeps window controllers online for scoped opt-ins under a hidden default', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    let syncing;
+    const server = new HttpBridgeServer({ hub, onSettingsUpdated() {
+      syncing = injector.syncNow({ rerunIfBusy: true });
+      return syncing;
+    } });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
+    const targets = ['conv-a', 'conv-b'].map((cid) => ({ wsUrl: cid, url: `https://localhost/c/${cid}` }));
+    const windows = targets.map(({ wsUrl }) => {
+      const fixture = createCapsuleWindow();
+      const { context } = fixture;
+      context.window.location.pathname = `/c/${wsUrl}`;
+      injector._sessions.set(wsUrl, {
+        wsUrl, close() {},
+        evaluate: async (expr) => ({ result: { value: runInNewContext(expr, context) } }),
+      });
+      return fixture;
+    });
+    t.mock.method(injector, '_discoverTargets', async () => targets);
+    const save = (capsuleVisible) => server.dispatchApi('POST', '/api/settings', {}, {
+      conversationId: 'conv-a', conversationState: { capsuleVisible },
+    });
+    const capsuleId = 'agy-codex-bridge-capsule';
+    const [first, second] = windows;
+    try {
+      hub.store.updateSettings({ capsuleDockMode: 'sidebar' });
+      await injector.syncNow();
+      assert.ok(windows.every(({ context }) => !context.window.__AGYCodexBridgeOverlay));
+
+      const shown = await save(true);
+      assert.ok(syncing, 'the scoped POST requests synchronization without waiting for the timer');
+      await syncing;
+      assert.equal(shown.conversationState.effectiveCapsuleVisible, true);
+      assert.equal(shown.conversationStates['conv-a'].hasCustomConfig, true);
+      assert.equal(shown.settings.capsuleDockMode, 'sidebar');
+      assert.equal(shown.settings.enableWindowOverlay, false);
+      assert.equal(first.byId(capsuleId)?.parentElement?.id, 'agy-bridge-topbar-slot');
+      assert.equal(second.byId(capsuleId), null);
+      assert.ok(second.context.window.__AGYCodexBridgeOverlay);
+      second.context.window.location.pathname = '/c/conv-a';
+      second.context.window.navigation.dispatchEvent(new Event('currententrychange'));
+      assert.ok(second.byId(capsuleId));
+
+      const inherited = await save(null);
+      await syncing;
+      assert.equal(inherited.conversationStates['conv-a'].capsuleVisible, null);
+      assert.equal(inherited.conversationStates['conv-a'].effectiveCapsuleVisible, false);
+      assert.equal(inherited.conversationStates['conv-a'].hasCustomConfig, false);
+      assert.ok(windows.every(({ context, byId }) => !context.window.__AGYCodexBridgeOverlay && !byId(capsuleId)));
+    } finally {
       await injector.dispose();
       await hub.shutdown();
     }
@@ -1745,7 +1804,7 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {})
   });
   const flush = () => new Promise((resolve) => setImmediate(resolve));
   return {
-    node, copied, requests, flush,
+    node, copied, requests, flush, window,
     async poll() { timers.get(1600)(); await flush(); },
     async showTab(tab) {
       const event = new Event('click');
@@ -1960,7 +2019,7 @@ test('composer, pane with and without usage-monitor, and fixed fallback stay sta
   assert.equal(own.parentElement, null);
 });
 
-test('Capsule hide unmounts immediately, saves its dock preference, and rolls back on failure', async () => {
+test('Capsule hide follows the current route during a save, rollback and stale CDP snapshots', async () => {
   for (const mode of ['dual', 'composer']) {
     const { byId, load, tick, composer, context } = createCapsuleWindow();
     const capsuleId = 'agy-codex-bridge-capsule';
@@ -1976,9 +2035,17 @@ test('Capsule hide unmounts immediately, saves its dock preference, and rolls ba
     };
     const settle = () => new Promise((resolve) => setImmediate(resolve));
     const overlay = load();
-    const visible = { ...overlay.getState(), settings: { capsuleDockMode: mode, enableWindowOverlay: true } };
+    const cid = 'conv-a';
+    context.window.location.pathname = `/c/${cid}`;
+    const visible = { ...overlay.getState(), settings: { capsuleDockMode: mode, enableWindowOverlay: true },
+      conversationStates: { [cid]: { capsuleVisible: null, effectiveCapsuleVisible: true, updatedAt: 1 } } };
+    const navigate = (id, event = 'currententrychange') => {
+      context.window.location.pathname = `/c/${id}`;
+      const target = event === 'currententrychange' ? context.window.navigation : context.window;
+      target.dispatchEvent(new Event(event));
+    };
     try {
-      overlay.updateState(visible);
+      overlay.updateState(structuredClone(visible));
       const capsule = byId(capsuleId);
       const parent = mode === 'composer' ? composer : byId(slotId);
       assert.ok(parent);
@@ -1995,13 +2062,18 @@ test('Capsule hide unmounts immediately, saves its dock preference, and rolls ba
       assert.equal(button().getAttribute('title'), '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）');
       const control = button();
       hide(control);
+      assert.equal(overlay.getState().conversationStates[cid].capsuleVisible, false);
       assert.equal(byId(capsuleId), null);
       assert.equal(byId(slotId), null);
       hide(control);
       overlay.updateState(structuredClone(visible));
       tick(1500);
       assert.equal(byId(capsuleId), null);
-      const hideRequest = { path: '/api/settings', method: 'POST', body: { settings: { enableWindowOverlay: false } } };
+      navigate('conv-b');
+      assert.equal(byId(capsuleId), capsule);
+      navigate(cid, 'popstate');
+      assert.equal(byId(capsuleId), null);
+      const hideRequest = { path: '/api/settings', method: 'POST', body: { conversationId: cid, conversationState: { capsuleVisible: false } } };
       assert.deepEqual(requests, [hideRequest]);
 
       respond(Response.json({ error: '写入失败' }, { status: 500 }));
@@ -2011,29 +2083,69 @@ test('Capsule hide unmounts immediately, saves its dock preference, and rolls ba
       assert.equal(overlay.getState().settings.enableWindowOverlay, true);
       assert.match(button().getAttribute('title'), /隐藏悬浮胶囊失败：写入失败/);
       assert.match(capsule.shadowRoot.getElementById('cap-btn').getAttribute('title'), /隐藏悬浮胶囊失败：写入失败/);
+      navigate('conv-b', 'hashchange');
+      assert.doesNotMatch(button().getAttribute('title'), /写入失败/);
+      navigate(cid);
       now += 4001;
       tick(1500);
       assert.doesNotMatch(button().getAttribute('title'), /写入失败/);
 
       hide();
       assert.deepEqual(requests, [hideRequest, hideRequest]);
-      respond(Response.json(mode === 'dual' ? { settings: { capsuleDockMode: mode, enableWindowOverlay: false } } : {}));
+      const hidden = { capsuleVisible: false, effectiveCapsuleVisible: false, updatedAt: 2 };
+      respond(Response.json({ conversationStates: { [cid]: hidden } }));
       await settle();
-      assert.equal(overlay.getState().settings.enableWindowOverlay, false);
+      assert.equal(overlay.getState().settings.enableWindowOverlay, true);
       assert.equal(overlay.getState().settings.capsuleDockMode, mode);
-      tick(1500);
+      overlay.updateState(structuredClone(visible));
       assert.equal(byId(capsuleId), null);
-      overlay.updateState({ ...visible, settings: { ...visible.settings, enableWindowOverlay: false } });
+      assert.equal(overlay.getState().conversationStates[cid].updatedAt, 2);
+      navigate('conv-b');
+      assert.equal(byId(capsuleId), capsule);
+      navigate(cid);
       assert.equal(byId(capsuleId), null);
-      overlay.updateState(visible);
+      const restored = { capsuleVisible: true, effectiveCapsuleVisible: true, updatedAt: 3 };
+      overlay.updateState({ ...visible, conversationStates: { [cid]: restored } });
       assert.equal(byId(capsuleId), capsule);
       assert.equal(capsule.parentElement, mode === 'composer' ? composer : byId(slotId));
-      overlay.updateState({ ...visible, settings: { ...visible.settings, capsuleDockMode: 'sidebar' } });
-      assert.equal(byId(capsuleId), null);
-      assert.equal(byId(slotId), null);
+      hide();
+      respond(Response.json({ error: '再次写入失败' }, { status: 500 }));
+      await settle();
+      assert.equal(byId(capsuleId), capsule);
+      assert.equal(overlay.getState().conversationStates[cid].capsuleVisible, true);
     } finally {
       overlay.dispose();
     }
+  }
+});
+
+test('Hiding a welcome-window capsule is local and is ignored when entering a conversation', () => {
+  const first = createCapsuleWindow();
+  const second = createCapsuleWindow();
+  const capsuleId = 'agy-codex-bridge-capsule';
+  let requests = 0;
+  for (const fixture of [first, second]) {
+    fixture.context.window.location.pathname = '/';
+    fixture.context.fetch = () => { requests++; };
+    fixture.load();
+  }
+  const navigate = (pathname) => {
+    first.context.window.location.pathname = pathname;
+    first.context.window.navigation.dispatchEvent(new Event('currententrychange'));
+  };
+  try {
+    first.byId(capsuleId).shadowRoot.getElementById('cap-hide').dispatchEvent(new Event('click'));
+    first.tick(1500);
+    assert.equal(first.byId(capsuleId), null);
+    assert.equal(first.byId('agy-bridge-topbar-slot'), null);
+    assert.ok(second.byId(capsuleId));
+    navigate('/c/new-chat');
+    assert.ok(first.byId(capsuleId));
+    navigate('/');
+    assert.equal(first.byId(capsuleId), null);
+    assert.equal(requests, 0);
+  } finally {
+    for (const fixture of [first, second]) fixture.context.window.__AGYCodexBridgeOverlay.dispose();
   }
 });
 
@@ -2360,7 +2472,8 @@ test('capsule checks the pathname on animation frames when the Navigation API is
   let now = 1_800_000_000_000;
   context.Date = class extends Date { static now() { return now; } };
   const overlay = load();
-  overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'conv-b', durationMs: 7000 }] });
+  overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'conv-b', durationMs: 7000 }],
+    conversationStates: { 'conv-c': { capsuleVisible: false } } });
   const label = () => byId('agy-codex-bridge-capsule').shadowRoot.getElementById('cap-label').textContent;
   assert.equal(label(), 'Codex · auto');
   context.window.location.pathname = '/c/conv-b';
@@ -2368,6 +2481,9 @@ test('capsule checks the pathname on animation frames when the Navigation API is
   runFrame();
   assert.equal(label(), 'Codex · auto · 7.4s');
   context.window.location.pathname = '/c/conv-c';
+  runFrame();
+  assert.equal(byId('agy-codex-bridge-capsule'), null);
+  context.window.location.pathname = '/c/current';
   runFrame();
   assert.equal(label(), 'Codex · auto');
   overlay.dispose();
@@ -2607,36 +2723,45 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.equal(toast.textContent, '保存配色失败：写入失败');
 });
 
-test('Sidecar toggles capsule visibility and keeps the dock selector in sync across tabs and polls', async (t) => {
+test('Sidecar remembers each conversation’s capsule visibility and edits defaults independently', async (t) => {
   await withTempDir(async (dir) => {
-    const cid = 'capsule-panel';
+    const cid = 'conv-a';
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
     hub.store.updateSettings({ capsuleDockMode: 'composer' });
-    const { node, requests, flush, poll, showTab } = mountSidecarFixture(hub, cid);
+    const { node, requests, flush, poll, showTab, window } = mountSidecarFixture(hub, cid);
     const toggle = node('btn-toggle-capsule');
     const clickToggle = () => toggle.dispatchEvent(new Event('click'));
     const assertToggle = (hidden) => {
       assert.equal(toggle.textContent, hidden ? '显示胶囊' : '隐藏胶囊');
       assert.equal(toggle.getAttribute('aria-pressed'), String(hidden));
       assert.equal(toggle.classList.contains('is-capsule-hidden'), hidden);
-      assert.equal(toggle.getAttribute('title'), hidden ? '悬浮胶囊当前已隐藏，点击一键恢复显示' : '一键隐藏主窗口悬浮胶囊');
+      if (window.sidecar.conversationId) {
+        assert.equal(toggle.getAttribute('title'), hidden ? '当前对话窗口已隐藏悬浮胶囊，点击恢复显示' : '隐藏当前对话窗口的悬浮胶囊（不影响其他对话窗口）');
+      }
       assert.equal(toggle.disabled, false);
     };
-    const assertDock = (mode) => {
-      const dock = node('tab-content').innerHTML.match(/<select id="set-dock"[^>]*>([\s\S]*?)<\/select>/)?.[1];
-      assert.ok(dock);
-      assert.deepEqual(Array.from(dock.matchAll(/<option value="(\w+)" selected>/g), (m) => m[1]), [mode]);
-      assert.equal(node('set-dock').disabled, false);
+    const assertSelected = (id, value) => {
+      const options = node('tab-content').innerHTML.match(new RegExp(`<select id="${id}"[^>]*>([\\s\\S]*?)</select>`))?.[1];
+      assert.ok(options);
+      assert.deepEqual(Array.from(options.matchAll(/<option value="(\w+)" selected>/g), (m) => m[1]), [value]);
+      assert.equal(node(id).disabled, false);
     };
-    const chooseDock = async (mode) => {
-      const select = node('set-dock');
-      select.value = mode;
+    const assertDefaults = (mode, shown = mode !== 'sidebar') => {
+      assertSelected('set-dock', mode);
+      assertSelected('set-default-capsule', String(shown));
+    };
+    const choose = async (id, value) => {
+      const select = node(id);
+      select.value = value;
       select.dispatchEvent(new Event('change'));
       assert.equal(toggle.disabled, true);
       await flush();
-      assert.equal(node('set-dock').value, mode);
-      assertDock(mode);
+      assert.equal(node(id).value, value);
+    };
+    const navigate = async (id) => {
+      window.sidecar.conversationId = id;
+      await poll();
     };
     try {
       await flush();
@@ -2645,38 +2770,59 @@ test('Sidecar toggles capsule visibility and keeps the dock selector in sync acr
       clickToggle();
       assert.equal(toggle.disabled, true);
       await flush();
-      assert.deepEqual(requests, [{ path: '/api/settings', body: { settings: { enableWindowOverlay: false } } }]);
+      assert.deepEqual(requests, [{ path: '/api/settings', body: { conversationId: cid, conversationState: { capsuleVisible: false } } }]);
       assertToggle(true);
-      assert.equal(node('toast-box').textContent, '已隐藏悬浮胶囊');
+      assert.equal(node('toast-box').textContent, '当前对话窗口已隐藏悬浮胶囊（不影响其他窗口）');
       assert.equal(hub.store.getSettings().capsuleDockMode, 'composer');
+      assert.equal(hub.store.getSettings().enableWindowOverlay, true);
+      assert.equal(new BridgeStore(dir).getConversationState(cid).capsuleVisible, false);
 
       await showTab('settings');
-      assertDock('sidebar');
-      clickToggle();
-      await flush();
-      assert.deepEqual(requests.at(-1).body.settings, { enableWindowOverlay: true });
+      assertDefaults('composer');
+      await navigate('conv-b');
       assertToggle(false);
-      assertDock('composer');
-      assert.equal(node('toast-box').textContent, '已显示悬浮胶囊');
+      await navigate(cid);
+      assertToggle(true);
+      await navigate('conv-b');
 
-      await chooseDock('sidebar');
+      await choose('set-default-capsule', 'false');
+      assert.deepEqual(requests.at(-1).body, { settings: { enableWindowOverlay: false } });
+      assertDefaults('sidebar');
+      assertToggle(true);
+      assert.equal(hub.store.getSettings().capsuleDockMode, 'composer');
+      await choose('set-default-capsule', 'true');
+      assertDefaults('composer');
+      assertToggle(false);
+      await choose('set-dock', 'sidebar');
       assertToggle(true);
       clickToggle();
       await flush();
-      assert.deepEqual(requests.at(-1).body.settings, { enableWindowOverlay: true, capsuleDockMode: 'dual' });
+      assert.deepEqual(requests.at(-1).body, { conversationId: 'conv-b', conversationState: { capsuleVisible: true } });
       assertToggle(false);
-      assertDock('dual');
+      assertDefaults('sidebar');
+      assert.equal(node('toast-box').textContent, '当前对话窗口已显示悬浮胶囊');
 
-      hub.store.updateSettings({ enableWindowOverlay: false });
-      await poll();
+      await navigate('new-chat');
       assertToggle(true);
-      assertDock('sidebar');
-      for (const mode of ['composer', 'dual']) {
-        await chooseDock('sidebar');
-        await chooseDock(mode);
-        assert.deepEqual(requests.at(-1).body.settings, { capsuleDockMode: mode, enableWindowOverlay: true });
-        assertToggle(false);
-      }
+      await choose('set-dock', 'composer');
+      assert.deepEqual(requests.at(-1).body, { settings: { capsuleDockMode: 'composer', enableWindowOverlay: true } });
+      assertDefaults('composer');
+      assertToggle(false);
+      await navigate(cid);
+      assertToggle(true);
+      assertDefaults('composer');
+      await navigate('conv-b');
+      await choose('set-dock', 'sidebar');
+      assertToggle(false);
+      assertDefaults('sidebar');
+
+      await navigate('');
+      assertToggle(true);
+      clickToggle();
+      await flush();
+      assert.deepEqual(requests.at(-1).body, { settings: { enableWindowOverlay: true, capsuleDockMode: 'dual' } });
+      assertDefaults('dual');
+      assertToggle(false);
     } finally {
       await hub.shutdown();
     }

@@ -63,9 +63,10 @@
   let liveTickTimer = null;
   let lastRenderSig = '';
   let openingSidebar = false;
-  let hidingCapsule = false;
-  let savingCapsuleHide = false;
-  let failedCapsuleHide;
+  let unassignedCapsuleVisible = null;
+  const pendingCapsule = new Map();
+  const acknowledgedCapsule = new Map();
+  const failedCapsuleHide = new Map();
   let refreshingQuota = false;
   let failedQuotaRefreshFor;
   let currentTheme = 'dark';
@@ -103,15 +104,25 @@
     return cid && Object.hasOwn(state.conversationStates || {}, cid) ? state.conversationStates[cid] : null;
   }
 
+  function setConvSummary(cid, summary) {
+    state.conversationStates = { ...state.conversationStates, [cid]: summary };
+  }
+
+  function acknowledgeConversation(cid, summary, acknowledgements) {
+    if (!summary || getConvSummary(cid)?.updatedAt > summary.updatedAt) return;
+    setConvSummary(cid, summary);
+    if (Number.isFinite(summary.updatedAt)) acknowledgements.set(cid, summary);
+  }
+
   function isConversationEnabled(cid) {
     const conv = getConvSummary(cid);
-    if (conv) return Boolean(conv.enabled);
+    if (typeof conv?.enabled === 'boolean') return conv.enabled;
     if (cid && state.codexAccess?.conversationId === cid) return Boolean(state.codexAccess.enabled);
     return Boolean(state.settings?.defaultCodexEnabled);
   }
 
   function displayAccess(cid, enabled) {
-    state.conversationStates = { ...state.conversationStates, [cid]: { ...getConvSummary(cid), conversationId: cid, enabled } };
+    setConvSummary(cid, { ...getConvSummary(cid), conversationId: cid, enabled });
     if (state.codexAccess?.conversationId === cid) state.codexAccess = { ...state.codexAccess, enabled };
   }
 
@@ -254,7 +265,7 @@
   }
 
   function syncLiveTick() {
-    if (!disposed && !hidingCapsule && isCapsuleVisible(state.settings) && state.activeJobs?.length) {
+    if (!disposed && isCurrentCapsuleVisible(getCurrentConversationId()) && state.activeJobs?.length) {
       liveTickTimer ??= setInterval(renderCapsule, 200);
     } else if (liveTickTimer !== null) {
       clearInterval(liveTickTimer);
@@ -442,8 +453,17 @@
     }
   }
 
-  function isCapsuleVisible(settings) {
+  function isDefaultCapsuleVisible(settings) {
     return settings?.enableWindowOverlay !== false && settings?.capsuleDockMode !== 'sidebar';
+  }
+
+  function isCurrentCapsuleVisible(cid) {
+    const defaultVisible = isDefaultCapsuleVisible(state.settings);
+    if (!cid) return unassignedCapsuleVisible ?? defaultVisible;
+    if (pendingCapsule.has(cid)) return pendingCapsule.get(cid);
+    const conv = getConvSummary(cid);
+    if (typeof conv?.capsuleVisible === 'boolean') return conv.capsuleVisible;
+    return typeof conv?.effectiveCapsuleVisible === 'boolean' ? conv.effectiveCapsuleVisible : defaultVisible;
   }
 
   function unmountCapsule() {
@@ -453,12 +473,11 @@
 
   function ensureMounted() {
     if (disposed) return;
-    if (hidingCapsule || !isCapsuleVisible(state.settings)) {
+    if (!isCurrentCapsuleVisible(getCurrentConversationId())) {
       unmountCapsule();
       return;
     }
-    const mode = state?.settings?.capsuleDockMode || 'dual';
-    if (mode === 'composer') {
+    if (state.settings?.capsuleDockMode === 'composer') {
       const comp = findComposerToolbar();
       if (comp?.container && comp.refNode) {
         const refNode = comp.refNode;
@@ -497,25 +516,46 @@
   }
 
   async function hideCapsule() {
-    if (hidingCapsule || !isCapsuleVisible(state.settings)) return;
-    hidingCapsule = true;
-    savingCapsuleHide = true;
-    failedCapsuleHide = undefined;
+    const cid = getCurrentConversationId();
+    if (!isCurrentCapsuleVisible(cid)) return;
+    if (!cid) {
+      unassignedCapsuleVisible = false;
+      unmountCapsule();
+      syncLiveTick();
+      return;
+    }
+    const previousState = state;
+    const previous = getConvSummary(cid);
+    pendingCapsule.set(cid, false);
+    failedCapsuleHide.delete(cid);
+    const hidden = { capsuleVisible: false, effectiveCapsuleVisible: false };
+    setConvSummary(cid, { ...previous, conversationId: cid, ...hidden });
     unmountCapsule();
     syncLiveTick();
     try {
-      const res = await apiCall('/api/settings', { method: 'POST', body: { settings: { enableWindowOverlay: false } } });
-      if (!disposed) state.settings = res?.settings || { ...state.settings, enableWindowOverlay: false };
+      const res = await apiCall('/api/settings', {
+        method: 'POST', body: { conversationId: cid, conversationState: { capsuleVisible: false } },
+      });
+      if (disposed) return;
+      const summary = res?.conversationStates?.[cid];
+      if (summary) acknowledgeConversation(cid, summary, acknowledgedCapsule);
+      else setConvSummary(cid, { ...getConvSummary(cid), conversationId: cid, ...hidden });
     } catch (err) {
       if (disposed) return;
-      hidingCapsule = false;
+      const current = getConvSummary(cid);
+      // A replaced snapshot already contains the server's visibility for this conversation.
+      if (state === previousState && current?.updatedAt === previous?.updatedAt) {
+        setConvSummary(cid, {
+          ...current,
+          capsuleVisible: previous?.capsuleVisible ?? null,
+          effectiveCapsuleVisible: previous?.effectiveCapsuleVisible,
+        });
+      }
       const message = String(err?.message || '连接异常').replace(/\s+/g, ' ').slice(0, 160);
-      failedCapsuleHide = { message, expiresAt: Date.now() + 4000 };
-      ensureMounted();
-      renderCapsule();
-      syncLiveTick();
+      failedCapsuleHide.set(cid, { message, expiresAt: Date.now() + 4000 });
     } finally {
-      savingCapsuleHide = false;
+      pendingCapsule.delete(cid);
+      handleRouteChange();
     }
   }
 
@@ -538,10 +578,7 @@
       if (disposed) return;
       if (res?.settings) state.settings = res.settings;
       const summary = res?.conversationStates?.[cid];
-      if (summary) {
-        state.conversationStates[cid] = summary;
-        if (Number.isFinite(summary.updatedAt)) acknowledgedAccess.set(cid, summary);
-      }
+      acknowledgeConversation(cid, summary, acknowledgedAccess);
       displayAccess(cid, res?.codexAccess?.enabled ?? nextEnabled);
       if (state.codexAccess?.conversationId === cid && res?.codexAccess) {
         state.codexAccess = res.codexAccess;
@@ -554,7 +591,7 @@
       failedAccess.set(cid, { message, expiresAt: Date.now() + 4000 });
     } finally {
       pendingAccess.delete(cid);
-      if (!disposed) renderCapsule();
+      if (!disposed) handleRouteChange();
     }
   }
 
@@ -605,11 +642,11 @@
   }
 
   function renderCapsule() {
-    if (hidingCapsule || !isCapsuleVisible(state.settings)) return;
+    const cid = getCurrentConversationId();
+    if (!isCurrentCapsuleVisible(cid)) return;
     const prefTheme = state?.settings?.uiTheme || 'auto';
     currentTheme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : detectTheme();
     const themeCls = currentTheme === 'light' ? 'theme-light' : 'theme-dark';
-    const cid = getCurrentConversationId();
     const isOn = isConversationEnabled(cid);
     const active = cid ? (state.activeJobs || []).find((j) => j.conversationId === cid) || null : null;
     const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
@@ -650,7 +687,8 @@
     const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
     const failure = failedAccess.get(cid);
     const accessError = failure?.expiresAt > now ? `开关切换失败：${failure.message}` : '';
-    const hideError = failedCapsuleHide?.expiresAt > now ? `隐藏悬浮胶囊失败：${failedCapsuleHide.message}` : '';
+    const hideFailure = failedCapsuleHide.get(cid);
+    const hideError = hideFailure?.expiresAt > now ? `隐藏悬浮胶囊失败：${hideFailure.message}` : '';
     const phase = active?.phase ? (PHASE_LABELS[active.phase] || active.phase) : '';
     const streamTps = active?.speed?.streamTps;
     const tps = streamTps || active?.speed?.currentTps;
@@ -678,7 +716,9 @@
     const pending = pendingAccess.has(cid);
     const switchTitle = accessError || (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用');
     const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
-    const hideTitle = hideError || '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）';
+    const hideTitle = hideError || (cid
+      ? '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）'
+      : '隐藏此欢迎窗口的悬浮胶囊');
     const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, accessError, hideError]);
     if (sig === lastRenderSig && capsuleRoot.firstChild) {
       const labelEl = capsuleShadow.getElementById('cap-label');
@@ -738,12 +778,17 @@
     });
   }
 
-  ensureMounted();
-  renderCapsule();
-  syncLiveTick();
-  window.addEventListener('popstate', renderCapsule);
-  window.addEventListener('hashchange', renderCapsule);
-  window.navigation?.addEventListener('currententrychange', renderCapsule);
+  function handleRouteChange() {
+    if (disposed) return;
+    ensureMounted();
+    renderCapsule();
+    syncLiveTick();
+  }
+
+  handleRouteChange();
+  window.addEventListener('popstate', handleRouteChange);
+  window.addEventListener('hashchange', handleRouteChange);
+  window.navigation?.addEventListener('currententrychange', handleRouteChange);
   let routeFrame = null;
   if (!window.navigation && window.requestAnimationFrame) {
     // Older hosts do not emit a navigation event for history.pushState/replaceState.
@@ -751,19 +796,20 @@
     const checkRoute = () => {
       if (pathname !== window.location.pathname) {
         pathname = window.location.pathname;
-        renderCapsule();
+        handleRouteChange();
       }
       routeFrame = window.requestAnimationFrame(checkRoute);
     };
     routeFrame = window.requestAnimationFrame(checkRoute);
   }
   dockTimer = setInterval(() => {
-    ensureMounted();
     const now = Date.now();
-    for (const [cid, failure] of failedAccess) {
-      if (failure.expiresAt <= now) failedAccess.delete(cid);
+    for (const failures of [failedAccess, failedCapsuleHide]) {
+      for (const [cid, failure] of failures) {
+        if (failure.expiresAt <= now) failures.delete(cid);
+      }
     }
-    renderCapsule();
+    handleRouteChange();
   }, 1500);
 
   window[GLOBAL_KEY] = {
@@ -773,37 +819,30 @@
     getStateReceivedAt: () => stateReceivedAt,
     updateState(next) {
       if (disposed || !next) return;
+      const incomingSummaries = next.conversationStates;
       state = next;
       stateReceivedAt = Date.now();
-      // A snapshot received during the save can still describe the visible capsule.
-      if (!savingCapsuleHide && state.settings?.enableWindowOverlay === true && isCapsuleVisible(state.settings)) {
-        hidingCapsule = false;
-      }
-      syncLiveTick();
-      if (hidingCapsule || !isCapsuleVisible(state.settings)) {
-        unmountCapsule();
-        return;
-      }
       // HTTP acknowledgements can arrive ahead of an older CDP snapshot already in flight.
-      for (const [cid, summary] of acknowledgedAccess) {
-        if (getConvSummary(cid)?.updatedAt >= summary.updatedAt) acknowledgedAccess.delete(cid);
-        else {
-          state.conversationStates = { ...state.conversationStates, [cid]: summary };
-          displayAccess(cid, summary.enabled);
+      for (const acknowledgements of [acknowledgedAccess, acknowledgedCapsule]) {
+        for (const [cid, summary] of acknowledgements) {
+          if (incomingSummaries?.[cid]?.updatedAt >= summary.updatedAt) acknowledgements.delete(cid);
+          else if ((getConvSummary(cid)?.updatedAt ?? -Infinity) < summary.updatedAt) {
+            setConvSummary(cid, summary);
+            displayAccess(cid, summary.enabled);
+          }
         }
       }
       for (const [cid, enabled] of pendingAccess) displayAccess(cid, enabled);
-      ensureMounted();
-      renderCapsule();
+      handleRouteChange();
     },
     deliverRpcResponses,
     dispose() {
       disposed = true;
       clearInterval(dockTimer);
       syncLiveTick();
-      window.removeEventListener('popstate', renderCapsule);
-      window.removeEventListener('hashchange', renderCapsule);
-      window.navigation?.removeEventListener('currententrychange', renderCapsule);
+      window.removeEventListener('popstate', handleRouteChange);
+      window.removeEventListener('hashchange', handleRouteChange);
+      window.navigation?.removeEventListener('currententrychange', handleRouteChange);
       if (routeFrame !== null) window.cancelAnimationFrame(routeFrame);
       unmountCapsule();
       try { document.getElementById(PORTAL_ID)?.remove(); } catch {}

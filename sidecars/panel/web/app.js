@@ -726,44 +726,76 @@ function mountShell() {
   document.getElementById('btn-refresh-top')?.addEventListener('click', refreshPanelQuota);
 }
 
-function isCapsuleVisible(settings) {
+function isDefaultCapsuleVisible(settings) {
   return settings?.enableWindowOverlay !== false && settings?.capsuleDockMode !== 'sidebar';
 }
 
-function selectedCapsuleDockMode(settings) {
-  if (!isCapsuleVisible(settings)) return 'sidebar';
+function isCurrentConvCapsuleVisible(cid) {
+  if (cid) {
+    const override = panelConfig(cid)?.capsuleVisible;
+    if (typeof override === 'boolean') return override;
+    const effective = state.conversationStates?.[cid]?.effectiveCapsuleVisible;
+    if (typeof effective === 'boolean') return effective;
+  }
+  return isDefaultCapsuleVisible(state.settings);
+}
+
+function selectedDefaultCapsuleDockMode(settings) {
+  if (!isDefaultCapsuleVisible(settings)) return 'sidebar';
   return settings?.capsuleDockMode === 'composer' ? 'composer' : 'dual';
 }
 
 function updateCapsuleToggleButton() {
   const button = document.getElementById('btn-toggle-capsule');
   if (!button) return;
-  const hidden = !isCapsuleVisible(state.settings);
+  const cid = getCurrentConvId();
+  const hidden = !isCurrentConvCapsuleVisible(cid);
   const label = hidden ? '显示胶囊' : '隐藏胶囊';
   if (button.textContent !== label) button.textContent = label;
   button.setAttribute('aria-pressed', String(hidden));
-  button.setAttribute('title', hidden ? '悬浮胶囊当前已隐藏，点击一键恢复显示' : '一键隐藏主窗口悬浮胶囊');
+  button.setAttribute('title', cid
+    ? (hidden ? '当前对话窗口已隐藏悬浮胶囊，点击恢复显示' : '隐藏当前对话窗口的悬浮胶囊（不影响其他对话窗口）')
+    : (hidden ? '将新对话和新窗口的悬浮胶囊设为默认显示' : '将新对话和新窗口的悬浮胶囊设为默认隐藏'));
   toggleClass(button, 'is-capsule-hidden', hidden);
   button.disabled = savingCapsuleSettings;
 }
 
 function toggleCapsule() {
-  const enableWindowOverlay = !isCapsuleVisible(state.settings);
-  const settings = { enableWindowOverlay };
-  if (enableWindowOverlay && state.settings?.capsuleDockMode === 'sidebar') settings.capsuleDockMode = 'dual';
-  return saveCapsuleSettings(settings, enableWindowOverlay ? '已显示悬浮胶囊' : '已隐藏悬浮胶囊');
+  const cid = getCurrentConvId();
+  const capsuleVisible = !isCurrentConvCapsuleVisible(cid);
+  if (cid) {
+    return saveCapsuleSettings({ conversationId: cid, conversationState: { capsuleVisible } }, capsuleVisible
+      ? '当前对话窗口已显示悬浮胶囊' : '当前对话窗口已隐藏悬浮胶囊（不影响其他窗口）');
+  }
+  return saveDefaultCapsuleVisibility(capsuleVisible);
 }
 
-async function saveCapsuleSettings(settings, message) {
+function saveDefaultCapsuleVisibility(enableWindowOverlay) {
+  const settings = { enableWindowOverlay };
+  if (enableWindowOverlay && state.settings?.capsuleDockMode === 'sidebar') settings.capsuleDockMode = 'dual';
+  return saveCapsuleSettings({ settings }, enableWindowOverlay ? '新对话的悬浮胶囊已设为默认显示' : '新对话的悬浮胶囊已设为默认隐藏');
+}
+
+async function saveCapsuleSettings(body, message) {
   if (savingCapsuleSettings) return;
   savingCapsuleSettings = true;
   updateCapsuleToggleButton();
-  const select = document.getElementById('set-dock');
-  if (select) select.disabled = true;
+  for (const id of ['set-dock', 'set-default-capsule']) {
+    const select = document.getElementById(id);
+    if (select) select.disabled = true;
+  }
   try {
-    const result = await api('/api/settings', { method: 'POST', body: { settings } });
-    currentPoll = null;
-    state.settings = result?.settings || { ...state.settings, ...settings };
+    const result = await api('/api/settings', { method: 'POST', body });
+    if (body.conversationId) {
+      if (!applyConfigResponse(result, body.conversationId)) return;
+    } else {
+      currentPoll = null;
+      state.settings = result?.settings || { ...state.settings, ...body.settings };
+      const effectiveCapsuleVisible = isDefaultCapsuleVisible(state.settings);
+      state.conversationStates = Object.fromEntries(Object.entries(state.conversationStates || {}).map(([id, conv]) => [
+        id, typeof conv.capsuleVisible === 'boolean' ? conv : { ...conv, effectiveCapsuleVisible },
+      ]));
+    }
     renderActiveTab();
     showToast(message);
   } catch (err) {
@@ -771,10 +803,15 @@ async function saveCapsuleSettings(settings, message) {
   } finally {
     savingCapsuleSettings = false;
     updateCapsuleToggleButton();
-    const current = document.getElementById('set-dock');
-    if (current) {
-      current.value = selectedCapsuleDockMode(state.settings);
-      current.disabled = false;
+    for (const [id, value] of [
+      ['set-dock', selectedDefaultCapsuleDockMode(state.settings)],
+      ['set-default-capsule', String(isDefaultCapsuleVisible(state.settings))],
+    ]) {
+      const select = document.getElementById(id);
+      if (select) {
+        select.value = value;
+        select.disabled = false;
+      }
     }
   }
 }
@@ -2310,7 +2347,8 @@ function renderActiveTab(force = false) {
   if (activeTab === 'settings') {
     const s = state.settings || {};
     const selectedTheme = pendingTheme ?? s.uiTheme ?? 'auto';
-    const selectedDock = selectedCapsuleDockMode(s);
+    const defaultCapsuleVisible = isDefaultCapsuleVisible(s);
+    const selectedDock = selectedDefaultCapsuleDockMode(s);
     const diag = state.diagnostics || {};
     const control = renderControlBarHtml();
     const sig = JSON.stringify({ activeTab, control, s, diag, health: state.health, threads: state.threads, quota: state.quota });
@@ -2337,6 +2375,10 @@ function renderActiveTab(force = false) {
             <label>默认沙盒<select id="set-default-sandbox">
               ${sandboxChoices.map(([sb, label]) => `<option value="${sb}" ${s.defaultSandbox === sb ? 'selected' : ''}>${label}</option>`).join('')}
             </select></label>
+            <label>悬浮胶囊默认显隐<select id="set-default-capsule" ${savingCapsuleSettings ? 'disabled' : ''}>
+              <option value="true" ${defaultCapsuleVisible ? 'selected' : ''}>默认显示</option>
+              <option value="false" ${!defaultCapsuleVisible ? 'selected' : ''}>默认隐藏（仅右侧栏）</option>
+            </select></label>
           </div>
         </section>
         ${renderQuotaCardHtml()}
@@ -2352,7 +2394,7 @@ function renderActiveTab(force = false) {
               </select>
             </div>
             <div>
-              <div class="muted">悬浮胶囊停靠位置</div>
+              <div class="muted">悬浮胶囊停靠位置（新对话默认）</div>
               <select id="set-dock" ${savingCapsuleSettings ? 'disabled' : ''}>
                 <option value="dual" ${selectedDock === 'dual' ? 'selected' : ''}>双栖：主窗口顶栏胶囊 + 右侧辅助栏</option>
                 <option value="composer" ${selectedDock === 'composer' ? 'selected' : ''}>输入栏：聊天输入框底部 + 右侧辅助栏</option>
@@ -2462,7 +2504,10 @@ function renderActiveTab(force = false) {
       });
       document.getElementById('set-dock')?.addEventListener('change', (e) => {
         const capsuleDockMode = e.currentTarget.value;
-        void saveCapsuleSettings({ capsuleDockMode, enableWindowOverlay: capsuleDockMode !== 'sidebar' }, '已更新悬浮胶囊停靠位置');
+        void saveCapsuleSettings({ settings: { capsuleDockMode, enableWindowOverlay: capsuleDockMode !== 'sidebar' } }, '已更新新对话的胶囊默认停靠位置');
+      });
+      document.getElementById('set-default-capsule')?.addEventListener('change', (e) => {
+        void saveDefaultCapsuleVisibility(e.currentTarget.value === 'true');
       });
       document.getElementById('set-autosync')?.addEventListener('change', async (e) => {
         await api('/api/settings', { method: 'POST', body: { settings: { syncToConfigToml: Boolean(e.target.checked) } } });
@@ -2569,6 +2614,7 @@ async function pollState(forceRender = false) {
   try {
     const qs = new URLSearchParams({ limit: '120' });
     const cid = getCurrentConvId();
+    if ((state.conversationId || '') !== cid) updateCapsuleToggleButton();
     if (cid) qs.set('conversationId', cid);
     if (cid && cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
     if (activeTab === 'history' && historySearch) qs.set('search', historySearch);
