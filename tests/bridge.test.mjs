@@ -2174,6 +2174,7 @@ test('the transparent plugin logo supplies the light and dark favicon', () => {
   const page = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/index.html'), 'utf8');
   const head = page.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i)?.[1];
   const favicon = head?.match(/<link\b[^>]*\brel="icon"[^>]*>/i)?.[0];
+  assert.match(head, /<meta name="color-scheme" content="light dark"/);
   assert.ok(favicon, 'missing favicon in the Sidecar head');
   assert.match(favicon, /\btype="image\/svg\+xml"/);
   assert.match(favicon, /\bhref="\/logo\.svg"/);
@@ -2188,13 +2189,13 @@ test('capsule shows a short model, an effort-only tag, the brand vector and the 
   overlay.updateState({ ...base, quota: { primary: { windowHours: 5, remainingPercent: 80 } } });
   assert.match(root.innerHTML, /class="pill-wrap"/);
   assert.match(root.innerHTML, /aria-checked="false"/);
-  assert.match(root.innerHTML, /○ 关/);
+  assert.match(root.innerHTML, />关</);
   assertInlineBlossom(root.innerHTML, 'brand-icon');
-  assert.match(root.innerHTML, /<svg class="brand-icon" width="13" height="13"/);
+  assert.match(root.innerHTML, /<svg class="brand-icon" width="12\.5" height="12\.5"/);
   assert.match(root.innerHTML, /<span id="cap-label">Codex · 6\.2-astra<\/span>\s*<span class="pill-tag">max<\/span>\s*<span class="pill-quota">5h 80%<\/span>/);
   overlay.updateState({ ...base, settings: { ...base.settings, uiTheme: 'dark' },
     conversationStates: { current: { enabled: true } }, quota: { secondary: { windowHours: 168, remainingPercent: 55 } }, activeJobs: [current] });
-  assert.match(root.innerHTML, /● 开/);
+  assert.match(root.innerHTML, />开</);
   assert.match(root.innerHTML, /class="brand-icon running"/);
   assert.match(root.innerHTML, /class="pill-wrap running"/);
   assert.match(root.innerHTML, /<span id="cap-label">Codex · 6\.2-astra · 2\.4s<\/span>/);
@@ -2534,15 +2535,15 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     };
     capsule.updateState(structuredClone(snapshot));
     assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
-    assert.match(root.innerHTML, /● 开[\s\S]*6\.2-astra[\s\S]*>max</);
+    assert.match(root.innerHTML, />开<[\s\S]*6\.2-astra[\s\S]*>max</);
     navigate('/c/conv-b');
-    assert.match(root.innerHTML, /○ 关[\s\S]*Codex · 6\.2-sol[\s\S]*>low</);
+    assert.match(root.innerHTML, />关<[\s\S]*Codex · 6\.2-sol[\s\S]*>low</);
     assert.doesNotMatch(root.innerHTML, /class="brand-icon running"/);
     clickSwitch({ stopPropagation() {} });
-    assert.match(root.innerHTML, /● 开/);
+    assert.match(root.innerHTML, />开</);
     assert.deepEqual(requests[0].body, { conversationId: 'conv-b', enabled: true });
     capsule.updateState(structuredClone(snapshot));
-    assert.match(root.innerHTML, /● 开/);
+    assert.match(root.innerHTML, />开</);
     reply({
       codexAccess: { conversationId: 'conv-b', enabled: true },
       conversationStates: { 'conv-b': { ...snapshot.conversationStates['conv-b'], updatedAt: 2, enabled: true } },
@@ -2550,11 +2551,11 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     await new Promise((r) => setImmediate(r));
     assert.equal(capsule.getState().conversationStates['conv-b'].enabled, true);
     capsule.updateState(structuredClone(snapshot));
-    assert.match(root.innerHTML, /● 开/);
+    assert.match(root.innerHTML, />开</);
     snapshot.activeJobs.push({ conversationId: 'conv-b', durationMs: 7000 });
     snapshot.conversationStates['conv-b'].updatedAt = 3;
     capsule.updateState(snapshot);
-    assert.match(root.innerHTML, /○ 关/);
+    assert.match(root.innerHTML, />关</);
     assert.match(root.innerHTML, /Codex · 6\.2-sol · 7\.0s/);
     navigate('/c/conv-a');
     assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
@@ -2576,7 +2577,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   const cid = 'panel-conversation';
   const quota = { primary: { windowHours: 5, remainingPercent: 88 } };
   const state = {
-    settings: { uiTheme: 'light' }, conversationId: cid,
+    settings: { uiTheme: 'auto' }, conversationId: cid,
     conversationActiveJobs: [], conversationHistory: [], activeJobs: [], diagnostics: { connected: false },
   };
   const fixture = createMarkupFixture();
@@ -2595,7 +2596,9 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
     reply(Response.json(data, { status }));
   };
   let holdState = false;
+  let hostBackground = '#fff';
   const window = {
+    getComputedStyle: () => ({ getPropertyValue: (name) => name === '--background' ? hostBackground : '' }),
     location: new URL('https://localhost/panel/'),
     sidecar: {
       conversationId: cid,
@@ -2626,13 +2629,12 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
 
   const header = app.innerHTML.match(/<header\b[\s\S]+?<\/header>/)[0];
   assert.deepEqual(Array.from(header.matchAll(/<button[^>]*data-tab="([^"]+)"[^>]*>([^<]+)<\/button>/g), (m) => m.slice(1)), [
-    ['monitor', '实时监控'], ['history', '调用记录'], ['settings', '模型设置'],
+    ['monitor', '监控'], ['history', '记录'], ['settings', '设置'],
   ]);
-  assert.match(header, /<\/nav>\s*<button[^>]*id="btn-toggle-capsule">隐藏胶囊<\/button>\s*<button[^>]*id="btn-refresh-top">刷新<\/button>/);
+  assert.match(header, /<\/nav>\s*<button[^>]*id="btn-toggle-capsule"[^>]*><svg[\s\S]*?隐藏胶囊<\/span><\/button>\s*<button[^>]*id="btn-refresh-top"[^>]*><svg/);
   assert.doesNotMatch(header, /btn-theme-cycle|data-tab="quick"/);
   assertInlineBlossom(header, 'brand-logo');
-  assert.match(header, /<svg[^>]*class="brand-logo"[\s\S]*?<\/svg>\s*<button[^>]*id="btn-test-conn"[\s\S]*?<\/button>\s*<div class="brand-text">/);
-  assert.match(header, /<path d="M9\.2 1\.2L3\.3 8\.9h4\.1l-\.6 5\.9 5\.9-7\.7H8\.6l\.6-5\.9z"\/>/);
+  assert.match(header, /class="brand-logo" width="16" height="16"[\s\S]*?<h1>Codex<\/h1>\s*<button[^>]*id="top-sub"[\s\S]*?<button[^>]*id="btn-test-conn"[^>]*><svg[^>]+stroke="currentColor"/);
   assert.equal(getElementById('set-theme'), null);
 
   const bolt = getElementById('btn-test-conn');
@@ -2661,18 +2663,18 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   });
   await settle();
   assert.ok(replies.has('/api/state'));
-  assert.match(getElementById('mon-control-slot').innerHTML, /5h 剩 88%/);
-  assert.match(getElementById('top-sub').textContent, /app-server 已连接/);
+  assert.match(getElementById('access-quota').innerHTML, />5h 88%</);
+  assert.equal(getElementById('top-sub').textContent, '已连接');
   state.quota = quota;
   state.diagnostics = { connected: true };
   respond('/api/state', state);
   await settle();
-  assertBoltIdle('ok', '⚡ 连接正常 · fixture-model / high · 210ms');
+  assertBoltIdle('ok', '连接正常 · fixture-model / high · 210ms');
 
   clickBolt();
   respond('/api/test-connection', { ok: false, error: 'Codex CLI 尚未登录' });
   await settle();
-  assertBoltIdle('err', '⚡ 连接失败：Codex CLI 尚未登录');
+  assertBoltIdle('err', '连接失败：Codex CLI 尚未登录');
   assert.equal(posts.length, 2);
 
   clickBolt();
@@ -2689,7 +2691,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
     effectiveDefaults: { model: 'legacy-model', reasoningEffort: 'medium' },
   });
   await settle();
-  assertBoltIdle('ok', '⚡ 连接正常 · legacy-model / medium · 85ms');
+  assertBoltIdle('ok', '连接正常 · legacy-model / medium · 85ms');
 
   const tabClick = new Event('click');
   Object.defineProperty(tabClick, 'target', { value: { closest: () => ({ getAttribute: () => 'settings' }) } });
@@ -2702,7 +2704,17 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   };
   const theme = () => document.documentElement.getAttribute('data-cb-theme');
   assert.equal(theme(), 'light');
+  hostBackground = '#101012';
+  poll();
+  await settle();
+  assert.equal(theme(), 'dark');
+  hostBackground = '#ffffff';
+  poll();
+  await settle();
+  assert.equal(theme(), 'light');
+  assert.equal(document.documentElement.getAttribute('data-cb-host-palette'), 'true');
   chooseTheme('dark');
+  assert.equal(document.documentElement.getAttribute('data-cb-host-palette'), 'false');
   assert.equal(theme(), 'dark');
   assert.deepEqual(posts.at(-1), { path: '/api/settings', body: { settings: { uiTheme: 'dark' } } });
   poll();
@@ -2712,7 +2724,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   respond('/api/settings', { ok: true, settings: state.settings });
   await settle();
   assert.equal(theme(), 'dark');
-  assert.equal(toast.textContent, '已更新高对比配色方案');
+  assert.equal(toast.textContent, '已更新界面主题');
 
   chooseTheme('light');
   assert.equal(theme(), 'light');
@@ -2733,7 +2745,8 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
     const toggle = node('btn-toggle-capsule');
     const clickToggle = () => toggle.dispatchEvent(new Event('click'));
     const assertToggle = (hidden) => {
-      assert.equal(toggle.textContent, hidden ? '显示胶囊' : '隐藏胶囊');
+      assert.equal(toggle.getAttribute('aria-label'), hidden ? '显示胶囊' : '隐藏胶囊');
+      assert.equal(node('capsule-toggle-label').textContent, toggle.getAttribute('aria-label'));
       assert.equal(toggle.getAttribute('aria-pressed'), String(hidden));
       assert.equal(toggle.classList.contains('is-capsule-hidden'), hidden);
       if (window.sidecar.conversationId) {
@@ -2747,9 +2760,11 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
       assert.deepEqual(Array.from(options.matchAll(/<option value="(\w+)" selected>/g), (m) => m[1]), [value]);
       assert.equal(node(id).disabled, false);
     };
-    const assertDefaults = (mode, shown = mode !== 'sidebar') => {
+    const assertDefaults = (mode) => {
       assertSelected('set-dock', mode);
-      assertSelected('set-default-capsule', String(shown));
+      assert.equal(node('set-default-capsule'), null);
+      assert.equal(node('wb-model-sel'), null);
+      assert.equal(node('btn-toggle-codex'), null);
     };
     const choose = async (id, value) => {
       const select = node(id);
@@ -2785,12 +2800,12 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
       assertToggle(true);
       await navigate('conv-b');
 
-      await choose('set-default-capsule', 'false');
-      assert.deepEqual(requests.at(-1).body, { settings: { enableWindowOverlay: false } });
+      await choose('set-dock', 'sidebar');
+      assert.deepEqual(requests.at(-1).body, { settings: { capsuleDockMode: 'sidebar', enableWindowOverlay: false } });
       assertDefaults('sidebar');
       assertToggle(true);
-      assert.equal(hub.store.getSettings().capsuleDockMode, 'composer');
-      await choose('set-default-capsule', 'true');
+      assert.equal(hub.store.getSettings().capsuleDockMode, 'sidebar');
+      await choose('set-dock', 'composer');
       assertDefaults('composer');
       assertToggle(false);
       await choose('set-dock', 'sidebar');
@@ -2829,7 +2844,7 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
   });
 });
 
-test('Sidecar quota buttons share a refresh across polls, show the result immediately and recover from errors', async () => {
+test('Sidecar top refresh is single-flight across polls and tabs, shows fresh state immediately and recovers from errors', async () => {
   const cid = 'quota-conversation';
   let snapshot = {
     settings: {}, conversationId: cid, models: [], quota: null,
@@ -2873,54 +2888,38 @@ test('Sidecar quota buttons share a refresh across polls, show the result immedi
     node('tab-nav').dispatchEvent(event);
   };
   const click = (id) => node(id).dispatchEvent(new Event('click'));
-  const control = () => node('wb-refresh-quota');
-  const card = () => node('refresh-quota');
-  const assertButtons = (busy) => {
-    assert.equal(node('btn-refresh-top').disabled, busy);
-    assert.equal(control().disabled, busy);
-    assert.equal(control().textContent, busy ? '刷新中…' : '↻ 刷新额度');
-    if (card()) {
-      assert.equal(card().disabled, busy);
-      assert.equal(card().textContent, busy ? '刷新中…' : '刷新额度');
-    }
+  const refresh = node('btn-refresh-top');
+  const assertButton = (busy) => {
+    assert.equal(node('btn-refresh-top'), refresh);
+    assert.equal(refresh.disabled, busy);
+    assert.equal(refresh.getAttribute('aria-busy'), String(busy));
+    assert.equal(refresh.getAttribute('aria-label'), '刷新状态与配额');
+    assert.equal(node('wb-refresh-quota'), null);
+    assert.equal(node('refresh-quota'), null);
   };
   const respond = async (body, status = 200) => {
     refreshReplies.shift()(Response.json(body, { status }));
     await settle();
   };
   const request = { path: '/api/refresh', method: 'POST', body: { conversationId: cid } };
-  const emptyQuotaMessage = /暂无配额数据，点击右上角「刷新额度」立即拉取。/;
+  const emptyQuotaMessage = /暂无配额数据，可从顶栏刷新/;
   await settle();
-  assert.equal(control().getAttribute('title'), '立即刷新剩余额度');
-  showTab('settings');
-  assert.ok(card());
-  assertButtons(false);
-  assert.match(node('tab-content').innerHTML, emptyQuotaMessage);
-
-  showTab('monitor');
-  assert.equal(card(), null);
-  click('wb-refresh-quota');
+  assertButton(false);
+  click('btn-refresh-top');
   click('btn-refresh-top');
   assert.deepEqual(posts, [request]);
-  assertButtons(true);
+  assertButton(true);
 
-  const monitorButton = control();
   snapshot = { ...snapshot, configDefaults: { model: 'polled-model' } };
   await tick();
-  assert.notEqual(control(), monitorButton);
-  assertButtons(true);
-
+  assertButton(true);
   showTab('settings');
-  const cardButton = card();
-  assert.ok(cardButton);
-  assertButtons(true);
+  assertButton(true);
   snapshot = { ...snapshot, quota: { planType: 'pro' } };
   await tick();
-  assert.notEqual(card(), cardButton);
   assert.match(node('tab-content').innerHTML, emptyQuotaMessage);
-  assertButtons(true);
-  click('refresh-quota');
-  click('wb-refresh-quota');
+  assertButton(true);
+  click('btn-refresh-top');
   assert.deepEqual(posts, [request]);
 
   holdState = true;
@@ -2930,17 +2929,17 @@ test('Sidecar quota buttons share a refresh across polls, show the result immedi
     models: [{ id: 'live-model', displayName: 'Live Model' }],
     configDefaults: { model: 'live-model', model_reasoning_effort: 'high' },
     effectiveDefaults: { model: 'scoped-model', reasoningEffort: 'max' },
+    health: { connected: true },
   };
   await respond(fresh);
   assert.equal(stateReplies.length, 2);
   const assertFreshDisplay = () => {
-    assert.match(node('tab-content').innerHTML, /5h 剩 84%/);
     assert.match(node('tab-content').innerHTML, />剩 84%<\/span>/);
-    assert.match(node('tab-content').innerHTML, /默认 \(live-model\)[\s\S]*Live Model/);
-    assert.match(node('top-sub').textContent, /scoped-model \/ max/);
+    assert.match(node('tab-content').innerHTML, /跟随 config.toml \(live-model\)[\s\S]*Live Model/);
+    assert.equal(node('top-sub').textContent, '已连接');
   };
   assertFreshDisplay();
-  assertButtons(true);
+  assertButton(true);
   stateReplies.shift()(Response.json(snapshot));
   await settle();
   assertFreshDisplay();
@@ -2948,28 +2947,33 @@ test('Sidecar quota buttons share a refresh across polls, show the result immedi
   holdState = false;
   stateReplies.shift()(Response.json(snapshot));
   await settle();
-  assertButtons(false);
-  assert.equal(node('toast-box').textContent, '已刷新最新官方配额');
+  assertButton(false);
+  assert.equal(node('toast-box').textContent, '已刷新模型、配额与连接状态');
 
-  click('refresh-quota');
-  click('wb-refresh-quota');
+  showTab('monitor');
+  assert.match(node('mon-control-slot').innerHTML, /scoped-model \/ max/);
+  assert.match(node('access-quota').innerHTML, />5h 84%</);
+  showTab('settings');
+  click('btn-refresh-top');
   click('btn-refresh-top');
   assert.deepEqual(posts, [request, request]);
-  assertButtons(true);
+  assertButton(true);
   await respond({ error: 'app-server disconnected' }, 500);
   assertFreshDisplay();
-  assertButtons(false);
+  assertButton(false);
   assert.equal(node('toast-box').textContent, '刷新失败: app-server disconnected');
 
   click('btn-refresh-top');
-  click('refresh-quota');
+  click('btn-refresh-top');
   assert.deepEqual(posts, [request, request, request]);
-  assertButtons(true);
+  assertButton(true);
   snapshot = { ...snapshot, quota: { secondary: { remainingPercent: 52, windowHours: 168 } } };
   await respond({ quota: snapshot.quota });
-  assertButtons(false);
-  assert.match(node('tab-content').innerHTML, /周 剩 52%/);
-  assert.equal(node('toast-box').textContent, '已更新模型、思考档位与额度');
+  assertButton(false);
+  assert.match(node('tab-content').innerHTML, /7 天周额度[\s\S]*剩 52%/);
+  showTab('monitor');
+  assert.match(node('access-quota').innerHTML, />周 52%</);
+  assert.equal(node('toast-box').textContent, '已刷新模型、配额与连接状态');
 });
 
 test('Sidecar starts polling with a pending workspace lookup and picks up a late host conversation ID', async () => {
@@ -3049,7 +3053,7 @@ test('Sidecar offers one smart preset per selector and shows actual parameters f
       assert.match(control(), /当前生效：<strong>智能选模 \/ medium<\/strong>/);
       await choose('wb-effort-sel', AGENT_AUTO);
       checkOptions(control(), 'wb-effort-sel', effortLabel, true);
-      assert.match(node('top-sub').textContent, /智能选模 \/ 智能调档 \(≤max\).*空闲/);
+      assert.match(control(), /当前生效：<strong>智能选模 \/ 智能调档 \(≤max\)<\/strong>/);
 
       await panel.showTab('settings');
       checkOptions(settings(), 'set-default-model', modelLabel, false);
@@ -3060,23 +3064,77 @@ test('Sidecar offers one smart preset per selector and shows actual parameters f
       checkOptions(settings(), 'set-default-effort', effortLabel, true);
       assert.equal(hub.store.getSettings().defaultModel, 'agent');
       assert.equal(hub.store.getSettings().defaultReasoningEffort, 'agent');
+      await panel.showTab('monitor');
       node('wb-sync-toml').dispatchEvent(new Event('click'));
       await panel.flush();
       assert.equal(node('toast-box').textContent, '智能选择模式仅保存在插件内，无需写入 config.toml');
       assert.equal(write.mock.callCount(), 0);
 
-      await panel.showTab('monitor');
       await choose('wb-model-sel', '');
       await choose('wb-effort-sel', '');
       assert.match(control(), /默认 \(智能选模\)/);
       assert.match(control(), /默认 \(智能调档 \(≤max\)\)/);
       hub.store.createJob({ jobId: 'smart-job', conversationId, model: 'gpt-6.2-sol', reasoningEffort: 'medium' });
       await panel.poll();
-      assert.match(node('top-sub').textContent, /智能选模 \/ 智能调档 \(≤max\).*运行中 1 项/);
+      assert.match(node('mon-active-slot').innerHTML, /运行中的 Codex 任务 \(1\)/);
       assert.match(node('mon-active-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
       assert.match(node('mon-inspector-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
       await panel.showTab('history');
       assert.match(node('hist-list-slot').innerHTML, /class="badge">智能选模 · 智能调档 \(≤max\)<\/span>/);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Sidecar keeps the access switch scoped and stable while welcome windows edit defaults in settings', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const sync = t.mock.method(hub, 'syncSettingsToConfigToml', async () => ({ synced: true }));
+    const panel = mountSidecarFixture(hub, '');
+    const { node } = panel;
+    try {
+      await panel.flush();
+      assert.equal(node('btn-toggle-codex').disabled, true);
+      assert.equal(node('wb-model-sel'), null);
+      await panel.showTab('settings');
+      const lock = node('set-default-lock');
+      lock.checked = false;
+      lock.dispatchEvent(new Event('change'));
+      await panel.flush();
+      assert.equal(hub.store.getSettings().defaultUiLockOverride, false);
+      node('set-sync-toml').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.deepEqual(sync.mock.calls[0].arguments, [undefined]);
+
+      panel.window.sidecar.conversationId = '12345678-window-a';
+      await panel.poll();
+      assert.equal(node('set-sync-toml'), null);
+      await panel.showTab('monitor');
+      const toggle = node('btn-toggle-codex');
+      assert.equal(node('access-id').textContent, '#12345678');
+      assert.equal(toggle.getAttribute('role'), 'switch');
+      assert.equal(toggle.getAttribute('aria-checked'), 'false');
+      toggle.focus();
+      toggle.dispatchEvent(new Event('click'));
+      toggle.dispatchEvent(new Event('click'));
+      assert.equal(toggle.disabled, true);
+      await panel.flush();
+      await panel.poll();
+      assert.equal(node('btn-toggle-codex'), toggle);
+      assert.equal(toggle.getAttribute('aria-checked'), 'true');
+      assert.equal(toggle.disabled, false);
+      assert.equal(node('access-paused').hidden, true);
+      assert.deepEqual(panel.requests.filter((r) => r.path === '/api/access'), [
+        { path: '/api/access', body: { conversationId: '12345678-window-a', enabled: true } },
+      ]);
+
+      panel.window.sidecar.conversationId = '87654321-window-b';
+      await panel.poll();
+      assert.equal(node('access-id').textContent, '#87654321');
+      assert.equal(toggle.getAttribute('aria-checked'), 'false');
+      assert.equal(node('access-paused').hidden, false);
     } finally {
       await hub.shutdown();
     }
@@ -3355,7 +3413,7 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
   const head = inspector().split('工作目录')[0];
   assert.match(head, /class="card-head inspector-head">\s*<div class="inspector-head-main">\s*<div class="row">/);
   assert.match(head, /id="btn-copy-prompt"[\s\S]*id="btn-copy-reply"[\s\S]*id="btn-inspector-bottom"[\s\S]*id="btn-job-cancel"[\s\S]*<div class="inspector-speed is-live"/);
-  assert.match(inspector(), /class="speed-main">⚡ 测速中…<\/div>\s*<div class="speed-sub">等待首轮推理返回/);
+  assert.match(inspector(), /class="speed-main">测速中…<\/div>\s*<div class="speed-sub">等待首轮推理返回/);
   assert.match(activeList(), /class="badge run">thinking · 2\.5s · 9\.5 tok\/s/);
   assert.match(inspector(), /Tokens: 输入 144059\s+<span title="缓存命中 142464 \/ 144059">\(缓存 98\.9%\)<\/span>\s+\/ 输出 42 \(思考 10\)/);
 
@@ -3369,12 +3427,12 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
 
   record = { ...job, phase: 'running_command' };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 命令执行中/);
+  assert.match(inspector(), /class="speed-main">命令执行中/);
 
   const streaming = { streamTps: 23.4, ttftMs: 350, samples: 0, estimated: true };
   record = { ...job, phase: 'responding', speed: streaming };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 23\.4 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 首响 0\.3s/);
+  assert.match(inspector(), /class="speed-main">23\.4 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 首响 0\.3s/);
   assert.match(activeList(), /class="badge run">responding · 2\.5s · 23\.4 tok\/s/);
 
   const exact = {
@@ -3384,23 +3442,23 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
   record = detail = { ...job, phase: 'responding', updatedAt: '2026-01-01T00:00:03Z',
     speed: { ...exact, streamTps: 48, estimated: true } };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 48\.0 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 均速 35\.5 · 峰值 40\.0/);
+  assert.match(inspector(), /class="speed-main">48\.0 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 均速 35\.5 · 峰值 40\.0/);
   assert.match(activeList(), /class="badge run">responding · 2\.5s · 40\.0 tok\/s/);
 
   record = { ...record, speed: exact };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 40\.0 tok\/s/);
+  assert.match(inspector(), /class="speed-main">40\.0 tok\/s/);
   assert.doesNotMatch(inspector(), /实时估算/);
 
   record = { ...record, phase: 'running_command' };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 40\.0 tok\/s<\/div>\s*<div class="speed-sub">上轮实测 · 命令执行中/);
+  assert.match(inspector(), /class="speed-main">40\.0 tok\/s<\/div>\s*<div class="speed-sub">上轮实测 · 命令执行中/);
 
   for (const status of ['completed', 'cancelled', 'failed']) {
     record = detail = { ...record, status, phase: status };
     await tick();
     assert.match(inspector(), /class="inspector-speed" title="输出 142 tok · 推理耗时 4\.0s · 首响 0\.3s"/);
-    assert.match(inspector(), /class="speed-main">⚡ 35\.5 tok\/s<\/div>\s*<div class="speed-sub">均速 · 峰值 40\.0 tok\/s/);
+    assert.match(inspector(), /class="speed-main">35\.5 tok\/s<\/div>\s*<div class="speed-sub">均速 · 峰值 40\.0 tok\/s/);
     assert.doesNotMatch(inspector(), /id="btn-job-cancel"/);
   }
 
@@ -3414,12 +3472,12 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
     { kind: 'message', ts: '2026-01-01T00:00:09.700Z' },
   ] };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 60\.0 tok\/s<\/div>\s*<div class="speed-sub">末轮实测 · 120 tok/);
+  assert.match(inspector(), /class="speed-main">60\.0 tok\/s<\/div>\s*<div class="speed-sub">末轮实测 · 120 tok/);
 
   record = { ...record, jobId: 'legacy-short-tail' };
   detail = { ...record, steps: [...detail.steps, { kind: 'command', ts: '2026-01-01T00:00:09.800Z' }] };
   await tick();
-  assert.match(inspector(), /class="speed-main">⚡ 12\.0 tok\/s<\/div>\s*<div class="speed-sub">平均产出 · 120 tok/);
+  assert.match(inspector(), /class="speed-main">12\.0 tok\/s<\/div>\s*<div class="speed-sub">平均产出 · 120 tok/);
 
   record = detail = { ...record, jobId: 'legacy-no-output', tokenUsage: null };
   await tick();
@@ -3499,7 +3557,7 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
     assert.equal(bottomFab.hidden, true);
   };
   await settle();
-  assert.match(root.innerHTML, /<div class="scroll-fab-group">\s*<button[^>]+id="btn-scroll-top"[^>]+hidden[^>]+aria-label="一键回到顶部"[^>]*>↑ 一键到顶<\/button>\s*<button[^>]+id="btn-scroll-bottom"[^>]+hidden[^>]+aria-label="一键下滑到底"/);
+  assert.match(root.innerHTML, /<div class="scroll-fab-group">\s*<button[^>]+id="btn-scroll-top"[^>]+hidden[^>]+aria-label="一键回到顶部"[^>]*><svg[^>]+aria-hidden="true"[\s\S]*?<\/svg><\/button>\s*<button[^>]+id="btn-scroll-bottom"[^>]+hidden[^>]+aria-label="一键下滑到底"/);
   assert.equal(topFab.hidden, true);
   assert.equal(bottomFab.hidden, true);
 

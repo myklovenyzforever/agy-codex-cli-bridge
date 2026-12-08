@@ -88,7 +88,7 @@ let pendingTheme = null;
 let savingCapsuleSettings = false;
 let toastTimer = null;
 let lastDynamicSig = '';
-let lastAccessSig = '';
+const pendingAccessWrites = new Set();
 let lastControlSig = '';
 let lastActiveListSig = '';
 let lastInspectorSig = '';
@@ -610,28 +610,23 @@ function parseColorLum(raw) {
   return null;
 }
 
-function resolveThemeMode() {
-  const pref = pendingTheme ?? state.settings?.uiTheme ?? 'auto';
-  if (pref === 'dark' || pref === 'light') return pref;
-  try {
-    const scheme = String(document.documentElement.style.getPropertyValue('color-scheme') || '').toLowerCase();
-    if (scheme.includes('light')) return 'light';
-    if (scheme.includes('dark')) return 'dark';
-    const hostBg = getComputedStyle(document.documentElement).getPropertyValue('--background');
-    const lum = parseColorLum(hostBg);
-    if (lum !== null) return lum > 140 ? 'light' : 'dark';
-    if (window.matchMedia?.('(prefers-color-scheme: light)').matches) return 'light';
-  } catch {}
-  return 'dark';
+function hostThemeMode() {
+  const root = document.documentElement;
+  const bg = root && window.getComputedStyle?.(root).getPropertyValue('--background');
+  const lum = parseColorLum(bg);
+  if (lum !== null) return lum > 140 ? 'light' : 'dark';
+  const scheme = root?.style?.getPropertyValue?.('color-scheme')?.trim();
+  if (scheme === 'dark' || scheme === 'light') return scheme;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 function applyTheme() {
-  const mode = resolveThemeMode();
-  document.documentElement?.setAttribute?.('data-cb-theme', mode);
-  if (document.body?.style) {
-    document.body.style.background = 'var(--cb-bg)';
-    document.body.style.color = 'var(--cb-text)';
-  }
+  const host = hostThemeMode();
+  const preference = pendingTheme ?? state.settings?.uiTheme ?? 'auto';
+  const mode = preference === 'auto' ? host : preference;
+  const root = document.documentElement;
+  root?.setAttribute?.('data-cb-theme', mode);
+  root?.setAttribute?.('data-cb-host-palette', String(mode === host));
 }
 
 window.addEventListener?.('message', (event) => {
@@ -640,46 +635,61 @@ window.addEventListener?.('message', (event) => {
   }
 });
 
+// Decorative line icons share a 16-unit grid. Labels stay on their controls.
+const iconPaths = {
+  bolt: 'm9.5 1.5-6.3 7.7h4.1l-.8 5.3 6.3-7.7H8.7z',
+  capsule: 'M5 4h6a4 4 0 0 1 0 8H5a4 4 0 0 1 0-8ZM6 4v8',
+  refresh: 'M13.4 6A5.5 5.5 0 1 0 13 11M13.4 2.5V6H10',
+  up: 'M8 13V3m-5 5 5-5 5 5',
+  down: 'M8 3v10m-5-5 5 5 5-5',
+  prompt: 'M6 3H3.5v11h9V3H10M6 2h4v3H6zM6 8h4m-4 3h3',
+  message: 'M2 3h12v8H7l-4 3v-3H2z',
+  reasoning: 'M5.5 11c0-2-2-2.4-2-5a4.5 4.5 0 0 1 9 0c0 2.6-2 3-2 5zM6 14h4',
+  file: 'M4 1.5h5l3.5 3.6V14H4zM9 2v4h3',
+  folder: 'M1.5 4h5l1.5 2h6.5v7h-13z',
+  plan: 'm2 4 1 1 2-2m2 1h7M2 8h2m3 0h7M2 12h2m3 0h7',
+  plug: 'M5.5 2v3m5-3v3M4 5h8v2a4 4 0 0 1-8 0zM8 11v3',
+  web: 'M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0ZM2 8h12M8 2q-5 6 0 12 5-6 0-12Z',
+  thread: 'M3 2v8a3 3 0 0 0 3 3h5m-3-3 3 3-3 2M3 6h8',
+  turn: 'm5 3 7 5-7 5z',
+};
+
+function lineIcon(name) {
+  return `<svg class="icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${iconPaths[name]}"/></svg>`;
+}
+
 function mountShell() {
   applyTheme();
   rootEl.innerHTML = `
     <header class="topbar">
       <div class="brand">
-        <svg class="brand-logo" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="OpenAI">
+        <svg class="brand-logo" width="16" height="16" viewBox="0 0 24 24" role="img" aria-label="OpenAI">
           <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
         </svg>
-        <button type="button" class="conn-bolt-btn" id="btn-test-conn" title="测试 Codex CLI 与 app-server 连接" aria-label="测试连接" aria-busy="false">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
-            <path d="M9.2 1.2L3.3 8.9h4.1l-.6 5.9 5.9-7.7H8.6l.6-5.9z"/>
-          </svg>
-        </button>
-        <div class="brand-text">
-          <h1>AGY-Codex-Bridge</h1>
-          <div class="sub" id="top-sub" role="button" tabindex="0" title="点击重试后台连接">正在连接本地 codex app-server...</div>
-        </div>
+        <h1>Codex</h1>
+        <button type="button" class="connection" id="top-sub" title="重试后台连接">连接中</button>
+        <button type="button" class="icon-btn" id="btn-test-conn" title="测试连接" aria-label="测试连接" aria-busy="false">${lineIcon('bolt')}</button>
       </div>
-      <div class="row">
+      <div class="top-actions">
         <nav class="tabs" id="tab-nav" role="tablist" aria-label="Codex Bridge 面板">
-          <button type="button" class="tab-btn active" id="tab-monitor" data-tab="monitor" role="tab" aria-selected="true" aria-controls="tab-content" tabindex="0">实时监控</button>
-          <button type="button" class="tab-btn" id="tab-history" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">调用记录</button>
-          <button type="button" class="tab-btn" id="tab-settings" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">模型设置</button>
+          <button type="button" class="tab-btn active" id="tab-monitor" data-tab="monitor" role="tab" aria-selected="true" aria-controls="tab-content" tabindex="0">监控</button>
+          <button type="button" class="tab-btn" id="tab-history" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">记录</button>
+          <button type="button" class="tab-btn" id="tab-settings" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-content" tabindex="-1">设置</button>
         </nav>
-        <button type="button" class="btn" id="btn-toggle-capsule">隐藏胶囊</button>
-        <button type="button" class="btn" id="btn-refresh-top">刷新</button>
+        <button type="button" class="icon-btn capsule-toggle" id="btn-toggle-capsule" aria-label="隐藏胶囊">${lineIcon('capsule')}<span id="capsule-toggle-label">隐藏胶囊</span></button>
+        <button type="button" class="icon-btn" id="btn-refresh-top" aria-label="刷新状态与配额" title="刷新状态与配额" aria-busy="false">${lineIcon('refresh')}</button>
       </div>
     </header>
     <section class="health-banner" id="health-banner" hidden aria-live="polite"></section>
-    <section class="access-banner" id="access-banner"></section>
     <div id="confirm-slot"></div>
     <main id="tab-content" role="tabpanel" aria-labelledby="tab-monitor"></main>
     <div class="scroll-fab-group">
-      <button type="button" class="scroll-fab" id="btn-scroll-top" hidden aria-label="一键回到顶部" title="一键回到顶部">↑ 一键到顶</button>
-      <button type="button" class="scroll-fab" id="btn-scroll-bottom" hidden aria-label="一键下滑到底" title="一键下滑到最底部查看最新进度与回复">↓ 一键到底</button>
+      <button type="button" class="scroll-fab" id="btn-scroll-top" hidden aria-label="一键回到顶部" title="一键回到顶部">${lineIcon('up')}</button>
+      <button type="button" class="scroll-fab" id="btn-scroll-bottom" hidden aria-label="一键下滑到底" title="一键下滑到最底部查看最新进度与回复">${lineIcon('down')}</button>
     </div>
     <div class="toast" id="toast-box" hidden role="status" aria-live="polite"></div>
   `;
 
-  updateAccessBanner();
   updateHealthBanner();
   updateCapsuleToggleButton();
   document.getElementById('btn-scroll-top')?.addEventListener?.('click', scrollToTop);
@@ -713,13 +723,6 @@ function mountShell() {
     void pollState(true);
   };
   document.getElementById('top-sub')?.addEventListener('click', retryPoll);
-  document.getElementById('top-sub')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      retryPoll();
-    }
-  });
-
   document.getElementById('btn-test-conn')?.addEventListener('click', testPanelConnection);
 
   document.getElementById('btn-toggle-capsule')?.addEventListener('click', toggleCapsule);
@@ -751,7 +754,9 @@ function updateCapsuleToggleButton() {
   const cid = getCurrentConvId();
   const hidden = !isCurrentConvCapsuleVisible(cid);
   const label = hidden ? '显示胶囊' : '隐藏胶囊';
-  if (button.textContent !== label) button.textContent = label;
+  const caption = document.getElementById('capsule-toggle-label');
+  if (caption && caption.textContent !== label) caption.textContent = label;
+  button.setAttribute('aria-label', label);
   button.setAttribute('aria-pressed', String(hidden));
   button.setAttribute('title', cid
     ? (hidden ? '当前对话窗口已隐藏悬浮胶囊，点击恢复显示' : '隐藏当前对话窗口的悬浮胶囊（不影响其他对话窗口）')
@@ -780,10 +785,8 @@ async function saveCapsuleSettings(body, message) {
   if (savingCapsuleSettings) return;
   savingCapsuleSettings = true;
   updateCapsuleToggleButton();
-  for (const id of ['set-dock', 'set-default-capsule']) {
-    const select = document.getElementById(id);
-    if (select) select.disabled = true;
-  }
+  const dock = document.getElementById('set-dock');
+  if (dock) dock.disabled = true;
   try {
     const result = await api('/api/settings', { method: 'POST', body });
     if (body.conversationId) {
@@ -803,15 +806,10 @@ async function saveCapsuleSettings(body, message) {
   } finally {
     savingCapsuleSettings = false;
     updateCapsuleToggleButton();
-    for (const [id, value] of [
-      ['set-dock', selectedDefaultCapsuleDockMode(state.settings)],
-      ['set-default-capsule', String(isDefaultCapsuleVisible(state.settings))],
-    ]) {
-      const select = document.getElementById(id);
-      if (select) {
-        select.value = value;
-        select.disabled = false;
-      }
+    const current = document.getElementById('set-dock');
+    if (current) {
+      current.value = selectedDefaultCapsuleDockMode(state.settings);
+      current.disabled = false;
     }
   }
 }
@@ -854,12 +852,12 @@ async function testPanelConnection(event) {
     await pollState(true);
     if (cid === getCurrentConvId()) {
       button.classList.add('is-ok');
-      showToast(`⚡ ${result.message || '连接正常'}`);
+      showToast(`${result.message || '连接正常'}`);
     }
   } catch (err) {
     if (cid === getCurrentConvId()) {
       button.classList.add('is-err');
-      showToast(`⚡ 连接失败：${err.message}`);
+      showToast(`连接失败：${err.message}`);
     }
   } finally {
     button.classList.remove('is-testing');
@@ -937,46 +935,37 @@ function updateHealthBanner() {
 }
 
 function updateAccessBanner() {
-  const el = document.getElementById('access-banner');
-  if (!el) return;
+  const bar = document.getElementById('access-banner');
+  if (!bar) return;
   const cid = getCurrentConvId();
-  const isOn = Boolean(cid && currentAccess(cid));
-  const sig = `${isOn ? '1' : '0'}|${cid}`;
-  if (sig === lastAccessSig && el.firstChild) return;
-  lastAccessSig = sig;
-  el.className = `access-banner ${isOn ? 'is-on' : 'is-off'}`;
-  el.innerHTML = `
-    <div>
-      <div class="access-title">
-        <span>当前对话调用 Codex 开关</span>
-        <span class="badge ${isOn ? 'ok' : 'fail'}">${isOn ? '已开启 · 可调用' : '已关闭 · 已拦截'}</span>
-        ${cid ? `<code style="font-size:11px;">对话 #${esc(cid.slice(0, 8))}</code>` : '<span class="muted">等待对话标识</span>'}
-      </div>
-      <div class="access-desc">
-        ${isOn
-          ? '开启状态：当前对话期间每一轮都可直接调用 Codex，写代码、改代码与排错任务将优先交给 Codex（点关即停）。'
-          : '关闭状态：当前对话禁止调用 Codex，所有 codex_run 请求都会被后端直接拦截。'}
-      </div>
-    </div>
-    <button type="button" class="switch-btn ${isOn ? 'is-on' : 'is-off'}" id="btn-toggle-codex" ${cid ? '' : 'disabled'}>
-      <span class="switch-track"><span class="switch-knob"></span></span>
-      <span>${isOn ? '已开启 · 点此关闭' : '已关闭 · 点此开启'}</span>
-    </button>
-  `;
-  document.getElementById('btn-toggle-codex')?.addEventListener('click', async () => {
-    const target = getCurrentConvId();
-    if (!target) return;
-    const nextEnabled = !currentAccess(target);
-    try {
-      const res = await updateAccessApi({ conversationId: target, enabled: nextEnabled });
-      if (!applyConfigResponse(res, target)) return;
-      updateAccessBanner();
-      updateTopSub();
-      showToast(nextEnabled ? '已开启：当前对话已全程允许并优先使用 Codex' : '已关闭：当前对话已禁止调用 Codex');
-    } catch (err) {
-      showToast(`开关切换失败: ${err.message}`);
-    }
-  });
+  const enabled = Boolean(cid && currentAccess(cid));
+  const button = document.getElementById('btn-toggle-codex');
+  button.disabled = !cid || pendingAccessWrites.has(cid);
+  button.setAttribute('aria-checked', String(enabled));
+  toggleClass(bar, 'is-on', enabled);
+  document.getElementById('access-id').textContent = cid ? `#${cid.slice(0, 8)}` : '待识别';
+  document.getElementById('access-paused').hidden = enabled || !cid;
+  const inline = document.getElementById('access-quota');
+  const quotaHtml = renderQuotaInlineHtml();
+  if (inline.innerHTML !== quotaHtml) inline.innerHTML = quotaHtml;
+}
+
+async function toggleConversationAccess() {
+  const cid = getCurrentConvId();
+  if (!cid || pendingAccessWrites.has(cid)) return;
+  const enabled = !currentAccess(cid);
+  pendingAccessWrites.add(cid);
+  updateAccessBanner();
+  try {
+    const res = await updateAccessApi({ conversationId: cid, enabled });
+    if (!applyConfigResponse(res, cid)) return;
+    showToast(enabled ? '当前对话已开启 Codex 调用' : '当前对话已暂停 Codex 调用');
+  } catch (err) {
+    showToast(`开关切换失败：${err.message}`);
+  } finally {
+    pendingAccessWrites.delete(cid);
+    updateAccessBanner();
+  }
 }
 
 function agentAutoModes(conv, effective = conv?.effectiveDefaults) {
@@ -990,24 +979,17 @@ function agentAutoModes(conv, effective = conv?.effectiveDefaults) {
 function updateTopSub() {
   const el = document.getElementById('top-sub');
   if (!el) return;
-  const eff = state.effectiveDefaults || {};
-  const cid = getCurrentConvId();
-  const auto = agentAutoModes(panelConfig(cid), eff);
-  const model = auto.model ? AUTO_MODEL_LABEL : (eff.model || '默认');
-  const effort = auto.effort ? AUTO_EFFORT_LABEL : (eff.reasoningEffort || '默认');
-  const activeCount = cid && cid === state.conversationId ? (state.conversationActiveJobs || []).length : 0;
-  const health = getHealthState();
-  const connected = health.connected ? 'app-server 已连接' : 'app-server 按需连接';
-  const accessTxt = !cid ? '等待对话标识' : currentAccess(cid) ? '当前对话已开' : '当前对话已关';
-  const prefix = pollFailureCount >= 2 ? '后台轮询连接中断 · 点击刷新重试' : '';
-  el.textContent = [prefix, `${accessTxt} · ${connected} · ${model} / ${effort}`, activeCount > 0 ? `运行中 ${activeCount} 项` : '空闲'].filter(Boolean).join(' · ');
-  toggleClass(el, 'is-disconnected', pollFailureCount >= 2);
+  const interrupted = pollFailureCount >= 2;
+  const connected = Boolean(getHealthState().connected);
+  el.textContent = interrupted ? '轮询中断 · 重试' : connected ? '已连接' : '按需连接';
+  toggleClass(el, 'is-disconnected', interrupted);
+  toggleClass(el, 'is-connected', connected && !interrupted);
 }
 
 const sandboxChoices = [
-  ['read-only', '只读安全 (read-only)'],
-  ['workspace-write', '工作区可写 (workspace-write)'],
-  ['danger-full-access', '完全放行 (danger-full-access)'],
+  ['read-only', '只读'],
+  ['workspace-write', '工作区'],
+  ['danger-full-access', '完全放行'],
 ];
 
 function modelOptions(selected) {
@@ -1027,70 +1009,51 @@ function effortOptions(model, selected) {
 }
 
 function panelConfig(cid) {
-  if (cid) return state.conversationState?.conversationId === cid ? state.conversationState : state.conversationStates?.[cid] || {};
-  const s = state.settings || {};
-  return { model: s.defaultModel, reasoningEffort: s.defaultReasoningEffort, sandbox: s.defaultSandbox, uiLockOverride: s.defaultUiLockOverride };
+  return state.conversationState?.conversationId === cid ? state.conversationState : state.conversationStates?.[cid] || {};
 }
 
-function renderControlBarHtml() {
-  const cid = getCurrentConvId();
+function renderControlBarHtml(cid) {
   const settings = state.settings || {};
   const conv = panelConfig(cid);
   const eff = conv.effectiveDefaults || (cid === state.conversationId ? state.effectiveDefaults : {}) || {};
-  const defaultModel = (cid && settings.defaultModel) || state.configDefaults?.model || 'auto';
-  const defaultEffort = (cid && settings.defaultReasoningEffort) || state.configDefaults?.model_reasoning_effort || 'auto';
+  const defaultModel = settings.defaultModel || state.configDefaults?.model || 'auto';
+  const defaultEffort = settings.defaultReasoningEffort || state.configDefaults?.model_reasoning_effort || 'auto';
   const sandbox = conv.sandbox || eff.sandbox || settings.defaultSandbox || 'workspace-write';
   const locked = (typeof conv.uiLockOverride === 'boolean' ? conv.uiLockOverride : settings.defaultUiLockOverride) !== false;
   const auto = agentAutoModes(conv, eff);
   const effectiveModel = auto.model ? AUTO_MODEL_LABEL : (eff.model || conv.effectiveModel || conv.model || defaultModel);
   const effectiveEffort = auto.effort ? AUTO_EFFORT_LABEL : (eff.reasoningEffort || conv.effectiveReasoningEffort || conv.reasoningEffort || defaultEffort);
-  const modelSource = !cid ? '全局默认' : conv.model ? '当前对话独立配置' : settings.defaultModel ? '继承全局默认' : 'config.toml';
-  const effortSource = !cid ? '全局默认' : conv.reasoningEffort ? '当前对话独立配置' : settings.defaultReasoningEffort ? '继承全局默认' : 'config.toml';
+  const modelSource = conv.model ? '当前对话独立配置' : settings.defaultModel ? '继承全局默认' : 'config.toml';
+  const effortSource = conv.reasoningEffort ? '当前对话独立配置' : settings.defaultReasoningEffort ? '继承全局默认' : 'config.toml';
 
   return `
     <section class="card">
-      <div class="card-head">
-        <div class="row"><span class="card-title">当前对话模型与思考档位</span>
-          <span class="badge">${cid ? `对话 #${esc(cid.slice(0, 8))} 独立配置` : '全局默认配置'}</span>
-        </div>
-        <div class="row">
-          <label class="row muted" style="cursor:pointer;">
-            <input type="checkbox" id="wb-chk-lock" ${locked ? 'checked' : ''} style="width:auto;" />
-            <span>UI 选择优先覆盖</span>
-          </label>
-          ${cid ? '<button type="button" class="btn" id="wb-set-default">将当前生效配置设为默认</button>' : ''}
-          <button type="button" class="btn" id="wb-sync-toml">同步到 config.toml</button>
-        </div>
-      </div>
-      <div class="effective-summary">当前生效：<strong>${esc(effectiveModel)} / ${esc(effectiveEffort)}</strong> · 来源：模型=${esc(modelSource)}，档位=${esc(effortSource)}</div>
+      <div class="card-head"><h2 class="card-title">当前对话配置</h2></div>
       <div class="grid-2">
-        <div>
-          <div class="muted" style="margin-bottom:4px;">当前模型（下一次调度自动采用）</div>
-          <select id="wb-model-sel">
-            <option value="">默认 (${esc(defaultModel === AGENT_AUTO ? AUTO_MODEL_LABEL : defaultModel)})</option>
-            ${modelOptions(conv.model)}
-          </select>
-        </div>
-        <div>
-          <div class="muted" style="margin-bottom:4px;">思考档位 (Reasoning Effort)</div>
-          <select id="wb-effort-sel">
-            <option value="">默认 (${esc(defaultEffort === AGENT_AUTO ? AUTO_EFFORT_LABEL : defaultEffort)})</option>
-            ${effortOptions(conv.model || defaultModel, conv.reasoningEffort)}
-          </select>
-        </div>
+        <label>模型<select id="wb-model-sel">
+          <option value="">默认 (${esc(defaultModel === AGENT_AUTO ? AUTO_MODEL_LABEL : defaultModel)})</option>
+          ${modelOptions(conv.model)}
+        </select></label>
+        <label>思考档位<select id="wb-effort-sel">
+          <option value="">默认 (${esc(defaultEffort === AGENT_AUTO ? AUTO_EFFORT_LABEL : defaultEffort)})</option>
+          ${effortOptions(conv.model || defaultModel, conv.reasoningEffort)}
+        </select></label>
       </div>
-      <div class="row" style="justify-content:space-between;">
-        <div class="chips" id="wb-sandbox-chips">
-          ${sandboxChoices.map(([sb, lbl]) => `
-            <button type="button" class="chip ${sandbox === sb ? 'active' : ''}" data-sandbox="${sb}">${lbl}</button>
-          `).join('')}
-          ${cid && conv.sandbox ? '<button type="button" class="chip" data-sandbox="">跟随默认沙盒</button>' : ''}
+      <div class="sandbox-row">
+        <span class="field-label" id="sandbox-label">沙盒权限</span>
+        <div class="segments" id="wb-sandbox-chips" role="group" aria-labelledby="sandbox-label">
+          ${sandboxChoices.map(([sb, label]) => `<button type="button" data-sandbox="${sb}" aria-pressed="${sandbox === sb}" title="${sb}">${label}</button>`).join('')}
         </div>
+        ${conv.sandbox ? '<button type="button" class="btn ghost" id="wb-inherit-sandbox">跟随默认</button>' : ''}
+      </div>
+      <div class="control-foot">
+        <label class="check-label" title="优先使用界面中选择的模型与档位"><input type="checkbox" id="wb-chk-lock" ${locked ? 'checked' : ''} />UI 优先</label>
         <div class="row">
-          <span class="muted">${renderQuotaInlineHtml()}</span>
-          <button type="button" class="btn" id="wb-refresh-quota" style="padding:2px 8px;font-size:11.5px;" title="立即刷新剩余额度">↻ 刷新额度</button>
+          <button type="button" class="btn ghost" id="wb-set-default" title="将当前生效配置设为新对话默认">设为默认</button>
+          <button type="button" class="btn ghost" id="wb-sync-toml" title="同步到 config.toml">同步 TOML</button>
         </div>
       </div>
+      <div class="config-source">当前生效：<strong>${esc(effectiveModel)} / ${esc(effectiveEffort)}</strong> · ${modelSource === effortSource ? esc(modelSource) : `模型：${esc(modelSource)} · 档位：${esc(effortSource)}`}</div>
     </section>
   `;
 }
@@ -1131,34 +1094,28 @@ function connectionQuotaForPanel(quota) {
 
 function renderQuotaInlineHtml() {
   const q = state.quota;
-  if (!q) return '额度待刷新';
-  const parts = [];
-  if (q.primary) parts.push(`${quotaWinLabel(q.primary, true, '主')} 剩 ${q.primary.remainingPercent}% (${fmtReset(q.primary.resetsAt)})`);
-  if (q.secondary) parts.push(`${quotaWinLabel(q.secondary, true, '周')} 剩 ${q.secondary.remainingPercent}% (${fmtReset(q.secondary.resetsAt)})`);
+  if (!q) return '额度待更新';
+  const windows = [q.primary, q.secondary].filter((win) => win?.remainingPercent != null);
+  const win = windows.sort((a, b) => a.remainingPercent - b.remainingPercent)[0];
   const warning = quotaWarningText(q);
-  const warningBadge = warning ? `<span class="badge ${warning === '额度已耗尽' ? 'fail' : 'warn'}">${esc(warning)}</span>` : '';
-  const freshness = q.fetchedAt
-    ? `<span class="quota-freshness" data-relative-time="${q.fetchedAt}" data-relative-prefix="更新于 ">${esc(quotaFreshnessText(q))}</span>`
-    : '<span class="quota-freshness">尚未更新</span>';
-  return `${warningBadge}<span>${esc(parts.join(' · ') || q.planType || 'Codex')}</span>${freshness}`;
+  if (!win) return esc(warning || q.planType || '额度待更新');
+  const label = quotaWinLabel(win, true, win === q.secondary ? '周' : '主');
+  const rem = Math.min(100, Math.max(0, Number(win.remainingPercent) || 0));
+  const title = [warning, `${label}额度剩余 ${rem}%`, fmtReset(win.resetsAt), quotaFreshnessText(q)].filter(Boolean).join(' · ');
+  return `<span class="quota-mini${warning ? ' is-low' : ''}" title="${esc(title)}">${esc(label)} ${rem}%<span class="q-bar" aria-hidden="true"><span class="q-fill" style="width:${rem}%"></span></span></span>`;
 }
 
-function updateQuotaRefreshButtons() {
-  for (const id of ['wb-refresh-quota', 'refresh-quota', 'btn-refresh-top']) {
-    const button = document.getElementById(id);
-    if (!button) continue;
-    button.disabled = refreshingQuota;
-    if (id === 'wb-refresh-quota') button.textContent = refreshingQuota ? '刷新中…' : '↻ 刷新额度';
-    if (id === 'refresh-quota') button.textContent = refreshingQuota ? '刷新中…' : '刷新额度';
-  }
+function updateQuotaRefreshButton() {
+  const button = document.getElementById('btn-refresh-top');
+  button.disabled = refreshingQuota;
+  button.setAttribute('aria-busy', String(refreshingQuota));
 }
 
-async function refreshPanelQuota(event) {
+async function refreshPanelQuota() {
   if (refreshingQuota) return;
   const cid = getCurrentConvId();
-  const fromHeader = event.currentTarget.id === 'btn-refresh-top';
   refreshingQuota = true;
-  updateQuotaRefreshButtons();
+  updateQuotaRefreshButton();
   try {
     const res = await api('/api/refresh', { method: 'POST', body: { conversationId: cid || undefined } });
     if (res.quota !== undefined) state.quota = res.quota;
@@ -1171,12 +1128,12 @@ async function refreshPanelQuota(event) {
     }
     renderActiveTab();
     await pollState(true);
-    showToast(fromHeader ? '已更新模型、思考档位与额度' : '已刷新最新官方配额');
+    showToast('已刷新模型、配额与连接状态');
   } catch (err) {
     showToast(`刷新失败: ${err.message}`);
   } finally {
     refreshingQuota = false;
-    updateQuotaRefreshButtons();
+    updateQuotaRefreshButton();
   }
 }
 
@@ -1185,13 +1142,13 @@ function renderQuotaCardHtml() {
   const warning = quotaWarningText(q);
   const row = (label, win) => {
     if (!win) return '';
-    const rem = win.remainingPercent ?? 0;
+    const rem = Math.max(0, Math.min(100, Number(win.remainingPercent) || 0));
     const cls = rem <= 15 ? 'q-fill err' : rem <= 35 ? 'q-fill warn' : 'q-fill';
     return `
-      <div class="row">
-        <span style="width:78px;" class="muted">${esc(label)}</span>
-        <div class="q-bar"><div class="${cls}" style="width:${Math.max(2, rem)}%"></div></div>
-        <span style="min-width:58px;">剩 ${rem}%</span>
+      <div class="quota-row">
+        <span class="muted">${esc(label)}</span>
+        <div class="q-bar"><div class="${cls}" style="width:${rem}%"></div></div>
+        <span>剩 ${rem}%</span>
         <span class="muted">${esc(fmtReset(win.resetsAt))}</span>
       </div>
     `;
@@ -1202,15 +1159,14 @@ function renderQuotaCardHtml() {
         <div class="row">
           <span class="card-title">Codex 官方配额 (${esc(q.planType || 'ChatGPT')})</span>
           ${warning ? `<span class="badge ${warning === '额度已耗尽' ? 'fail' : 'warn'}">${esc(warning)}</span>` : ''}
-          ${q.resetCreditsAvailable > 0 ? `<span class="badge ok">含 ${q.resetCreditsAvailable} 次重置券</span>` : ''}
-          <span class="quota-freshness" ${q.fetchedAt ? `data-relative-time="${q.fetchedAt}" data-relative-prefix="更新于 "` : ''}>${esc(quotaFreshnessText(q))}</span>
+          ${q.resetCreditsAvailable > 0 ? `<span class="badge ok">含 ${esc(q.resetCreditsAvailable)} 次重置券</span>` : ''}
+          <span class="quota-freshness" ${q.fetchedAt ? `data-relative-time="${esc(q.fetchedAt)}" data-relative-prefix="更新于 "` : ''}>${esc(quotaFreshnessText(q))}</span>
         </div>
-        <button type="button" class="btn" id="refresh-quota">刷新额度</button>
       </div>
       ${q.primary || q.secondary ? `
         ${row(quotaWinLabel(q.primary, false, '主窗口'), q.primary)}
         ${row(quotaWinLabel(q.secondary, false, '7 天周额度'), q.secondary)}
-      ` : '<div class="muted">暂无配额数据，点击右上角「刷新额度」立即拉取。</div>'}
+      ` : '<div class="muted">暂无配额数据，可从顶栏刷新。</div>'}
     </section>
   `;
 }
@@ -1239,12 +1195,12 @@ function deriveJobSpeed(job) {
 
     const streaming = speed?.streamTps > 0;
     const tps = streaming ? speed.streamTps : lastTps;
-    if (!(tps > 0)) return { text: '测速中…', sub: '等待首轮推理返回', live: true, title };
+    if (!(tps > 0)) return { text: '测速中…', sub: '等待首轮推理返回', title };
     const stats = speed.samples > 1
       ? `均速 ${speed.avgTps.toFixed(1)} · 峰值 ${speed.peakTps.toFixed(1)}`
       : firstResponse;
     const label = streaming ? (speed.estimated ? '实时估算' : '实时') : '上轮实测';
-    return { tps, sub: [label, stats].filter(Boolean).join(' · '), live: true, title };
+    return { tps, sub: [label, stats].filter(Boolean).join(' · '), title };
   }
 
   if (speed?.avgTps > 0) {
@@ -1423,14 +1379,14 @@ function renderJobPlanHtml(job) {
     const status = String(typeof step === 'object' ? step?.status || step?.state || '' : '').toLowerCase();
     const done = ['done', 'completed', 'complete', 'finished', 'success'].includes(status);
     const current = ['in_progress', 'in-progress', 'running', 'active', 'current'].includes(status);
-    return `<li class="plan-step ${done ? 'is-done' : current ? 'is-current' : ''}"><span class="plan-mark">${done ? '✓' : current ? '▶' : '○'}</span><span>${esc(text)}</span></li>`;
+    return `<li class="plan-step ${done ? 'is-done' : current ? 'is-current' : ''}"><span class="plan-mark" role="img" aria-label="${done ? '已完成' : current ? '进行中' : '待执行'}">${done ? '✓' : current ? '●' : '○'}</span><span>${esc(text)}</span></li>`;
   }).join('');
   return `<div class="job-plan"><div class="job-plan-title">执行计划</div><ol class="plan-list">${items}</ol></div>`;
 }
 
 function renderJobInspectorHtml(job, emptyMessage) {
   if (!job) {
-    return `<section class="card"><div class="muted">${esc(emptyMessage)}</div></section>`;
+    return `<section class="empty-state">${lineIcon('message')}<span>${esc(emptyMessage)}</span></section>`;
   }
 
   const badgeCls = job.status === 'running' ? 'run' : job.status === 'completed' ? 'ok' : 'fail';
@@ -1547,7 +1503,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
     if (emptyReasonBatch > 0) {
       timelineBlocks.push(`
         <div class="tl-note">
-          <span>💭 深度思考中（完成 ${emptyReasonBatch} 轮内部推理）</span>
+          <span>${lineIcon('reasoning')} 深度思考中（完成 ${emptyReasonBatch} 轮内部推理）</span>
         </div>
       `);
       emptyReasonBatch = 0;
@@ -1587,7 +1543,6 @@ function renderJobInspectorHtml(job, emptyMessage) {
               <span class="tl-chevron">›</span>
             </summary>
             <div class="tl-card-body">
-              <div class="muted" style="font-weight:700;">操作说明：${esc(label)}</div>
               ${cmd ? `
                 <div>
                   <div class="tl-sec-lbl">完整执行命令 / 代码</div>
@@ -1636,7 +1591,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
           </details>
         `);
       } else {
-        timelineBlocks.push(`<div class="tl-note"><span>📝 ${esc(label)}</span><span>${timeStr}</span></div>`);
+        timelineBlocks.push(`<div class="tl-note"><span>${lineIcon('file')} ${esc(label)}</span><span>${timeStr}</span></div>`);
       }
       return;
     }
@@ -1655,7 +1610,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
         timelineBlocks.push(`
           <div class="tl-msg">
             <div class="tl-msg-head">
-              <span>💬 Codex 阶段说明 (${textBody.length} 字)</span>
+              <span>${lineIcon('message')} Codex 阶段说明 (${textBody.length} 字)</span>
               <span class="muted">${timeStr}</span>
             </div>
             <div class="tl-msg-body">${esc(textBody.slice(0, 220))}...</div>
@@ -1674,7 +1629,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
         timelineBlocks.push(`
           <div class="tl-msg">
             <div class="tl-msg-head">
-              <span>💬 Codex 说明</span>
+              <span>${lineIcon('message')} Codex 说明</span>
               <span class="muted">${timeStr}</span>
             </div>
             <div class="tl-msg-body">${esc(textBody)}</div>
@@ -1694,7 +1649,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
       timelineBlocks.push(`
         <details class="tl-card tl-reason" data-detail-key="${esc(detKey)}" ${isDetailOpen(detKey, false) ? 'open' : ''}>
           <summary>
-            <span>💭</span>
+            <span>${lineIcon('reasoning')}</span>
             <span class="tl-title-prose">${esc(label)}</span>
             <span class="muted">${timeStr}</span>
             <span class="tl-chevron">›</span>
@@ -1708,7 +1663,8 @@ function renderJobInspectorHtml(job, emptyMessage) {
     }
 
     flushEmptyReason();
-    const icon = kind === 'plan' ? '🧭' : kind === 'steer' ? '⚡' : kind === 'mcpToolCall' ? '🔌' : kind === 'webSearch' ? '🌐' : kind === 'system' ? '🔌' : kind === 'thread' ? '🧵' : kind === 'turn' ? '▶' : '•';
+    const stepIcon = { plan: 'plan', steer: 'bolt', mcpToolCall: 'plug', webSearch: 'web', system: 'plug', thread: 'thread', turn: 'turn' }[kind];
+    const icon = Object.hasOwn(iconPaths, stepIcon) ? lineIcon(stepIcon) : '';
     if (kind === 'system' && /Connecting to local codex/i.test(label)) label = '连接本机 Codex 服务 (codex app-server)';
     else if (kind === 'thread' && /^Starting thread/i.test(label)) label = label.replace(/^Starting thread/i, '新建 Codex 会话');
     else if (kind === 'thread' && /^Resuming thread/i.test(label)) label = label.replace(/^Resuming thread/i, '继续原有 Codex 会话');
@@ -1768,13 +1724,13 @@ function renderJobInspectorHtml(job, emptyMessage) {
           <div class="row">
             <button type="button" class="btn" id="btn-copy-prompt">复制 Prompt</button>
             <button type="button" class="btn" id="btn-copy-reply">复制回复</button>
-            <button type="button" class="btn" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
+            <button type="button" class="btn ghost" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
             ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}" ${cancelPending.has(job.jobId) ? 'disabled' : ''}>${cancelPending.has(job.jobId) ? '中止中…' : '中止任务'}</button>` : ''}
           </div>
         </div>
         ${speed ? `
-          <div class="inspector-speed${speed.live ? ' is-live' : ''}"${speed.title ? ` title="${esc(speed.title)}"` : ''}>
-            <div class="speed-main">⚡ ${speed.tps != null ? `${speed.tps.toFixed(1)} <span class="speed-unit">tok/s</span>` : esc(speed.text)}</div>
+          <div class="inspector-speed${job.status === 'running' ? ' is-live' : ''}"${speed.title ? ` title="${esc(speed.title)}"` : ''}>
+            <div class="speed-main">${speed.tps != null ? `${speed.tps.toFixed(1)} <span class="speed-unit">tok/s</span>` : esc(speed.text)}</div>
             ${speed.sub ? `<div class="speed-sub">${esc(speed.sub)}</div>` : ''}
           </div>` : ''}
       </div>
@@ -1800,15 +1756,15 @@ function renderJobInspectorHtml(job, emptyMessage) {
 
       ${job.status === 'running' ? `
         <div class="row steer-row">
-          <textarea id="wb-steer-input" rows="1" placeholder="向运行中的 Codex 实时追加纠偏指令（Enter 发送，Shift+Enter 换行）..." style="flex:1;min-height:38px;resize:vertical;">${esc(steerDrafts.get(job.jobId) || '')}</textarea>
+          <textarea id="wb-steer-input" rows="1" aria-label="追加纠偏指令" placeholder="追加纠偏指令…" title="Enter 发送，Shift+Enter 换行">${esc(steerDrafts.get(job.jobId) || '')}</textarea>
           <button type="button" class="btn btn-primary" id="wb-steer-send" data-id="${esc(job.jobId)}" ${steerPending.has(job.jobId) ? 'disabled' : ''} aria-busy="${steerPending.has(job.jobId)}">${steerPending.has(job.jobId) ? '发送中…' : '发送纠偏'}</button>
         </div>
       ` : ''}
 
       <details class="tl-acc" data-detail-key="${esc(promptKey)}" ${isDetailOpen(promptKey, false) ? 'open' : ''}>
         <summary>
-          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-            📋 提示词原文 (${promptText.length} 字) · <span class="muted">${esc(promptPreview)}</span>
+          <span class="truncate">
+            ${lineIcon('prompt')} 提示词原文 (${promptText.length} 字) · <span class="muted">${esc(promptPreview)}</span>
           </span>
           <span class="tl-chevron">›</span>
         </summary>
@@ -1834,7 +1790,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
               ${timelineBlocks.join('')}
               ${job.status === 'running' && job.liveText ? `
                 <div class="tl-msg">
-                  <div class="tl-msg-head"><span>💬 Codex 实时输出中...</span></div>
+                  <div class="tl-msg-head"><span>${lineIcon('message')} Codex 实时输出中...</span></div>
                   <div class="tl-msg-body">${esc(job.liveText)}</div>
                 </div>
               ` : ''}
@@ -1846,7 +1802,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
       ${job.reasoningBuffer ? `
         <details class="tl-acc" data-detail-key="${esc(reasoningKey)}" ${isDetailOpen(reasoningKey, false) ? 'open' : ''}>
           <summary>
-            <span>🧠 完整推理思考原文 (${job.reasoningBuffer.length} 字)</span>
+            <span>${lineIcon('reasoning')} 完整推理思考原文 (${job.reasoningBuffer.length} 字)</span>
             <span class="tl-chevron">›</span>
           </summary>
           <div class="tl-acc-body">
@@ -1858,7 +1814,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
       ${(job.diffText || (job.changedFiles && job.changedFiles.length) || job.diffStat) ? `
         <details class="tl-acc" data-detail-key="${esc(diffKey)}" ${isDetailOpen(diffKey, true) ? 'open' : ''}>
           <summary>
-            <span>📁 ${job.diffText ? `文件改动 Diff (${splitUnifiedDiff(job.diffText).length} 个文件)` : `工作区变更摘要 (${(job.changedFiles || []).length} 个文件)`}</span>
+            <span>${lineIcon('folder')} ${job.diffText ? `文件改动 Diff (${splitUnifiedDiff(job.diffText).length} 个文件)` : `工作区变更摘要 (${(job.changedFiles || []).length} 个文件)`}</span>
             <span class="tl-chevron">›</span>
           </summary>
           <div class="tl-acc-body">
@@ -1869,33 +1825,41 @@ function renderJobInspectorHtml(job, emptyMessage) {
 
       <div>
         <div class="row reply-head">
-          <div class="muted" style="margin-bottom:4px;">Codex 最终回复 (${replyText.length} 字)</div>
+          <div class="card-title">Codex 最终回复 (${replyText.length} 字)</div>
           <button type="button" class="btn reply-view-toggle" id="btn-reply-view" aria-pressed="${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw'}">${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw' ? '渲染视图' : '原始文本'}</button>
         </div>
         ${renderReplyViewHtml(job, replyText)}
       </div>
       <div class="inspector-foot">
-        <button type="button" class="btn" id="btn-inspector-top" title="一键回到当前任务卡片与面板顶部">↑ 到顶部</button>
+        <button type="button" class="btn ghost" id="btn-inspector-top" title="一键回到当前任务卡片与面板顶部">↑ 到顶部</button>
       </div>
     </section>
   `;
 }
 
-function bindControlBarEvents() {
-  document.getElementById('wb-refresh-quota')?.addEventListener('click', refreshPanelQuota);
-  document.getElementById('refresh-quota')?.addEventListener('click', refreshPanelQuota);
-  updateQuotaRefreshButtons();
+async function syncToml(cid) {
+  try {
+    const res = await api('/api/sync-config', { method: 'POST', body: { conversationId: cid || undefined } });
+    if (res.configDefaults) state.configDefaults = res.configDefaults;
+    if (res.synced) showToast('已将具体配置同步到 ~/.codex/config.toml');
+    else if (res.reason === 'no_concrete_model_or_effort') showToast('智能选择模式仅保存在插件内，无需写入 config.toml');
+    else showToast('没有可写入的模型或档位');
+    await pollState(true);
+  } catch (err) {
+    showToast(`同步失败: ${err.message}`);
+  }
+}
 
+function bindControlBarEvents(cid) {
   const savePatch = async (patch, setAsDefault = false) => {
-    const cid = getCurrentConvId();
-    if (setAsDefault && !cid) return;
+    if (cid !== getCurrentConvId()) return;
     try {
-      const body = cid ? { conversationId: cid, conversationState: patch } : { settings: patch };
+      const body = { conversationId: cid, conversationState: patch };
       if (setAsDefault) body.setAsDefault = true;
       const res = await api('/api/settings', { method: 'POST', body });
       if (!applyConfigResponse(res, cid)) return;
       updateTopSub();
-      showToast(setAsDefault ? '已设为新对话默认配置' : cid ? '当前对话配置已更新（不影响其他对话）' : '新对话默认配置已更新');
+      showToast(setAsDefault ? '已设为新对话默认配置' : '当前对话配置已更新');
       lastDynamicSig = '';
       lastControlSig = '';
       renderActiveTab(true);
@@ -1910,27 +1874,14 @@ function bindControlBarEvents() {
   document.getElementById('wb-chk-lock')?.addEventListener('change', (e) => {
     void savePatch({ uiLockOverride: Boolean(e.target.checked) });
   });
-  document.getElementById('wb-set-default')?.addEventListener('click', () => {
-    const cid = getCurrentConvId();
-    if (!cid || state.conversationState?.conversationId !== cid) return;
-    void savePatch({}, true);
-  });
-  document.getElementById('wb-sync-toml')?.addEventListener('click', async () => {
-    const cid = getCurrentConvId();
-    try {
-      const res = await api('/api/sync-config', { method: 'POST', body: { conversationId: cid || undefined } });
-      if (res.configDefaults) state.configDefaults = res.configDefaults;
-      if (res.synced) showToast('已将具体配置同步到 ~/.codex/config.toml');
-      else if (res.reason === 'no_concrete_model_or_effort') showToast('智能选择模式仅保存在插件内，无需写入 config.toml');
-      else showToast('没有可写入的模型或档位');
-      await pollState(true);
-    } catch (err) {
-      showToast(`同步失败: ${err.message}`);
-    }
+  document.getElementById('wb-set-default')?.addEventListener('click', () => savePatch({}, true));
+  document.getElementById('wb-sync-toml')?.addEventListener('click', () => {
+    if (cid === getCurrentConvId()) void syncToml(cid);
   });
   document.getElementById('wb-effort-sel')?.addEventListener('change', (e) => {
     void savePatch({ reasoningEffort: e.target.value || null });
   });
+  document.getElementById('wb-inherit-sandbox')?.addEventListener('click', () => savePatch({ sandbox: null }));
   document.getElementById('wb-sandbox-chips')?.addEventListener('click', (e) => {
     const btn = e.target.closest?.('[data-sandbox]');
     if (!btn) return;
@@ -2112,11 +2063,11 @@ function renderHistoryCard(row) {
   ].filter(Boolean).join(' · ');
   return `
     <button type="button" class="list-item ${row.jobId === manualSelectedJobId ? 'selected' : ''}" data-hist-id="${esc(row.jobId)}">
-      <span class="row" style="justify-content:space-between;">
+      <span class="row row-between">
         <span><strong>${esc(row.model || 'default')}</strong> · <span class="muted">${esc(row.reasoningEffort || '')}</span></span>
         <span class="badge ${badge}">${esc(row.status)} · ${fmtDur(row.durationMs)}</span>
       </span>
-      <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(row.promptPreview || '')}</span>
+      <span class="muted truncate">${esc(row.promptPreview || '')}</span>
       <span class="history-meta">${time ? `<span>${esc(time)}</span>` : ''}${clues ? `<span>${esc(clues)}</span>` : ''}</span>
     </button>`;
 }
@@ -2166,12 +2117,19 @@ function renderActiveTab(force = false) {
       lastInspectorSig = '';
       container.setAttribute('data-layout', 'monitor');
       container.innerHTML = `
-        <div style="display:grid;gap:12px;">
+        <div class="page-stack">
+          <section class="access-strip" id="access-banner" aria-label="当前对话调用">
+            <span class="access-dot" aria-hidden="true"></span><span>当前对话调用</span>
+            <code id="access-id"></code><span id="access-paused" class="meta">已暂停</span>
+            <span id="access-quota"></span>
+            <button type="button" class="switch" id="btn-toggle-codex" role="switch" aria-label="当前对话调用 Codex" aria-checked="false"><span></span></button>
+          </section>
           <div id="mon-control-slot"></div>
           <div id="mon-active-slot"></div>
           <div id="mon-inspector-slot"></div>
         </div>
       `;
+      document.getElementById('btn-toggle-codex')?.addEventListener('click', toggleConversationAccess);
       document.getElementById('mon-active-slot').addEventListener('click', (e) => {
         const card = e.target.closest('[data-pick-job]');
         if (card) selectJob(card.getAttribute('data-pick-job'));
@@ -2182,18 +2140,18 @@ function renderActiveTab(force = false) {
       });
     }
 
+    updateAccessBanner();
     const ctrlSig = JSON.stringify({
       cid, conv: state.conversationState, effective: state.effectiveDefaults,
       settings: state.settings,
-      models: (state.models || []).map((m) => m.id),
+      models: state.models,
       configDefaults: state.configDefaults,
-      quota: state.quota,
     });
     if (force || ctrlSig !== lastControlSig) {
       const ctrlSlot = document.getElementById('mon-control-slot');
       if (!isSelectBusyInside(ctrlSlot)) {
         lastControlSig = ctrlSig;
-        patchSlotHtml(ctrlSlot, renderControlBarHtml(), bindControlBarEvents);
+        patchSlotHtml(ctrlSlot, cid ? renderControlBarHtml(cid) : '', cid ? () => bindControlBarEvents(cid) : undefined);
       }
     }
 
@@ -2215,7 +2173,7 @@ function renderActiveTab(force = false) {
             const visiblePhase = `${esc(phaseZh(j.phase))} · <span data-live-dur="${esc(j.jobId)}" data-base-dur="${Number(j.durationMs) || 0}">${fmtDur(j.durationMs)}</span>${tps > 0 ? ` · ${formatTps(tps)}` : ''}`;
             return `
               <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
-                <span class="row" style="justify-content:space-between;">
+                <span class="row row-between">
                   <strong>${esc(j.model || 'default')} · ${esc(j.reasoningEffort || '')}</strong>
                   <span aria-label="${esc(`${phaseZh(j.phase)} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}`)}" title="${esc(j.phase || '')}" class="badge run">${esc(rawPhase)}<span class="phase-visible" data-phase="${esc(j.phase || '')}">${visiblePhase}</span></span>
                 </span>
@@ -2227,14 +2185,14 @@ function renderActiveTab(force = false) {
       ` : '';
       const banner = otherActive ? `
         <div class="background-jobs">
-          <span>其他 AGY 对话有 ${otherActive} 个任务正在后台运行 ·</span>
-          <button type="button" class="btn" id="mon-view-history">查看按对话归类记录</button>
+          <span>其他对话有 ${otherActive} 个任务运行中</span>
+          <button type="button" class="btn" id="mon-view-history">查看记录</button>
         </div>` : '';
       const slot = document.getElementById('mon-active-slot');
       if (patchSlotHtml(slot, activeHtml + banner)) lastActiveListSig = activeSig;
     }
 
-    renderInspector('mon-inspector-slot', targetJob, force, '当前 AGY 对话暂无 Codex 调用记录。开启上方开关后在对话中发起编码任务，记录会自动归入本对话。');
+    renderInspector('mon-inspector-slot', targetJob, force, '当前对话暂无调用记录');
     return;
   }
 
@@ -2245,7 +2203,7 @@ function renderActiveTab(force = false) {
       container.setAttribute('data-layout', 'history');
       container.setAttribute('data-history-cid', cid);
       container.innerHTML = `
-        <div style="display:grid;gap:12px;">
+        <div class="page-stack">
           <section class="card">
             <div class="card-head">
               <span class="card-title" id="hist-title">调用记录</span>
@@ -2347,19 +2305,16 @@ function renderActiveTab(force = false) {
   if (activeTab === 'settings') {
     const s = state.settings || {};
     const selectedTheme = pendingTheme ?? s.uiTheme ?? 'auto';
-    const defaultCapsuleVisible = isDefaultCapsuleVisible(s);
     const selectedDock = selectedDefaultCapsuleDockMode(s);
     const diag = state.diagnostics || {};
-    const control = renderControlBarHtml();
-    const sig = JSON.stringify({ activeTab, control, s, diag, health: state.health, threads: state.threads, quota: state.quota });
+    const sig = JSON.stringify({ activeTab, cid, models: state.models, config: state.configDefaults, s, diag, health: state.health, threads: state.threads, quota: state.quota });
     if (!force && sig === lastDynamicSig) return;
 
     const html = `
-      <div style="display:grid;gap:12px;">
-        ${control}
+      <div class="page-stack">
         <section class="card">
-          <div class="card-head"><span class="card-title">新对话默认模型与开关</span></div>
-          <div class="grid-2 default-controls">
+          <div class="card-head"><span class="card-title">新对话默认配置</span></div>
+          <div class="grid-2">
             <label>Codex 调用开关<select id="set-default-codex">
               <option value="false" ${!s.defaultCodexEnabled ? 'selected' : ''}>默认关闭</option>
               <option value="true" ${s.defaultCodexEnabled ? 'selected' : ''}>默认开启</option>
@@ -2375,65 +2330,50 @@ function renderActiveTab(force = false) {
             <label>默认沙盒<select id="set-default-sandbox">
               ${sandboxChoices.map(([sb, label]) => `<option value="${sb}" ${s.defaultSandbox === sb ? 'selected' : ''}>${label}</option>`).join('')}
             </select></label>
-            <label>悬浮胶囊默认显隐<select id="set-default-capsule" ${savingCapsuleSettings ? 'disabled' : ''}>
-              <option value="true" ${defaultCapsuleVisible ? 'selected' : ''}>默认显示</option>
-              <option value="false" ${!defaultCapsuleVisible ? 'selected' : ''}>默认隐藏（仅右侧栏）</option>
+            <label>新对话悬浮胶囊<select id="set-dock" ${savingCapsuleSettings ? 'disabled' : ''}>
+              <option value="dual" ${selectedDock === 'dual' ? 'selected' : ''}>顶栏显示（默认）</option>
+              <option value="composer" ${selectedDock === 'composer' ? 'selected' : ''}>输入框底部显示</option>
+              <option value="sidebar" ${selectedDock === 'sidebar' ? 'selected' : ''}>默认隐藏（仅右侧面板）</option>
             </select></label>
+          </div>
+          <div class="row default-options">
+            <label class="check-label" title="优先使用界面中选择的默认模型与档位"><input type="checkbox" id="set-default-lock" ${s.defaultUiLockOverride !== false ? 'checked' : ''} />默认 UI 优先</label>
+            <label class="check-label"><input type="checkbox" id="set-autosync" ${s.syncToConfigToml ? 'checked' : ''} />
+              <span>将默认模型与档位同步到 <code>config.toml</code></span>
+            </label>
+            ${!cid ? '<button type="button" class="btn ghost" id="set-sync-toml">同步默认配置到 TOML</button>' : ''}
           </div>
         </section>
         ${renderQuotaCardHtml()}
         <section class="card">
-          <div class="card-head"><span class="card-title">悬浮胶囊、超时策略与全局同步</span></div>
+          <div class="card-head"><span class="card-title">界面与超时参数</span></div>
           <div class="grid-2">
-            <div>
-              <div class="muted">界面高对比配色方案</div>
-              <select id="set-theme" ${pendingTheme !== null ? 'disabled' : ''}>
-                <option value="auto" ${selectedTheme === 'auto' ? 'selected' : ''}>高对比自动（跟随宿主深浅）</option>
-                <option value="dark" ${selectedTheme === 'dark' ? 'selected' : ''}>护眼深色高对比</option>
-                <option value="light" ${selectedTheme === 'light' ? 'selected' : ''}>清晰浅色高对比</option>
-              </select>
-            </div>
-            <div>
-              <div class="muted">悬浮胶囊停靠位置（新对话默认）</div>
-              <select id="set-dock" ${savingCapsuleSettings ? 'disabled' : ''}>
-                <option value="dual" ${selectedDock === 'dual' ? 'selected' : ''}>双栖：主窗口顶栏胶囊 + 右侧辅助栏</option>
-                <option value="composer" ${selectedDock === 'composer' ? 'selected' : ''}>输入栏：聊天输入框底部 + 右侧辅助栏</option>
-                <option value="sidebar" ${selectedDock === 'sidebar' ? 'selected' : ''}>仅右侧辅助栏（隐藏悬浮胶囊）</option>
-              </select>
-            </div>
-            <div>
-              <div class="muted">单次 MCP 前台等待窗口（秒，10~120 防宿主超时，不影响总时长）</div>
-              <input type="number" id="set-wait" min="10" max="120" value="${esc(timeoutDrafts.get('set-wait') ?? s.defaultWaitSec ?? 90)}" />
-            </div>
-            <div>
-              <div class="muted">无事件卡死检测（秒，填 0 = 不限制；有输出时自动续期）</div>
-              <input type="number" id="set-idle" min="0" max="86400" value="${esc(timeoutDrafts.get('set-idle') ?? s.idleTimeoutSec ?? 600)}" />
-            </div>
-            <div>
-              <div class="muted">单任务最大总时长（秒，填 0 = 不限总时长）</div>
-              <input type="number" id="set-max" min="0" max="86400" value="${esc(timeoutDrafts.get('set-max') ?? s.maxRuntimeSec ?? 0)}" />
-            </div>
+            <label>界面主题<select id="set-theme" ${pendingTheme !== null ? 'disabled' : ''}>
+              <option value="auto" ${selectedTheme === 'auto' ? 'selected' : ''}>跟随宿主</option>
+              <option value="dark" ${selectedTheme === 'dark' ? 'selected' : ''}>深色</option>
+              <option value="light" ${selectedTheme === 'light' ? 'selected' : ''}>浅色</option>
+            </select></label>
+            <label>前台等待（秒）<input type="number" id="set-wait" min="10" max="120" aria-describedby="timeout-hint" value="${esc(timeoutDrafts.get('set-wait') ?? s.defaultWaitSec ?? 90)}" /></label>
+            <label>空闲超时（秒）<input type="number" id="set-idle" min="0" max="86400" aria-describedby="timeout-hint" value="${esc(timeoutDrafts.get('set-idle') ?? s.idleTimeoutSec ?? 600)}" /></label>
+            <label>最长运行（秒）<input type="number" id="set-max" min="0" max="86400" aria-describedby="timeout-hint" value="${esc(timeoutDrafts.get('set-max') ?? s.maxRuntimeSec ?? 0)}" /></label>
           </div>
-          <div class="row" style="justify-content:space-between;">
-            <label class="row muted" style="cursor:pointer;">
-              <input type="checkbox" id="set-autosync" ${s.syncToConfigToml ? 'checked' : ''} style="width:auto;" />
-               <span>更改新对话默认模型或档位时同步写入 ~/.codex/config.toml</span>
-            </label>
+          <span class="meta" id="timeout-hint">前台等待范围为 10–120 秒。收到输出后，空闲计时重新开始。后两项填 0 表示不限。</span>
+          <div class="confirm-actions">
             <span class="dirty-hint" id="timeout-dirty-hint" hidden>有未保存修改</span>
             <button type="button" class="btn btn-primary" id="set-save-timeouts">保存参数</button>
           </div>
         </section>
 
         <section class="card">
-          <div class="card-head"><span class="card-title">活跃会话线程 (${(state.threads || []).length})</span></div>
-          <div style="display:grid;gap:6px;">
+          <div class="card-head"><span class="card-title">活跃持久化线程 (${(state.threads || []).length})</span></div>
+          <div class="thread-list">
             ${(state.threads || []).length === 0 ? '<div class="muted">暂无持久化会话线程</div>' : (state.threads || []).map((t) => {
               const pending = threadPending.has(t.threadId);
               const conversation = t.conversationTitle || (t.conversationId ? `对话 #${t.conversationId.slice(0, 8)}` : '未关联对话');
               const updatedMs = typeof t.updatedAt === 'number' ? t.updatedAt : Date.parse(t.updatedAt || '');
               return `
                 <div class="list-item thread-item">
-                  <div class="row" style="justify-content:space-between;">
+                  <div class="row row-between">
                     <code>${esc(t.threadId)}</code>
                     <div class="row">
                       <button type="button" class="btn" data-compact="${esc(t.threadId)}" ${pending ? 'disabled' : ''}>${pending ? '处理中…' : '压缩'}</button>
@@ -2461,13 +2401,14 @@ function renderActiveTab(force = false) {
       </div>
     `;
     if (patchSlotHtml(container, html, () => {
-      bindControlBarEvents();
+      document.getElementById('set-sync-toml')?.addEventListener('click', () => syncToml(null));
       for (const [id, key] of Object.entries({
-        'set-default-codex': 'defaultCodexEnabled', 'set-default-model': 'defaultModel',
+        'set-default-lock': 'defaultUiLockOverride', 'set-default-codex': 'defaultCodexEnabled', 'set-default-model': 'defaultModel',
         'set-default-effort': 'defaultReasoningEffort', 'set-default-sandbox': 'defaultSandbox',
       })) {
         document.getElementById(id)?.addEventListener('change', async (e) => {
-          const value = key === 'defaultCodexEnabled' ? e.target.value === 'true' : e.target.value || null;
+          const value = key === 'defaultUiLockOverride' ? Boolean(e.target.checked)
+            : key === 'defaultCodexEnabled' ? e.target.value === 'true' : e.target.value || null;
           try {
             await api('/api/settings', { method: 'POST', body: { settings: { [key]: value } } });
             showToast('新对话默认配置已更新');
@@ -2488,7 +2429,7 @@ function renderActiveTab(force = false) {
           const result = await api('/api/settings', { method: 'POST', body: { settings: { uiTheme } } });
           currentPoll = null;
           state.settings = result.settings || { ...state.settings, uiTheme };
-          showToast('已更新高对比配色方案');
+          showToast('已更新界面主题');
         } catch (err) {
           showToast(`保存配色失败：${err.message}`);
         } finally {
@@ -2505,9 +2446,6 @@ function renderActiveTab(force = false) {
       document.getElementById('set-dock')?.addEventListener('change', (e) => {
         const capsuleDockMode = e.currentTarget.value;
         void saveCapsuleSettings({ settings: { capsuleDockMode, enableWindowOverlay: capsuleDockMode !== 'sidebar' } }, '已更新新对话的胶囊默认停靠位置');
-      });
-      document.getElementById('set-default-capsule')?.addEventListener('change', (e) => {
-        void saveDefaultCapsuleVisibility(e.currentTarget.value === 'true');
       });
       document.getElementById('set-autosync')?.addEventListener('change', async (e) => {
         await api('/api/settings', { method: 'POST', body: { settings: { syncToConfigToml: Boolean(e.target.checked) } } });
@@ -2640,7 +2578,6 @@ async function pollState(forceRender = false) {
     pollFailureCount = 0;
     updateCapsuleToggleButton();
     applyTheme();
-    updateAccessBanner();
     updateHealthBanner();
     updateTopSub();
     renderActiveTab(forceRender);

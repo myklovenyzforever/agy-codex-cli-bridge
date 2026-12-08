@@ -69,7 +69,6 @@
   const failedCapsuleHide = new Map();
   let refreshingQuota = false;
   let failedQuotaRefreshFor;
-  let currentTheme = 'dark';
   const pendingAccess = new Map();
   const acknowledgedAccess = new Map();
   const failedAccess = new Map();
@@ -228,17 +227,20 @@
     try {
       const html = document.documentElement;
       const body = document.body;
+      const rootStyle = window.getComputedStyle(html);
+      const hostBg = rootStyle.getPropertyValue?.('--background').trim();
+      const hex = /^#([0-9a-f]{6})$/i.exec(hostBg);
+      const rgb = hex ? [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16))
+        : hostBg?.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/)?.slice(1).map(Number);
+      if (rgb) return .299 * rgb[0] + .587 * rgb[1] + .114 * rgb[2] > 140 ? 'light' : 'dark';
       const cls = `${html?.className || ''} ${body?.className || ''}`.toLowerCase();
-      if (cls.includes('light') && !cls.includes('dark')) return 'light';
-      if (cls.includes('dark') || cls.includes('vs-dark') || cls.includes('hc-black')) return 'dark';
+      if (cls.includes('light')) return 'light';
+      if (cls.includes('dark') || cls.includes('hc-black')) return 'dark';
       const bg = window.getComputedStyle(body || html).backgroundColor || '';
-      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (m) {
-        const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
-        return lum > 140 ? 'light' : 'dark';
-      }
+      const m = bg.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (m && m[4] !== '0') return .299 * m[1] + .587 * m[2] + .114 * m[3] > 140 ? 'light' : 'dark';
     } catch {}
-    return 'dark';
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
 
   function shortModel(name) {
@@ -326,90 +328,73 @@
   const capsuleShadow = capsuleHost.attachShadow({ mode: 'open' });
 
   const CAPSULE_CSS = `
-    :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    :host {
+      all: initial;
+      font-family: "Google Sans Flex", "Google Sans", var(--vscode-font-family, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      font-variant-numeric: tabular-nums;
+    }
     * { box-sizing: border-box; }
-    .theme-dark, .theme-light { display: flex; }
-    .theme-dark {
-      color-scheme: dark;
-      --cb-bg-pill: #0f172a;
-      --cb-bg-pill-hover: #1e293b;
-      --cb-border: #64748b;
-      --cb-text: #f8fafc;
-      --cb-muted: #cbd5e1;
-      --cb-accent: #10a37f;
-      --cb-accent-bg: rgba(16, 163, 127, .22);
-      --cb-accent-tag: #a7f3d0;
-      --cb-off: #e11d48;
-      --cb-failed: #fb7185;
-      --cb-quota-warn: #fda4af;
+    .theme-light { color-scheme: light; }
+    .theme-dark { color-scheme: dark; }
+    .theme-light, .theme-dark {
+      display: flex; border-radius: 99px;
+      --cap-text: light-dark(#18181b, #fafafa);
+      --cap-muted: light-dark(#52525b, #a1a1aa);
+      --cap-fill: light-dark(rgba(10, 10, 12, .04), rgba(255, 255, 255, .055));
+      --cap-edge: light-dark(rgba(10, 10, 12, .10), rgba(255, 255, 255, .10));
+      --cap-hover: light-dark(rgb(10 10 12 / 6%), rgb(255 255 255 / 8%));
+      --cap-error: light-dark(#b34444, #fda4a4);
     }
-    .theme-light {
-      color-scheme: light;
-      --cb-bg-pill: #ffffff;
-      --cb-bg-pill-hover: #f3f4f6;
-      --cb-border: #94a3b8;
-      --cb-text: #0f172a;
-      --cb-muted: #334155;
-      --cb-accent: #059669;
-      --cb-accent-bg: #d1fae5;
-      --cb-accent-tag: #065f46;
-      --cb-off: #dc2626;
-      --cb-failed: #e87991;
-      --cb-quota-warn: #b91c1c;
+    .host-palette {
+      --cap-text: var(--foreground, light-dark(#18181b, #fafafa));
+      --cap-muted: var(--muted-foreground, light-dark(#52525b, #a1a1aa));
     }
+    .local-palette { background: light-dark(#fff, #0a0a0c); }
     .pill-wrap {
-      height: 24px; border-radius: 999px; border: 1px solid var(--cb-border);
-      display: inline-flex; align-items: center; overflow: hidden;
-      background: var(--cb-bg-pill); -webkit-app-region: no-drag;
+      height: 24px; display: inline-flex; align-items: center; overflow: hidden; border-radius: inherit;
+      border: 1px solid var(--cap-edge); background: var(--cap-fill); -webkit-app-region: no-drag;
     }
-    .pill-wrap:hover, .pill-wrap.running { border-color: var(--cb-accent); }
-    .pill-wrap.running { box-shadow: 0 0 0 2px var(--cb-accent-bg); }
-    .pill-wrap.failed { border-color: var(--cb-failed); }
-    .pill-wrap.access-error { border-color: var(--cb-failed); box-shadow: 0 0 0 1px var(--cb-failed); }
-    .pill-switch, .pill { font-family: inherit; line-height: 1; }
-    .pill-switch {
-      height: 100%; padding: 0 8px; font-size: 11px; font-weight: 700;
-      display: inline-flex; align-items: center; gap: 3px; border: none;
-      border-right: 1px solid var(--cb-border); cursor: pointer; white-space: nowrap;
-      background: var(--cb-off); color: #ffffff;
+    .pill-wrap:hover { background: var(--cap-hover); }
+    .pill-wrap.failed, .pill-wrap.access-error { border-color: var(--cap-error); }
+    button {
+      display: inline-flex; align-items: center; justify-content: center; height: 100%;
+      padding: 0 5px; border: 0; background: transparent; color: var(--cap-muted);
+      font-weight: 500; font-family: inherit; font-size: 12px; line-height: 1;
+      font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
+      transition: background .15s, color .15s, opacity .15s;
     }
-    .pill-switch.is-on { background: #059669; }
-    .pill-switch:hover { filter: brightness(1.08); }
-    .pill {
-      height: 100%; padding: 0 9px; gap: 6px; font-size: 11.5px; font-weight: 600;
-      display: inline-flex; align-items: center; white-space: nowrap; border: none;
-      background: transparent; color: var(--cb-text); cursor: pointer; user-select: none;
+    button:hover { background: var(--cap-hover); color: var(--cap-text); }
+    button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    button:disabled { cursor: progress; }
+    .pill-switch { gap: 4px; padding-inline: 8px 6px; }
+    .pill-switch::before { content: ""; width: 6px; height: 6px; border-radius: 50%; border: 1px solid currentColor; box-sizing: border-box; }
+    .pill-switch.is-on {
+      color: light-dark(#065f46, #86efc7);
+      background: light-dark(rgba(16, 185, 129, .12), rgba(16, 185, 129, .18));
     }
-    .pill:hover { background: var(--cb-bg-pill-hover); }
-    .pill-refresh, .pill-hide {
-      height: 100%; padding: 0 7px 0 5px; border: none;
-      border-left: 1px solid color-mix(in srgb, var(--cb-border) 55%, transparent);
-      background: transparent; color: var(--cb-muted); display: inline-flex;
-      align-items: center; justify-content: center; cursor: pointer; -webkit-app-region: no-drag;
-    }
-    .pill-refresh:hover, .pill-hide:hover { color: var(--cb-text); background: var(--cb-bg-pill-hover); }
-    .pill-hide { padding-inline: 5px 7px; }
-    .pill-refresh:disabled { cursor: progress; }
-    .pill-refresh.is-spinning svg { animation: cap-spin 0.75s linear infinite; }
-    @keyframes cap-spin { to { transform: rotate(360deg); } }
-    button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
-    .brand-icon { width: 13px; height: 13px; flex: none; color: var(--cb-text); }
-    .brand-icon.running { animation: pulse 1.3s ease-in-out infinite; }
-    @keyframes pulse { 50% { transform: scale(1.12); opacity: .65; } }
-    @media (prefers-reduced-motion: reduce) {
-      .brand-icon.running, .pill-refresh.is-spinning svg { animation: none; }
-    }
-    .pill-tag {
-      padding: 1px 6px; border-radius: 999px; background: var(--cb-accent-bg);
-      color: var(--cb-accent-tag); border: 1px solid var(--cb-accent); font-size: 11px; font-weight: 700;
-    }
-    .pill-quota { color: var(--cb-muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .pill-quota.is-warning { color: var(--cb-quota-warn); font-weight: 750; }
-    .pill-activity {
-      max-width: 72px; overflow: hidden; text-overflow: ellipsis;
-      color: var(--cb-muted); font-size: 10.5px; font-variant-numeric: tabular-nums;
-    }
+    .pill-switch.is-on::before { background: #10b981; border-color: #10b981; animation: cap-breathe 2s ease-in-out infinite; }
+    .pill { gap: 5px; padding-inline: 7px; }
+    .pill-switch.is-on + .pill { color: var(--cap-text); }
+    .brand-icon { width: 12.5px; height: 12.5px; flex: none; }
+    .pill-tag { padding: 2px 4px; font-size: 11.5px; border-radius: 4px; background: var(--cap-hover); }
+    .pill-quota, .pill-activity { font-size: 11.5px; color: var(--cap-muted); }
+    .pill-quota.is-warning { color: var(--cap-error); }
+    .pill-activity { max-width: 78px; overflow: hidden; text-overflow: ellipsis; }
     .pill-quota:empty, .pill-activity:empty { display: none; }
+    .pill-refresh, .pill-hide {
+      padding-inline: 5px; border-left: 1px solid rgba(128, 128, 128, .16); opacity: .7;
+    }
+    .pill-hide { padding-inline-end: 7px; }
+    .pill-wrap:is(:hover, :focus-within) :is(.pill-refresh, .pill-hide) { opacity: 1; }
+    .pill-refresh.is-spinning svg { animation: cap-spin .75s linear infinite; }
+    @keyframes cap-spin { to { transform: rotate(360deg); } }
+    @keyframes cap-breathe { 50% { opacity: .5; } }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before { animation: none !important; transition: none !important; }
+    }
+    @media (forced-colors: active) {
+      .pill-switch[aria-checked="true"]::before { background: Highlight; forced-color-adjust: none; }
+    }
   `;
 
   capsuleShadow.innerHTML = `<style>${CAPSULE_CSS}</style><div id="root"></div>`;
@@ -645,8 +630,9 @@
     const cid = getCurrentConversationId();
     if (!isCurrentCapsuleVisible(cid)) return;
     const prefTheme = state?.settings?.uiTheme || 'auto';
-    currentTheme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : detectTheme();
-    const themeCls = currentTheme === 'light' ? 'theme-light' : 'theme-dark';
+    const hostTheme = detectTheme();
+    const theme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : hostTheme;
+    const themeCls = `theme-${theme} ${theme === hostTheme ? 'host-palette' : 'local-palette'}`;
     const isOn = isConversationEnabled(cid);
     const active = cid ? (state.activeJobs || []).find((j) => j.conversationId === cid) || null : null;
     const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
@@ -735,10 +721,10 @@
       <div class="${themeCls}">
         <div class="pill-wrap${statusClass}${accessError || hideError ? ' access-error' : ''}">
           <button type="button" role="switch" aria-checked="${isOn}" aria-label="当前对话的 Codex 开关" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${esc(switchTitle)}">
-            <span>${isOn ? '● 开' : '○ 关'}${accessError ? ' !' : ''}</span>
+            <span>${isOn ? '开' : '关'}${accessError ? ' !' : ''}</span>
           </button>
           <button type="button" class="pill" id="cap-btn" title="${esc(title)}">
-            <svg class="brand-icon${active ? ' running' : ''}" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
+            <svg class="brand-icon${active ? ' running' : ''}" width="12.5" height="12.5" viewBox="0 0 24 24" aria-hidden="true">
               <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
             </svg>
             <span id="cap-label">${esc(label)}</span>
@@ -747,13 +733,13 @@
             <span class="pill-activity" id="cap-activity">${esc(activity)}</span>
           </button>
           <button type="button" class="pill-refresh ${refreshingQuota ? 'is-spinning' : ''}" id="cap-refresh" ${refreshingQuota ? 'disabled' : ''} title="${refreshTitle}" aria-label="刷新额度" aria-busy="${refreshingQuota}">
-            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67"/>
               <path d="M13.5 2.5v2.6h-2.6"/>
             </svg>
           </button>
           <button type="button" class="pill-hide" id="cap-hide" title="${esc(hideTitle)}" aria-label="隐藏悬浮胶囊">
-            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
               <path d="M4 4l8 8m0-8-8 8"/>
             </svg>
           </button>
