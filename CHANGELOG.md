@@ -2,7 +2,7 @@
 
 All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-08 — AGY 原生极简 UI 重构、Gemini 智能选型与按窗口独立隐藏胶囊
 
 ### ✨ 新增与改进 (Added & Changed)
 
@@ -20,6 +20,8 @@ All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
   - 右侧栏「当前对话模型与思考档位」及「模型设置 -> 新对话默认模型与开关」的双下拉框分别新增 **「由 Gemini 智能选择」** 选项：既可固定主力模型、仅把思考档位交给 Gemini 按任务难易度自动调节，也可将模型与档位同时交由 Gemini 智能匹配；
   - 内置防烧额度硬上限保护：自动调档模式下最高允许使用到 `max`（即使传入 `ultra` 也会由后端自动钳制为 `max`，`ultra` 仅在用户手动下拉选定或对话口头指定时启用），同步 `config.toml` 时自动跳过智能占位模式；
   - 顶栏悬浮胶囊与右侧栏实时联动：空闲时清晰标注 `智能` / `智能≤max`，任务启动后自动切换展示本轮 Gemini 实际选定的具体模型与思考档位。
+- **安装器与双端自检加固（`scripts/install.mjs`）**
+  - `install` 同步本机运行副本时自动清理过期残留文件、精确保留私有本地规则（`rules/*.local.md`）与 `.gitignore`，并在 `doctor` 中同时校验源码目录与已安装目录的完整性与漂移提示。
 
 ## [1.3.0] - 2026-12-06 — 实时测速、红绿 Diff 与代码块复制、防误触保护与全链路体验打磨
 

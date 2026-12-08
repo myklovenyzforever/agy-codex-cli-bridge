@@ -3740,7 +3740,7 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
     try {
       const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
       assert.equal(init.result.serverInfo.name, 'agy-codex-bridge');
-      assert.equal(init.result.serverInfo.version, '1.3.0');
+      assert.equal(init.result.serverInfo.version, '1.4.0');
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
       const list = await rpc(2, 'tools/list');

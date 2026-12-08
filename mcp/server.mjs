@@ -8,7 +8,7 @@ import { HubClient } from './hub-client.mjs';
 
 const SERVER_INFO = {
   name: 'agy-codex-bridge',
-  version: '1.3.0',
+  version: '1.4.0',
 };
 
 const TOOLS = [
