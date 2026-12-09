@@ -2,6 +2,14 @@
 
 All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
+## [Unreleased]
+
+### 🛠️ 修复与体验优化 (Fixed & Improved)
+
+- **支持在「新建对话」空白页直接预先开启/暂停 Codex（首条消息自动无竞态生效）**
+  - 修复在新建对话空白页（尚未生成 `/c/<conversationId>`）点击顶栏胶囊开关无效、右侧栏开关被禁用的问题：顶栏胶囊（`#cap-switch`）与右侧栏（`#btn-toggle-codex`）现均支持在新建对话前一键预开启或预暂停 Codex，且按项目隔离（`?project=`）、不污染全局默认开关与其他已有对话；
+  - 后端 `Hub` 与前端 SPA 路由实现双通道无竞态一次性承接：发送首条消息生成新对话 ID 后，无论前端路由还是 Agent 首轮 `codex_models` / `codex_run` 先到达，均能准确承接预开启状态并在消费一次后自动清理（严格校验创建时间，绝不误劫持既有老对话，30 分钟未使用自动过期）。
+
 ## [1.4.0] - 2026-12-08 — AGY 原生极简 UI 重构、Gemini 智能选型与按窗口独立隐藏胶囊
 
 ### ✨ 新增与改进 (Added & Changed)

@@ -1521,6 +1521,10 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
       const draining = injector._drainRpcQueues();
       await started;
       toggle('convB');
+      queue.push({
+        id: 'draft', method: 'POST', path: '/api/access',
+        body: { pendingNewConversation: true, enabled: true, draftKey: 'project:p1' },
+      });
       const syncing = injector.syncNow();
       await new Promise((r) => setImmediate(r));
       assert.equal(snapshots.length, 0);
@@ -1529,10 +1533,105 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
       assert.equal(snapshots.length, 1);
       assert.equal(snapshots[0].conversationStates.convA.enabled, true);
       assert.equal(snapshots[0].conversationStates.convB.enabled, true);
+      assert.equal(snapshots[0].pendingNewAccess['project:p1'].enabled, true);
       assert.equal(hub.getConversationAccess().conversationId, 'convA');
     } finally {
       release();
       await injector.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('The first explicit MCP call claims only a fresh conversation, even after CDP creates its state', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub, '_refreshMetadata', async () => {});
+    const notifications = [];
+    const bridge = new HttpBridgeServer({ hub, onSettingsUpdated: (settings) => notifications.push(settings) });
+    const setAccess = (body) => bridge.dispatchApi('POST', '/api/access', {}, body);
+    const models = (conversationId) => bridge.dispatchApi('GET', '/api/models', { conversationId });
+    try {
+      hub.store.updateConversationState('old-chat', {}, Date.now() - 10_000);
+      hub.setActiveConversation('old-chat');
+      const draftKey = 'project:p1';
+      const armed = await setAccess({ pendingNewConversation: true, enabled: true, draftKey, defaultCodexEnabled: true });
+      assert.equal(armed.settings.defaultCodexEnabled, false);
+      assert.equal(notifications[0].defaultCodexEnabled, false);
+      const entry = armed.pendingNewAccess[draftKey];
+      assert.deepEqual(entry, { enabled: true, draftKey, workspacePath: null, armedAt: entry.armedAt, updatedAt: entry.armedAt });
+      hub.upsertConversationMeta('new-race', { title: 'Created by CDP' });
+      assert.equal(hub.store.getConversationState('new-race').enabled, null);
+      const passive = await hub.getState({ conversationId: 'new-race' });
+      assert.deepEqual(passive.pendingNewAccess, armed.pendingNewAccess);
+      assert.equal(passive.codexAccess.enabled, false);
+      const refreshed = await bridge.dispatchApi('POST', '/api/refresh', {}, { conversationId: 'new-race' });
+      assert.equal(refreshed.codexAccess.enabled, false);
+      assert.equal((await models()).codexAccess.enabled, false);
+      assert.equal((await models('old-chat')).codexAccess.enabled, false);
+      assert.equal((await setAccess({ conversationId: 'old-chat', claimPendingNew: true, draftKey })).codexAccess.enabled, false);
+      assert.equal(hub.store.getConversationState('old-chat').enabled, null);
+      assert.deepEqual(hub.getPendingNewAccessMap(), armed.pendingNewAccess);
+
+      const mcp = models('new-race');
+      const frontend = setAccess({ conversationId: 'new-race', claimPendingNew: true, draftKey });
+      assert.equal((await mcp).codexAccess.enabled, true);
+      assert.equal((await frontend).codexAccess.enabled, true);
+      assert.equal(hub.store.getConversationState('new-race').enabled, true);
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
+      assert.equal((await models('new-second')).codexAccess.enabled, false);
+      assert.equal(hub.store.getSettings().defaultCodexEnabled, false);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('First codex_run prefers the workspace draft and honors a one-time pause with access on by default', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub, '_executeJob', async () => {});
+    const workspace = join(dir, 'project');
+    mkdirSync(workspace);
+    try {
+      hub.store.updateSettings({ defaultCodexEnabled: true });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, draftKey: 'project:p1', workspacePath: workspace });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false });
+      hub.upsertConversationMeta('paused-first', {});
+      await assert.rejects(hub.startAndWaitJob({ conversationId: 'paused-first', cwd: workspace, prompt: 'First message' }),
+        { statusCode: 403, message: /CODEX_DISABLED/ });
+      assert.equal(hub.store.getConversationState('paused-first').enabled, false);
+      assert.equal(hub.store.listActiveJobs().length, 0);
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['default']);
+
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true });
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
+      await hub.startAndWaitJob({ conversationId: 'enabled-second', cwd: workspace, prompt: 'Second conversation' });
+      assert.equal(hub.getConversationAccess('enabled-second').enabled, true);
+      assert.equal(hub.store.getSettings().defaultCodexEnabled, true);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Draft access expires after thirty minutes and cancellation applies only to its own draft', async () => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    try {
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, draftKey: 'project:p1' });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, draftKey: '  ' });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, draftKey: 'project:p1' });
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['default']);
+      const entry = hub.getPendingNewAccessMap().default;
+      hub._prunePendingNewAccess(entry.armedAt + 30 * 60 * 1000 - 1);
+      assert.deepEqual(hub.getPendingNewAccessMap().default, entry);
+      hub._prunePendingNewAccess(entry.armedAt + 30 * 60 * 1000);
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
+      assert.equal(hub.claimPendingNewAccess('late-conversation', { explicit: true }), null);
+    } finally {
       await hub.shutdown();
     }
   });
@@ -1778,7 +1877,8 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {})
       return dialog;
     };
   }
-  const window = {
+  const window = Object.assign(new EventTarget(), {
+    parent: {},
     location: new URL('https://localhost/panel/'),
     sidecar: {
       conversationId,
@@ -1793,7 +1893,7 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {})
         }
       },
     },
-  };
+  });
   const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
   runInNewContext(source, {
     document, window, URL, URLSearchParams, performance,
@@ -1917,7 +2017,7 @@ function createCapsuleWindow() {
     cancelAnimationFrame(fn) { frames.delete(fn); },
   });
   const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'), 'utf8');
-  const context = { window, document,
+  const context = { window, document, URLSearchParams,
     setInterval(fn, delay) { timers.set(fn, delay); return fn; },
     clearInterval(fn) { timers.delete(fn); },
   };
@@ -2515,7 +2615,7 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
   };
   const now = Date.now();
   const clock = class extends Date { static now() { return now; } };
-  runInNewContext(source, { document, window, fetch, Date: clock, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0 });
+  runInNewContext(source, { document, window, fetch, URLSearchParams, Date: clock, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0 });
   const capsule = window.__AGYCodexBridgeOverlay;
   const navigate = (pathname) => {
     window.location.pathname = pathname;
@@ -2567,7 +2667,11 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     navigate('/');
     assert.doesNotMatch(root.innerHTML, /class="pill-wrap (failed|running)"/);
     clickSwitch({ stopPropagation() {} });
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].body, { pendingNewConversation: true, enabled: false, draftKey: 'default' });
+    reply({ pendingNewAccess: { default: { enabled: false } } });
+    await new Promise((r) => setImmediate(r));
+    assert.match(root.innerHTML, />关</);
   } finally {
     capsule.dispose();
   }
@@ -3087,6 +3191,109 @@ test('Sidecar offers one smart preset per selector and shows actual parameters f
   });
 });
 
+test('Capsule arms and cancels welcome drafts and hands off only to a new SPA conversation', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const bridge = new HttpBridgeServer({ hub });
+    const fixture = createCapsuleWindow();
+    const { context, byId, load } = fixture;
+    const { window, document } = context;
+    window.__AGYCodexBridgeConfig = { port: 12345 };
+    const requests = [];
+    const frameMessages = [];
+    let failure = false;
+    let releaseClaim;
+    let sidebarLookups = 0;
+    const querySelector = document.querySelector;
+    const querySelectorAll = document.querySelectorAll;
+    document.querySelector = (selector) => {
+      if (selector === '[data-testid="toggle-aux-sidebar"]') sidebarLookups++;
+      return querySelector(selector);
+    };
+    document.querySelectorAll = (selector) => selector.startsWith('iframe[')
+      ? [{ contentWindow: { postMessage: (message) => frameMessages.push(message) } }]
+      : querySelectorAll(selector);
+    context.fetch = async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      const data = JSON.parse(body);
+      requests.push({ path, body: data });
+      if (failure) return Response.json({ error: 'Draft write failed' }, { status: 500 });
+      if (data.claimPendingNew) await new Promise((resolve) => { releaseClaim = resolve; });
+      return Response.json(await bridge.dispatchApi(method, path, {}, data));
+    };
+    const navigate = (pathname, search = '') => {
+      window.location.pathname = pathname;
+      window.location.search = search;
+      window.navigation.dispatchEvent(new Event('currententrychange'));
+    };
+    const button = () => byId('agy-codex-bridge-capsule').shadowRoot.getElementById('cap-switch');
+    const isOn = () => button().getAttribute('aria-checked') === 'true';
+    const click = () => button().dispatchEvent(new Event('click'));
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    hub.store.updateConversationState('old-1', {}, Date.now() - 10_000);
+    navigate('/');
+    const overlay = load();
+    try {
+      const before = await hub.getState();
+      overlay.updateState(structuredClone(before));
+      for (const [search, draftKey] of [['', 'default'], ['?project=p1', 'project:p1']]) {
+        navigate('/', search);
+        assert.equal(isOn(), false);
+        click();
+        assert.equal(isOn(), true);
+        assert.equal(button().disabled, true);
+        await flush();
+        assert.match(button().getAttribute('title'), /发送首条消息后自动生效/);
+        assert.equal(hub.getPendingNewAccessMap()[draftKey].enabled, true);
+        assert.deepEqual(requests.at(-1), { path: '/api/access', body: { pendingNewConversation: true, enabled: true, draftKey } });
+        overlay.updateState(structuredClone(before));
+        assert.equal(isOn(), true, 'an older snapshot cannot erase the acknowledgement');
+        click();
+        assert.equal(isOn(), false);
+        await flush();
+        assert.deepEqual(hub.getPendingNewAccessMap(), {});
+        assert.deepEqual(requests.at(-1).body, { pendingNewConversation: true, enabled: false, draftKey });
+      }
+
+      failure = true;
+      click();
+      assert.equal(isOn(), true);
+      await flush();
+      assert.equal(isOn(), false);
+      assert.match(button().getAttribute('title'), /Draft write failed/);
+      failure = false;
+      click();
+      await flush();
+      navigate('/c/old-1');
+      assert.equal(isOn(), false);
+      assert.equal(requests.some(({ body }) => body.claimPendingNew), false);
+      navigate('/', '?project=p1');
+      assert.equal(isOn(), true);
+      navigate('/c/new-1');
+      assert.equal(isOn(), true);
+      assert.deepEqual(requests.at(-1).body, { conversationId: 'new-1', claimPendingNew: true, draftKey: 'project:p1' });
+      overlay.updateState(await hub.getState({ conversationId: 'new-1' }));
+      assert.equal(isOn(), true, 'a metadata-only snapshot cannot interrupt the optimistic handoff');
+      releaseClaim();
+      await flush();
+      assert.equal(isOn(), true);
+      assert.equal(button().disabled, false);
+      navigate('/', '?project=p1');
+      assert.equal(isOn(), false);
+      navigate('/c/new-2');
+      assert.equal(isOn(), false);
+      assert.equal(hub.store.getSettings().defaultCodexEnabled, false);
+      assert.equal(sidebarLookups, 0);
+      assert.ok(frameMessages.includes('agy-codex-bridge:access-changed'));
+    } finally {
+      releaseClaim?.();
+      overlay.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
 test('Sidecar keeps the access switch scoped and stable while welcome windows edit defaults in settings', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -3096,7 +3303,9 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
     const { node } = panel;
     try {
       await panel.flush();
-      assert.equal(node('btn-toggle-codex').disabled, true);
+      assert.equal(node('btn-toggle-codex').disabled, false);
+      assert.equal(node('access-id').textContent, '新建对话');
+      assert.equal(node('access-paused').hidden, false);
       assert.equal(node('wb-model-sel'), null);
       await panel.showTab('settings');
       const lock = node('set-default-lock');
@@ -3108,28 +3317,51 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
       await panel.flush();
       assert.deepEqual(sync.mock.calls[0].arguments, [undefined]);
 
-      panel.window.sidecar.conversationId = '12345678-window-a';
-      await panel.poll();
-      assert.equal(node('set-sync-toml'), null);
       await panel.showTab('monitor');
+      panel.window.location.search = '?project=p1';
+      await panel.poll();
       const toggle = node('btn-toggle-codex');
-      assert.equal(node('access-id').textContent, '#12345678');
-      assert.equal(toggle.getAttribute('role'), 'switch');
+      assert.equal(toggle.getAttribute('aria-checked'), 'false');
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, draftKey: 'project:p1' });
+      const invalidate = async () => {
+        panel.window.dispatchEvent(Object.assign(new Event('message'), {
+          source: panel.window.parent, data: 'agy-codex-bridge:access-changed',
+        }));
+        await panel.flush();
+      };
+      await invalidate();
+      assert.equal(toggle.getAttribute('aria-checked'), 'true');
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, draftKey: 'project:p1' });
+      await invalidate();
       assert.equal(toggle.getAttribute('aria-checked'), 'false');
       toggle.focus();
       toggle.dispatchEvent(new Event('click'));
       toggle.dispatchEvent(new Event('click'));
       assert.equal(toggle.disabled, true);
       await panel.flush();
+      assert.equal(toggle.disabled, false);
+      assert.equal(toggle.getAttribute('aria-checked'), 'true');
+      assert.match(node('toast-box').textContent, /新建对话已预开启 Codex/);
+      assert.equal(hub.store.getSettings().defaultCodexEnabled, false);
+
+      panel.window.location.search = '';
+      panel.window.sidecar.conversationId = '12345678-window-a';
       await panel.poll();
+      assert.equal(node('access-id').textContent, '#12345678');
+      assert.equal(toggle.getAttribute('role'), 'switch');
       assert.equal(node('btn-toggle-codex'), toggle);
       assert.equal(toggle.getAttribute('aria-checked'), 'true');
       assert.equal(toggle.disabled, false);
       assert.equal(node('access-paused').hidden, true);
       assert.deepEqual(panel.requests.filter((r) => r.path === '/api/access'), [
-        { path: '/api/access', body: { conversationId: '12345678-window-a', enabled: true } },
+        { path: '/api/access', body: { pendingNewConversation: true, enabled: true, draftKey: 'project:p1' } },
+        { path: '/api/access', body: { conversationId: '12345678-window-a', claimPendingNew: true, draftKey: 'project:p1' } },
       ]);
+      assert.equal(hub.store.getConversationState('12345678-window-a').enabled, true);
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
 
+      panel.window.sidecar.conversationId = '';
+      await panel.poll();
       panel.window.sidecar.conversationId = '87654321-window-b';
       await panel.poll();
       assert.equal(node('access-id').textContent, '#87654321');

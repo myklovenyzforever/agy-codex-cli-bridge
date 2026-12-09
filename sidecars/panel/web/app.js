@@ -6,10 +6,16 @@ const rootEl = document.getElementById('app');
 const AGENT_AUTO = 'agent';
 const AUTO_MODEL_LABEL = '智能选模';
 const AUTO_EFFORT_LABEL = '智能调档 (≤max)';
+const PENDING_NEW_KEY = Symbol('new conversation');
 
 function getCurrentConvId() {
   return new URLSearchParams(window.location.search).get('conversationId')?.trim()
     || String(window.sidecar?.conversationId || '').trim();
+}
+
+function getCurrentDraftKey() {
+  const project = new URLSearchParams(window.location.search).get('project')?.trim();
+  return project ? `project:${project}` : 'default';
 }
 
 let cachedWorkspacePath = '';
@@ -67,6 +73,7 @@ let state = {
   conversationId: null,
   conversationState: null,
   conversationStates: {},
+  pendingNewAccess: {},
   conversationActiveJobs: [],
   conversationHistory: [],
   conversationGroups: [],
@@ -89,6 +96,10 @@ let savingCapsuleSettings = false;
 let toastTimer = null;
 let lastDynamicSig = '';
 const pendingAccessWrites = new Set();
+let pendingDraftWrite = null;
+let newAccessClaim = null;
+let lastObservedCid = getCurrentConvId();
+let lastObservedDraftKey = getCurrentDraftKey();
 let lastControlSig = '';
 let lastActiveListSig = '';
 let lastInspectorSig = '';
@@ -576,7 +587,7 @@ async function updateAccessApi(accessPayload) {
   try {
     return await api('/api/access', { method: 'POST', body: accessPayload });
   } catch (err) {
-    if (String(err?.message || '').includes('404')) {
+    if (!accessPayload.pendingNewConversation && !accessPayload.claimPendingNew && String(err?.message || '').includes('404')) {
       return api('/api/settings', { method: 'POST', body: { access: accessPayload } });
     }
     throw err;
@@ -896,11 +907,24 @@ function switchTab(tab) {
 }
 
 function currentAccess(cid) {
-  if (cid && state.codexAccess?.conversationId === cid) return state.codexAccess.enabled;
+  if (!cid) return getDraftAccessOverride(getCurrentDraftKey()) ?? Boolean(state.settings?.defaultCodexEnabled);
+  if (newAccessClaim?.cid === cid) return newAccessClaim.enabled;
+  if (state.codexAccess?.conversationId === cid) return state.codexAccess.enabled;
   return state.conversationStates?.[cid]?.enabled ?? state.settings?.defaultCodexEnabled;
 }
 
+function getDraftAccessOverride(draftKey) {
+  return state.pendingNewAccess?.[draftKey]?.enabled ?? state.pendingNewAccess?.default?.enabled;
+}
+
+function applyPendingNewAccess(res) {
+  if (!res.pendingNewAccess || res.pendingNewAccessRevision < state.pendingNewAccessRevision) return;
+  state.pendingNewAccess = res.pendingNewAccess;
+  state.pendingNewAccessRevision = res.pendingNewAccessRevision;
+}
+
 function applyConfigResponse(res, cid) {
+  applyPendingNewAccess(res);
   if (cid !== getCurrentConvId()) return false;
   if (res.conversationState && state.conversationState?.conversationId === cid &&
       res.conversationState.updatedAt < state.conversationState.updatedAt) return false;
@@ -938,13 +962,13 @@ function updateAccessBanner() {
   const bar = document.getElementById('access-banner');
   if (!bar) return;
   const cid = getCurrentConvId();
-  const enabled = Boolean(cid && currentAccess(cid));
+  const enabled = Boolean(currentAccess(cid));
   const button = document.getElementById('btn-toggle-codex');
-  button.disabled = !cid || pendingAccessWrites.has(cid);
+  button.disabled = pendingAccessWrites.has(cid || PENDING_NEW_KEY) || newAccessClaim?.cid === cid;
   button.setAttribute('aria-checked', String(enabled));
   toggleClass(bar, 'is-on', enabled);
-  document.getElementById('access-id').textContent = cid ? `#${cid.slice(0, 8)}` : '待识别';
-  document.getElementById('access-paused').hidden = enabled || !cid;
+  document.getElementById('access-id').textContent = cid ? `#${cid.slice(0, 8)}` : '新建对话';
+  document.getElementById('access-paused').hidden = enabled;
   const inline = document.getElementById('access-quota');
   const quotaHtml = renderQuotaInlineHtml();
   if (inline.innerHTML !== quotaHtml) inline.innerHTML = quotaHtml;
@@ -952,18 +976,34 @@ function updateAccessBanner() {
 
 async function toggleConversationAccess() {
   const cid = getCurrentConvId();
-  if (!cid || pendingAccessWrites.has(cid)) return;
+  const key = cid || PENDING_NEW_KEY;
+  if (pendingAccessWrites.has(key) || newAccessClaim?.cid === cid) return;
   const enabled = !currentAccess(cid);
-  pendingAccessWrites.add(cid);
+  const draftKey = getCurrentDraftKey();
+  pendingAccessWrites.add(key);
   updateAccessBanner();
   try {
-    const res = await updateAccessApi({ conversationId: cid, enabled });
+    const write = updateAccessApi(cid ? { conversationId: cid, enabled } : {
+      pendingNewConversation: true, enabled, draftKey, workspacePath: cachedWorkspacePath || undefined,
+    });
+    if (!cid) pendingDraftWrite = { draftKey, enabled, write };
+    const res = await write;
+    if (!cid) {
+      applyPendingNewAccess(res);
+      if (!getCurrentConvId()) currentPoll = null;
+      const message = enabled === Boolean(res.settings?.defaultCodexEnabled)
+        ? (enabled ? '已取消新建对话的 Codex 预暂停' : '已取消新建对话的 Codex 预开启')
+        : (enabled ? '新建对话已预开启 Codex（发送首条消息后自动生效）' : '新建对话已预暂停 Codex（发送首条消息后自动生效）');
+      showToast(message);
+      return;
+    }
     if (!applyConfigResponse(res, cid)) return;
     showToast(enabled ? '当前对话已开启 Codex 调用' : '当前对话已暂停 Codex 调用');
   } catch (err) {
     showToast(`开关切换失败：${err.message}`);
   } finally {
-    pendingAccessWrites.delete(cid);
+    if (!cid) pendingDraftWrite = null;
+    pendingAccessWrites.delete(key);
     updateAccessBanner();
   }
 }
@@ -2552,6 +2592,29 @@ async function pollState(forceRender = false) {
   try {
     const qs = new URLSearchParams({ limit: '120' });
     const cid = getCurrentConvId();
+    const previousCid = lastObservedCid;
+    lastObservedCid = cid;
+    if (!cid) lastObservedDraftKey = getCurrentDraftKey();
+    if (!previousCid && cid && !Object.hasOwn(state.conversationStates || {}, cid)) {
+      const draftKey = lastObservedDraftKey;
+      const draftWrite = pendingDraftWrite?.draftKey === draftKey ? pendingDraftWrite : null;
+      const enabled = draftWrite?.enabled ?? getDraftAccessOverride(draftKey);
+      if (typeof enabled === 'boolean') {
+        const request = (async () => {
+          await draftWrite?.write.catch(() => {});
+          return updateAccessApi({ conversationId: cid, claimPendingNew: true, draftKey });
+        })().catch((err) => {
+          if (getCurrentConvId() === cid) showToast(`承接新建对话开关失败：${err.message}`);
+        });
+        newAccessClaim = { cid, enabled, request };
+        updateAccessBanner();
+      }
+    }
+    const claim = newAccessClaim;
+    if (claim?.cid === cid) {
+      await claim.request;
+      if (currentPoll !== poll) return;
+    }
     if ((state.conversationId || '') !== cid) updateCapsuleToggleButton();
     if (cid) qs.set('conversationId', cid);
     if (cid && cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
@@ -2573,7 +2636,12 @@ async function pollState(forceRender = false) {
       if (!cid) historyScope = 'grouped';
       forceRender = true;
     }
+    if (next.pendingNewAccessRevision < state.pendingNewAccessRevision) {
+      next.pendingNewAccess = state.pendingNewAccess;
+      next.pendingNewAccessRevision = state.pendingNewAccessRevision;
+    }
     state = next;
+    if (newAccessClaim === claim && claim?.cid === cid) newAccessClaim = null;
     stateReceivedAt = Date.now();
     pollFailureCount = 0;
     updateCapsuleToggleButton();
@@ -2591,6 +2659,9 @@ async function pollState(forceRender = false) {
 }
 
 mountShell();
+window.addEventListener?.('message', (event) => {
+  if (event.source === window.parent && event.data === 'agy-codex-bridge:access-changed') void pollState(true);
+});
 void pollState(true);
 if (typeof document.querySelectorAll === 'function') {
   liveTickTimer = setInterval(updateLiveDurations, 1000);

@@ -7,6 +7,7 @@
   const CAPSULE_ID = 'agy-codex-bridge-capsule';
   const PORTAL_ID = 'agy-codex-bridge-portal';
   const USAGE_MONITOR_ID = 'ag-usage-monitor-capsule';
+  const SIDECAR_FRAME = 'iframe[src*="agy-codex-bridge"], iframe[src*="agy-codex-cli-bridge"]';
   const AGENT_AUTO = 'agent';
 
   const TOPBAR_SLOT_ID = 'agy-bridge-topbar-slot';
@@ -50,6 +51,7 @@
       defaultCodexEnabled: false,
     },
     conversationStates: {},
+    pendingNewAccess: {},
     codexAccess: { enabled: false, conversationId: null },
     effectiveDefaults: { model: null, reasoningEffort: null, sandbox: 'workspace-write' },
     models: [],
@@ -72,6 +74,10 @@
   const pendingAccess = new Map();
   const acknowledgedAccess = new Map();
   const failedAccess = new Map();
+  const pendingNewAccessOptimistic = new Map();
+  const failedDraftAccess = new Map();
+  let lastObservedCid;
+  let lastObservedDraftKey;
   const PHASE_LABELS = {
     starting: '准备中', connecting: '连接中', starting_thread: '新建线程', resuming_thread: '恢复线程',
     running_turn: '启动轮次', thinking: '思考中', running_command: '执行命令', running_tool: '调用工具',
@@ -99,6 +105,36 @@
     }
   }
 
+  function getCurrentDraftKey() {
+    const project = new URLSearchParams(window.location.search).get('project')?.trim();
+    return project ? `project:${project}` : 'default';
+  }
+
+  function getDraftAccessOverride(draftKey) {
+    return pendingNewAccessOptimistic.get(draftKey)?.enabled
+      ?? state.pendingNewAccess?.[draftKey]?.enabled
+      ?? pendingNewAccessOptimistic.get('default')?.enabled
+      ?? state.pendingNewAccess?.default?.enabled;
+  }
+
+  function isNewChatEnabled(draftKey) {
+    return getDraftAccessOverride(draftKey) ?? Boolean(state.settings?.defaultCodexEnabled);
+  }
+
+  function notifySidecarAccessChanged() {
+    for (const frame of document.querySelectorAll(SIDECAR_FRAME)) {
+      frame.contentWindow?.postMessage('agy-codex-bridge:access-changed', '*');
+    }
+  }
+
+  function applyPendingNewAccess(res) {
+    if (!res?.pendingNewAccess || res.pendingNewAccessRevision < state.pendingNewAccessRevision) return;
+    const changed = res.pendingNewAccessRevision !== state.pendingNewAccessRevision;
+    state.pendingNewAccess = res.pendingNewAccess;
+    state.pendingNewAccessRevision = res.pendingNewAccessRevision;
+    if (changed) notifySidecarAccessChanged();
+  }
+
   function getConvSummary(cid) {
     return cid && Object.hasOwn(state.conversationStates || {}, cid) ? state.conversationStates[cid] : null;
   }
@@ -114,6 +150,7 @@
   }
 
   function isConversationEnabled(cid) {
+    if (!cid) return isNewChatEnabled(getCurrentDraftKey());
     const conv = getConvSummary(cid);
     if (typeof conv?.enabled === 'boolean') return conv.enabled;
     if (cid && state.codexAccess?.conversationId === cid) return Boolean(state.codexAccess.enabled);
@@ -142,7 +179,7 @@
     const bridgeVisible = () => {
       const toggle = document.querySelector(toggleSelector);
       if (toggle && toggle.getAttribute('aria-expanded') !== 'true') return false;
-      return Array.from(document.querySelectorAll('iframe[src*="agy-codex-bridge"], iframe[src*="agy-codex-cli-bridge"]')).some((frame) => {
+      return Array.from(document.querySelectorAll(SIDECAR_FRAME)).some((frame) => {
         const slot = frame.closest('[data-testid="sidecar-iframe-slot"]');
         return slot && window.getComputedStyle(slot).display !== 'none' && isVisible(slot) && isVisible(frame) && frame.getBoundingClientRect().width > 120;
       });
@@ -546,9 +583,36 @@
 
   async function toggleCodexAccess() {
     const cid = getCurrentConversationId();
-    if (!cid) return openRightSidebar();
+    if (cid) return writeConversationAccess(cid, !isConversationEnabled(cid));
+
+    const draftKey = getCurrentDraftKey();
+    if (pendingNewAccessOptimistic.has(draftKey)) return;
+    const enabled = !isNewChatEnabled(draftKey);
+    failedDraftAccess.delete(draftKey);
+    const write = apiCall('/api/access', {
+      method: 'POST',
+      body: { pendingNewConversation: true, enabled, draftKey },
+    }).then((res) => {
+      if (!disposed) applyPendingNewAccess(res);
+    }).catch((err) => {
+      if (!disposed) {
+        const message = String(err?.message || '连接异常').replace(/\s+/g, ' ').slice(0, 160);
+        failedDraftAccess.set(draftKey, { message, expiresAt: Date.now() + 4000 });
+      }
+    });
+    pendingNewAccessOptimistic.set(draftKey, { enabled, write });
+    renderCapsule();
+    try {
+      await write;
+    } finally {
+      pendingNewAccessOptimistic.delete(draftKey);
+      if (!disposed) handleRouteChange();
+    }
+  }
+
+  async function writeConversationAccess(cid, nextEnabled, draftKey) {
     if (pendingAccess.has(cid)) return;
-    const nextEnabled = !isConversationEnabled(cid);
+    const previousEnabled = isConversationEnabled(cid);
     failedAccess.delete(cid);
     pendingAccess.set(cid, nextEnabled);
     if (state.codexAccess?.conversationId !== cid) state.effectiveDefaults = {};
@@ -556,12 +620,18 @@
     displayAccess(cid, nextEnabled);
     renderCapsule();
     try {
+      const draftWrite = pendingNewAccessOptimistic.get(draftKey) || pendingNewAccessOptimistic.get('default');
+      if (draftKey && draftWrite) await draftWrite.write;
+      if (disposed) return;
       const res = await apiCall('/api/access', {
         method: 'POST',
-        body: { conversationId: cid, enabled: nextEnabled },
+        body: draftKey
+          ? { conversationId: cid, claimPendingNew: true, draftKey }
+          : { conversationId: cid, enabled: nextEnabled },
       });
       if (disposed) return;
       if (res?.settings) state.settings = res.settings;
+      applyPendingNewAccess(res);
       const summary = res?.conversationStates?.[cid];
       acknowledgeConversation(cid, summary, acknowledgedAccess);
       displayAccess(cid, res?.codexAccess?.enabled ?? nextEnabled);
@@ -571,7 +641,7 @@
       }
     } catch (err) {
       if (disposed) return;
-      displayAccess(cid, !nextEnabled);
+      displayAccess(cid, previousEnabled);
       const message = String(err?.message || '连接异常').replace(/\s+/g, ' ').slice(0, 160);
       failedAccess.set(cid, { message, expiresAt: Date.now() + 4000 });
     } finally {
@@ -628,6 +698,7 @@
 
   function renderCapsule() {
     const cid = getCurrentConversationId();
+    const draftKey = cid ? null : getCurrentDraftKey();
     if (!isCurrentCapsuleVisible(cid)) return;
     const prefTheme = state?.settings?.uiTheme || 'auto';
     const hostTheme = detectTheme();
@@ -671,7 +742,7 @@
     const failureAge = now - Date.parse(latestHist?.finishedAt);
     const recentFailure = latestHist?.status === 'failed' && failureAge >= 0 && failureAge < 30_000;
     const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
-    const failure = failedAccess.get(cid);
+    const failure = cid ? failedAccess.get(cid) : failedDraftAccess.get(draftKey);
     const accessError = failure?.expiresAt > now ? `开关切换失败：${failure.message}` : '';
     const hideFailure = failedCapsuleHide.get(cid);
     const hideError = hideFailure?.expiresAt > now ? `隐藏悬浮胶囊失败：${hideFailure.message}` : '';
@@ -699,13 +770,18 @@
       hideError,
     ].filter(Boolean).join('\n');
 
-    const pending = pendingAccess.has(cid);
-    const switchTitle = accessError || (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用');
+    const pending = cid ? pendingAccess.has(cid) : pendingNewAccessOptimistic.has(draftKey);
+    const draftTitle = isOn
+      ? (state.settings?.defaultCodexEnabled ? '发送首条消息时默认开启 Codex，点击预暂停' : '新建对话已预开启 Codex（发送首条消息后自动生效，点击取消）')
+      : (state.settings?.defaultCodexEnabled ? '新建对话已预暂停 Codex（发送首条消息后自动生效，点击取消）' : '为即将新建的对话预先开启 Codex');
+    const switchTitle = accessError || (cid
+      ? (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用')
+      : draftTitle);
     const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
     const hideTitle = hideError || (cid
       ? '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）'
       : '隐藏此欢迎窗口的悬浮胶囊');
-    const sig = JSON.stringify([cid, themeCls, isOn, pending, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, accessError, hideError]);
+    const sig = JSON.stringify([cid, themeCls, isOn, pending, switchTitle, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, hideError]);
     if (sig === lastRenderSig && capsuleRoot.firstChild) {
       const labelEl = capsuleShadow.getElementById('cap-label');
       if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
@@ -766,6 +842,14 @@
 
   function handleRouteChange() {
     if (disposed) return;
+    const cid = getCurrentConversationId();
+    const previousCid = lastObservedCid;
+    lastObservedCid = cid;
+    if (!cid) lastObservedDraftKey = getCurrentDraftKey();
+    if (previousCid === null && cid && !getConvSummary(cid)) {
+      const draftEnabled = getDraftAccessOverride(lastObservedDraftKey);
+      if (typeof draftEnabled === 'boolean') void writeConversationAccess(cid, draftEnabled, lastObservedDraftKey);
+    }
     ensureMounted();
     renderCapsule();
     syncLiveTick();
@@ -778,10 +862,11 @@
   let routeFrame = null;
   if (!window.navigation && window.requestAnimationFrame) {
     // Older hosts do not emit a navigation event for history.pushState/replaceState.
-    let pathname = window.location.pathname;
+    let route = window.location.pathname + window.location.search;
     const checkRoute = () => {
-      if (pathname !== window.location.pathname) {
-        pathname = window.location.pathname;
+      const nextRoute = window.location.pathname + window.location.search;
+      if (route !== nextRoute) {
+        route = nextRoute;
         handleRouteChange();
       }
       routeFrame = window.requestAnimationFrame(checkRoute);
@@ -790,7 +875,7 @@
   }
   dockTimer = setInterval(() => {
     const now = Date.now();
-    for (const failures of [failedAccess, failedCapsuleHide]) {
+    for (const failures of [failedAccess, failedDraftAccess, failedCapsuleHide]) {
       for (const [cid, failure] of failures) {
         if (failure.expiresAt <= now) failures.delete(cid);
       }
@@ -806,7 +891,13 @@
     updateState(next) {
       if (disposed || !next) return;
       const incomingSummaries = next.conversationStates;
+      // A CDP snapshot can be in flight when the access write is acknowledged over HTTP.
+      const pendingNewAccess = next.pendingNewAccess;
+      const pendingNewAccessRevision = next.pendingNewAccessRevision;
+      next.pendingNewAccess = state.pendingNewAccess;
+      next.pendingNewAccessRevision = state.pendingNewAccessRevision;
       state = next;
+      applyPendingNewAccess({ pendingNewAccess, pendingNewAccessRevision });
       stateReceivedAt = Date.now();
       // HTTP acknowledgements can arrive ahead of an older CDP snapshot already in flight.
       for (const acknowledgements of [acknowledgedAccess, acknowledgedCapsule]) {
