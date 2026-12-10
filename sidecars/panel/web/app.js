@@ -12,8 +12,15 @@ const AUTO_MODEL_LABEL = '智能选模';
 const AUTO_EFFORT_LABEL = '智能调档 (≤max)';
 const PENDING_NEW_KEY = Symbol('new conversation');
 
+function sidecarSearchParams() {
+  const raw = typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    : window.location.search || '';
+  return new URLSearchParams(raw && !raw.startsWith('?') ? `?${raw}` : raw);
+}
+
 function getCurrentConvId() {
-  return new URLSearchParams(window.location.search).get('conversationId')?.trim()
+  return sidecarSearchParams().get('conversationId')?.trim()
     || String(window.sidecar?.conversationId || '').trim();
 }
 
@@ -37,7 +44,7 @@ function initialWindowId() {
 
 let windowId = initialWindowId();
 let bindingWindowId = null;
-const currentProject = () => new URLSearchParams(window.location.search).get('project') || undefined;
+const currentProject = () => sidecarSearchParams().get('project') || undefined;
 
 let cachedWorkspacePath = '';
 function decodeFileUriToPath(rawUri) {

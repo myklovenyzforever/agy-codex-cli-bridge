@@ -6248,3 +6248,83 @@ test('retention reports only freed bytes when a detail is occupied and a fresh p
     assert.equal(store.listConversationHistory('scope').filter((row) => !row.detailAvailable).length, 2);
   });
 });
+
+test('Sidecar serves a classic self-contained /app.js bundle compatible with SafeContentFrame blob documents', async () => {
+  const pages = new Map();
+  class Response {
+    constructor(body, opts = {}) { Object.assign(this, { body, ...opts }); }
+  }
+  class SidecarApp {
+    page(path, handler) { pages.set(path, handler); }
+    api() {}
+    async run() {}
+  }
+  class HubClient {
+    async ensureHub() {}
+    async callApi() { return {}; }
+  }
+  const mainPath = join(PLUGIN_ROOT, 'sidecars/panel/main.mjs');
+  const main = readFileSync(mainPath, 'utf8')
+    .replace(/^import .+;\r?$/gm, '')
+    .replace('fileURLToPath(import.meta.url)', JSON.stringify(mainPath));
+  await runInNewContext('(async () => {' + main + '\n})()', {
+    SidecarApp, Response, HubClient, existsSync, readFileSync, dirname, join, URLSearchParams, process: { on() {} },
+  });
+
+  assert.deepEqual([...pages.keys()].sort(), ['/', '/app.js', '/logo.svg', '/styles.css']);
+  const indexRes = pages.get('/')();
+  assert.match(indexRes.body, /<script src="\/app\.js"><\/script>/);
+  assert.doesNotMatch(indexRes.body, /<script[^>]*type="module"/i);
+
+  const scriptRes = pages.get('/app.js')();
+  assert.equal(scriptRes.contentType, 'application/javascript; charset=utf-8');
+  assert.doesNotMatch(scriptRes.body, /^\s*(?:import|export)\s+/m);
+  new Function(scriptRes.body);
+
+  const fixture = createMarkupFixture();
+  const markup = fixture.create('app');
+  const reads = [];
+  const document = Object.assign(new EventTarget(), {
+    documentElement: fixture.create('html', 'html'),
+    getElementById: fixture.getElementById,
+    querySelectorAll: (selector) => markup.querySelectorAll(selector),
+  });
+  const window = Object.assign(new EventTarget(), {
+    parent: {},
+    location: new URL('blob:null/sidecar-panel-frame'),
+    __ANTIGRAVITY_SIDECAR_SEARCH__: '?conversationId=conv-blob&project=proj-blob',
+    sidecar: {
+      conversationId: 'conv-blob',
+      async fetch(path) {
+        const parsed = new URL(path, 'http://127.0.0.1');
+        reads.push({ pathname: parsed.pathname, query: Object.fromEntries(parsed.searchParams) });
+        return globalThis.Response.json({
+          settings: {},
+          codexAccess: { enabled: false, conversationId: 'conv-blob' },
+          models: [],
+          activeJobs: [],
+          conversationId: 'conv-blob',
+          conversationStates: {},
+          conversationActiveJobs: [],
+          conversationHistory: [],
+          conversationGroups: [],
+          threads: [],
+        });
+      },
+    },
+  });
+  runInNewContext(scriptRes.body, {
+    document, window, URL, URLSearchParams, performance,
+    CSS: { escape: (id) => id },
+    navigator: { clipboard: { writeText: async () => {} } },
+    setInterval() { return 1; },
+    clearInterval() {},
+    setTimeout() { return 1; },
+    clearTimeout() {},
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.match(markup.innerHTML, /class="topbar"/);
+  assert.equal(reads[0]?.pathname, '/api/state');
+  assert.equal(reads[0]?.query.conversationId, 'conv-blob');
+  assert.equal(reads[0]?.query.project, 'proj-blob');
+});

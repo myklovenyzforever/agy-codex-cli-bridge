@@ -10,7 +10,13 @@ import { HubClient } from '../../mcp/hub-client.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(HERE, 'web');
+const LIB_DIR = join(HERE, '..', '..', 'lib');
 const ASSETS_DIR = join(HERE, '..', '..', 'assets');
+const PANEL_HELPER_FILES = [
+  join(WEB_DIR, 'unified-diff.mjs'),
+  join(LIB_DIR, 'step-format.mjs'),
+  join(WEB_DIR, 'render-helpers.mjs'),
+];
 
 const app = new SidecarApp();
 const hubClient = new HubClient({ role: 'sidecar' });
@@ -24,6 +30,21 @@ function readWebAsset(filename) {
   return readFileSync(join(WEB_DIR, filename), 'utf8');
 }
 
+// Antigravity loads Sidecars inside a SafeContentFrame blob: document where
+// `<script type="module">` triggers strict CORS + relative-specifier failures.
+// Bundle local helper modules into one classic IIFE script on the fly so the
+// modular files stay single-source-of-truth for both Node and the browser.
+function readBundledPanelScript() {
+  const helpers = PANEL_HELPER_FILES.map((file) =>
+    readFileSync(file, 'utf8').replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, ''),
+  );
+  const appSource = readWebAsset('app.js').replace(
+    /^import\s+\{[^}]+\}\s+from\s+['"]\.\/[^'"]+\.mjs['"];\r?\n?/gm,
+    '',
+  );
+  return `(() => {\n'use strict';\n${helpers.join('\n')}\n${appSource}\n})();\n`;
+}
+
 app.page('/', () => {
   let html = readWebAsset('index.html');
   const bootScript = `<script>window.__AGY_BRIDGE_BOOT__={mode:"sidecar"};</script>`;
@@ -34,20 +55,10 @@ app.page('/', () => {
   });
 });
 
-app.page('/app.js', () => new Response(readWebAsset('app.js'), {
+app.page('/app.js', () => new Response(readBundledPanelScript(), {
   contentType: 'application/javascript; charset=utf-8',
   headers: { 'Cache-Control': 'no-store' },
 }));
-
-for (const [route, file] of [
-  ['/unified-diff.mjs', join(WEB_DIR, 'unified-diff.mjs')],
-  ['/render-helpers.mjs', join(WEB_DIR, 'render-helpers.mjs')],
-  ['/step-format.mjs', join(HERE, '..', '..', 'lib', 'step-format.mjs')],
-]) {
-  app.page(route, () => new Response(readFileSync(file, 'utf8'), {
-    contentType: 'application/javascript; charset=utf-8', headers: { 'Cache-Control': 'no-store' },
-  }));
-}
 
 app.page('/styles.css', () => new Response(readWebAsset('styles.css'), {
   contentType: 'text/css; charset=utf-8',
