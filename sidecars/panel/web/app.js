@@ -194,6 +194,9 @@ listen(rootEl, 'toggle', (e) => {
   const key = det.getAttribute('data-detail-key');
   if (!key) return;
   if (key.startsWith('timeline:')) {
+    // Chrome also fires toggle when inserting an already-open timeline.
+    if (det.dataset?.renderedOpen === String(det.open)) return;
+    if (det.dataset) det.dataset.renderedOpen = String(det.open);
     try { window.sessionStorage?.setItem('agy-codex-bridge:' + key, String(det.open)); } catch {}
   }
   touchedDetailKeys.add(key);
@@ -1408,7 +1411,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
   const promptPreview = promptOneLine.length > 72 ? `${promptOneLine.slice(0, 69)}...` : promptOneLine;
 
   // Deduplicate legacy Run/Done and Editing/Edited pairs while keeping order intact
-  const rawInputSteps = !running && Array.isArray(job.steps) ? job.steps : [];
+  const rawInputSteps = Array.isArray(job.steps) ? job.steps : [];
   const rawSteps = [];
   for (let i = 0; i < rawInputSteps.length; i++) {
     const cur = rawInputSteps[i];
@@ -1649,6 +1652,25 @@ function renderJobInspectorHtml(job, emptyMessage) {
   const elapsedHtml = job.status === 'running'
     ? `<span data-live-dur="${esc(job.jobId)}" data-base-dur="${Number(job.durationMs) || 0}">${elapsed}</span>`
     : elapsed;
+  const timelineOpen = isDetailOpen(timelineKey, running);
+  const timelineHtml = timelineBlocks.length > 0 || (Array.isArray(job.plan) && job.plan.length > 0) ? `
+    <details class="tl-acc" data-detail-key="${esc(timelineKey)}" data-rendered-open="${timelineOpen}" ${timelineOpen ? 'open' : ''}>
+      <summary>
+        <div class="row">
+          <span class="tl-dot ${running ? 'running' : job.status === 'failed' ? 'failed' : ''}"></span>
+          <span>执行时间线 · ${elapsedHtml}</span>
+          <span class="muted">${esc(summaryStats)}</span>
+        </div>
+        <span class="tl-chevron">›</span>
+      </summary>
+      <div class="tl-acc-body">
+        <div class="tl-list">
+          ${renderJobPlanHtml(job)}
+          ${timelineBlocks.join('')}
+        </div>
+      </div>
+    </details>
+  ` : '';
   return `
     <section class="card inspector">
       <div>
@@ -1661,7 +1683,8 @@ function renderJobInspectorHtml(job, emptyMessage) {
         </div>
         ${replyText ? renderReplyViewHtml(job, replyText) : `<span class="muted">${running ? '等待 Codex 响应…' : '本次任务没有回复正文'}</span>`}
       </div>
-      ${!running ? renderChanges(job) : ''}
+      ${renderChanges(job)}
+      ${running ? timelineHtml : ''}
       ${running ? `<details class="tl-acc" data-detail-key="metrics:${esc(job.jobId)}" ${isDetailOpen('metrics:' + job.jobId) ? 'open' : ''}><summary>运行信息</summary>` : ''}
       <div class="card-head inspector-head">
         <div class="inspector-head-main">
@@ -1711,26 +1734,9 @@ function renderJobInspectorHtml(job, emptyMessage) {
       </details>
       ${running ? '</details>' : ''}
 
-      ${timelineBlocks.length > 0 ? `
-        <details class="tl-acc" data-detail-key="${esc(timelineKey)}" ${isDetailOpen(timelineKey) ? 'open' : ''}>
-          <summary>
-            <div class="row">
-              <span class="tl-dot ${job.status === 'failed' ? 'failed' : ''}"></span>
-              <span>执行时间线 · ${elapsed}</span>
-              <span class="muted">${esc(summaryStats)}</span>
-            </div>
-            <span class="tl-chevron">›</span>
-          </summary>
-          <div class="tl-acc-body">
-            <div class="tl-list">
-              ${renderJobPlanHtml(job)}
-              ${timelineBlocks.join('')}
-            </div>
-          </div>
-        </details>
-      ` : ''}
+      ${running ? '' : timelineHtml}
 
-      ${!running && job.reasoningBuffer ? `
+      ${job.reasoningBuffer ? `
         <details class="tl-acc" data-detail-key="${esc(reasoningKey)}" ${isDetailOpen(reasoningKey, false) ? 'open' : ''}>
           <summary>
             <span>${lineIcon('reasoning')} 完整推理思考原文 (${job.reasoningBuffer.length} 字)</span>

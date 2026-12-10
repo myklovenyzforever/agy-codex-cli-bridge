@@ -5707,6 +5707,8 @@ test('usage scopes persist fresh turns, resumed deltas and baseline-free thread 
 
 test('monitor keeps the composing textarea and just one live reply, then puts final output and changes before a per-job timeline', async (t) => {
   await withSpeedJob(t, async ({ hub, jobId, conversationId, notify, finish }) => {
+    // Exercise the empty inspector before withSpeedJob's startup steps.
+    hub.store.mutateActiveJob(jobId, { steps: [] });
     const panel = mountSidecarFixture(hub, conversationId);
     const html = () => panel.node('mon-inspector-slot').innerHTML;
     await panel.flush();
@@ -5716,6 +5718,13 @@ test('monitor keeps the composing textarea and just one live reply, then puts fi
     draft.focus();
     draft.value = '拼音组合中';
     draft.dispatchEvent(new Event('compositionstart'));
+    const key = 'timeline:' + jobId;
+    const timelineTag = () => html().match(new RegExp('data-detail-key="' + key + '"[^>]*>'))?.[0];
+    const timelineOpen = () => /\sopen\s*>/.test(timelineTag());
+    hub.store.mutateActiveJob(jobId, { plan: [{ step: '核对输入', status: 'in_progress' }] });
+    await panel.poll();
+    assert.ok(timelineOpen());
+    assert.match(html(), /执行计划[\s\S]*核对输入/);
     hub.store.appendStep(jobId, 'command', '检查文件');
     notify(500, 'item/agentMessage/delta', { itemId: 'reply', delta: '唯一实时正文' });
     hub.store.appendStep(jobId, 'reasoning', '思考片段');
@@ -5726,17 +5735,26 @@ test('monitor keeps the composing textarea and just one live reply, then puts fi
     assert.ok(panel.node('btn-job-cancel'));
     assert.equal(html().split('唯一实时正文').length - 1, 1);
     assert.match(html(), /实时回复 \(6 字\)/);
+    assert.match(html(), /class="tl-dot running"[\s\S]*执行时间线 · <span data-live-dur=[\s\S]*检查文件/);
+    notify(600, 'item/reasoning/textDelta', { itemId: 'reason', delta: '思考摘要示例' });
+    await panel.poll();
+    assert.match(html(), /data-detail-key="reasoning:[^"]*"\s*>[\s\S]*完整推理思考原文[\s\S]*思考摘要示例/);
     const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', isComposing: true });
     draft.dispatchEvent(event);
     assert.equal(event.defaultPrevented, false);
     notify(620, 'turn/diff/updated', { diff: 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n' });
+    await panel.poll();
+    assert.match(html(), /实时回复[\s\S]*本轮报告的改动[\s\S]*aria-expanded="false">查看 Diff[\s\S]*执行时间线[\s\S]*运行信息/);
+    assert.equal(panel.node('wb-steer-input'), draft);
+    assert.equal(panel.document.activeElement, draft);
+    assert.equal(draft.value, '拼音组合中');
+    assert.equal(html().split('唯一实时正文').length - 1, 1);
     await finish(720);
     await panel.poll();
-    const key = 'timeline:' + jobId;
-    const timelineTag = () => html().match(new RegExp('data-detail-key="' + key + '"[^>]*>'))?.[0];
     assert.ok(html().indexOf('Codex 最终回复') < html().indexOf('本轮报告的改动'));
     assert.ok(html().indexOf('本轮报告的改动') < html().indexOf('执行时间线'));
-    assert.doesNotMatch(timelineTag(), /\bopen\b/);
+    assert.ok(timelineTag());
+    assert.equal(timelineOpen(), false);
     assert.equal(panel.node('wb-steer-input'), null);
     for (const open of [true, false]) {
       const toggle = new Event('toggle');
@@ -5744,7 +5762,7 @@ test('monitor keeps the composing textarea and just one live reply, then puts fi
       panel.node('app').dispatchEvent(toggle);
       await panel.showTab('history');
       await panel.showTab('monitor');
-      assert.equal(/\bopen\b/.test(timelineTag()), open);
+      assert.equal(timelineOpen(), open);
     }
   });
 });
@@ -5913,21 +5931,20 @@ test('Chrome keeps long Sidecar commands and unwrapped diffs inside a narrow Mon
             const action = find('#live-action');
             check(action.title === win.job.lastAction && action.textContent === action.title, 'incomplete command');
             check(action.scrollWidth > action.clientWidth && win.getComputedStyle(action).textOverflow === 'ellipsis', 'missing ellipsis');
-          } else {
-            const diff = find('.diff-body.no-wrap');
-            check(diff.scrollWidth > diff.clientWidth, 'diff should scroll internally');
           }
+          const diff = find('.diff-body.no-wrap');
+          check(diff.scrollWidth > diff.clientWidth, 'diff should scroll internally');
           results.push([win.job.status, width]);
         }
       }
       await waitFor('.md-code');
-      checkWidths(['.card', '.md-code', '.live-controls', '#live-action', '#live-phase', '.steer-row', '#wb-steer-input', '#wb-steer-send', '#btn-job-cancel']);
-      // Monitor exposes the timeline and changes once this job finishes.
-      win.job.status = 'completed';
-      find('#btn-refresh-top').click();
-      (await waitFor('#diff-preview-toggle')).click();
+      find('#diff-preview-toggle').click();
       find('[data-diff-file]').click();
       find('#diff-wrap').click();
+      checkWidths(['.card', '.md-code', '.tl-dot.running', '.tl-cmd', '.tl-title-prose', '.diff-body.no-wrap', '.live-controls', '#live-action', '#live-phase', '.steer-row', '#wb-steer-input', '#wb-steer-send', '#btn-job-cancel']);
+      win.job.status = 'completed';
+      find('#btn-refresh-top').click();
+      await waitFor('[data-detail-key="timeline:layout"]:not([open])');
       find('[data-detail-key="timeline:layout"]').open = true;
       checkWidths(['.card', '.md-code', '.tl-title-prose', '.diff-body.no-wrap']);
       return results;
