@@ -28,6 +28,8 @@ All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
 ### 性能与工程质量
 
+- 安装器只通知安装目录匹配的 Control Hub。守护进程也会自行检测代码变化，在任务和归档完成后重启，客户端可重新取得租约并安全重试读取。
+- 顶栏胶囊、右侧面板使用 SHA-256 内容版本。已打开的 `SafeContentFrame` 面板会更新脚本与样式，保留标签、筛选和滚动位置，并等待编辑或确认操作结束。
 - Node 20 可通过内置的本机 WebSocket 客户端连接 CDP。doctor 分别验证 CLI、Hub 与实际胶囊可注入状态。
 - app-server 按进程代次隔离事件并退避重连。IDE 重载可接回活动任务，Hub 在任务结束和客户端宽限期后退出。
 - 附件相对路径按任务工作目录解析。UTF-8、UTF-16LE/BE 使用跨块解码和有界行缓冲，同次引用复用元数据。

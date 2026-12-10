@@ -4,7 +4,7 @@ import fs, { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSy
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer as createTcpServer } from 'node:net';
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter, getEventListeners, once } from 'node:events';
 import { createServer } from 'node:http';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,7 +23,8 @@ import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
 import { captureGitSnapshot, workspaceChangesSince } from '../lib/git-changes.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
-import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
+import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, readJsonSafeSync, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
+import { computeDaemonCodeHash, getPanelAssetsVersion, loadPanelBundle } from '../lib/runtime-assets.mjs';
 import { commandStep, formatStepLabel, largeFileInstructions } from '../lib/step-format.mjs';
 import { BridgeStore } from '../lib/store.mjs';
 
@@ -161,7 +162,7 @@ test('doctor checks source before the installed copy, reports drift, and fails f
     assert.ok(drift.includes(sourceLine) && drift.indexOf(sourceLine) < drift.indexOf(installedLine));
     assert.ok(drift.includes('[doctor] Note: installed plugin copy differs from source; run "node scripts/install.mjs install" to sync.'));
 
-    const runtimeModules = ['lib/loopback-websocket.mjs', 'lib/git-changes.mjs', 'sidecars/panel/web/unified-diff.mjs',
+    const runtimeModules = ['lib/loopback-websocket.mjs', 'lib/runtime-assets.mjs', 'lib/git-changes.mjs', 'sidecars/panel/web/unified-diff.mjs',
       'lib/execution-policy.mjs', 'lib/session-scope.mjs', 'lib/step-format.mjs', 'sidecars/panel/web/render-helpers.mjs'];
     for (const rel of runtimeModules) {
       assert.deepEqual(readFileSync(join(target, rel)), readFileSync(join(source, rel)));
@@ -2391,6 +2392,7 @@ test('capsule HTTP capabilities bind actions and response fields to the live win
         ['/api/access', { conversationId: 'other-chat', enabled: true }], ['/api/settings', { settings: { defaultCodexEnabled: true } }],
         ['/api/history/clear', { scope: 'all' }], ['/api/refresh', { syncNow: true }], ['/api/state?conversationId=other-chat'],
         ['/api/job?id=job-chat'], ['/api/health'], ['/api/history'], ['/api/thread', { action: 'fork', threadId: 'other' }],
+        ['/api/reload', {}], ['/api/panel-bundle'], ['/api/state?panelBundle=1'],
         ['/api/settings', { windowId, draftConfig: { sandbox: 'workspace-write' } }], ['/api/thread', { action: 'list' }], ['/api/window/bind', { panelId: 'panel-a', windowId: 'B' }],
       ]) assert.equal((await call(path, body)).status, 403, path);
       assert.equal((await call('/api/access', draft)).status, 200);
@@ -2716,16 +2718,13 @@ function createMarkupFixture(onWrite = () => {}) {
   };
 }
 
-// Link the browser's local modules into the single lexical scope used by vm.Script fixtures.
 function panelSource() {
-  const web = join(PLUGIN_ROOT, 'sidecars/panel/web');
-  const modules = [join(web, 'unified-diff.mjs'), join(PLUGIN_ROOT, 'lib/step-format.mjs'), join(web, 'render-helpers.mjs')];
-  const helpers = modules.map((path) => readFileSync(path, 'utf8').replace(/^export /gm, '')).join('\n');
-  return helpers + '\n' + readFileSync(join(web, 'app.js'), 'utf8').replace(/^import .*;\r?$/gm, '');
+  return loadPanelBundle().script;
 }
 
-function mountSidecarFixture(hub, conversationId, { nativeDialog = false, parent = { __AGYCodexBridgeWindowId: 'fixture-window' } } = {}) {
-  const bridge = new HttpBridgeServer({ hub });
+function mountSidecarFixture(hub, conversationId, { nativeDialog = false, parent = { __AGYCodexBridgeWindowId: 'fixture-window' },
+  pluginRoot = PLUGIN_ROOT, sidecar = {}, script = loadPanelBundle(pluginRoot).script } = {}) {
+  const bridge = new HttpBridgeServer({ hub, pluginRoot });
   const fixture = createMarkupFixture();
   const { create, getElementById: node } = fixture;
   const markup = create('app');
@@ -2733,6 +2732,7 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false, parent
   const reads = [];
   const copied = [];
   const timers = new Map();
+  const intervals = new Map();
   const delays = new Map();
   const document = Object.assign(new EventTarget(), {
     documentElement: create('html', 'html'), getElementById: node,
@@ -2754,8 +2754,9 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false, parent
     location: new URL('https://localhost/panel/'),
     sidecar: {
       conversationId,
+      ...sidecar,
       async fetch(path, { method, body }) {
-        const { pathname, searchParams } = new URL(path, window.location);
+        const { pathname, searchParams } = new URL(path, 'http://127.0.0.1');
         const data = body === undefined ? undefined : JSON.parse(body);
         if (method === 'GET') reads.push({ path: pathname, query: Object.fromEntries(searchParams) });
         if (method === 'POST') requests.push({ path: pathname, body: data });
@@ -2767,20 +2768,23 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false, parent
       },
     },
   });
-  const source = panelSource();
   const context = {
     document, window, URL, URLSearchParams, performance,
     CSS: { escape: (id) => id },
     navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } },
-    setInterval(fn, ms) { timers.set(ms, fn); return ms; },
-    clearInterval(ms) { timers.delete(ms); },
+    setInterval(fn, ms) { timers.set(ms, fn); intervals.set(fn, ms); return fn; },
+    clearInterval(fn) {
+      const ms = intervals.get(fn);
+      if (timers.get(ms) === fn) timers.delete(ms);
+      intervals.delete(fn);
+    },
     setTimeout(fn, delay) { delays.set(fn, delay); return fn; },
     clearTimeout(fn) { delays.delete(fn); },
   };
-  runInNewContext(source, context);
+  runInNewContext(script, context);
   const flush = () => new Promise((resolve) => setImmediate(resolve));
   return {
-    node, copied, requests, reads, timers, flush, window, document, context,
+    node, copied, requests, reads, timers, intervals, delays, flush, window, document, context,
     async tick(delay) {
       for (const [fn, ms] of [...delays]) if (ms === delay) { delays.delete(fn); fn(); }
       await flush();
@@ -3760,7 +3764,7 @@ test('Sidecar proxy exposes only UI routes, preserves clear bodies and lets slow
   const host = { SidecarApp, HubClient: FixtureHubClient, dirname, join, URLSearchParams, process: { stdin: new PassThrough(), on() {} } };
   await runInNewContext('(async () => {' + main + '\n})()', host);
   assert.deepEqual([...routes.keys()].sort(), [
-    'GET /api/state', 'GET /api/job', 'GET /api/history', 'GET /api/storage/retention',
+    'GET /api/state', 'GET /api/panel-bundle', 'GET /api/job', 'GET /api/history', 'GET /api/storage/retention',
     ...['settings', 'access', 'window/bind', 'capsule/visibility', 'sync-config', 'refresh',
       'test-connection', 'steer', 'cancel', 'thread', 'history/clear', 'history/pin', 'storage/retention'].map((path) => 'POST /api/' + path),
   ].sort());
@@ -5428,33 +5432,39 @@ test('app-server generations wait for exit, back off and isolate late stdout, er
   }
 });
 
+function writeControlledAppServer(dataDir) {
+  writeFileSync(join(dataDir, 'app-server'), `
+    const { createInterface } = require('node:readline');
+    const { existsSync } = require('node:fs');
+    const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
+    const input = createInterface({ input: process.stdin });
+    input.on('close', () => process.exit(0));
+    input.on('line', (line) => {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) return;
+      let result = {};
+      if (method === 'model/list') result = { data: [] };
+      if (method === 'thread/start') result = { thread: { id: 'reload-thread' } };
+      if (method === 'turn/start') {
+        result = { turn: { id: 'reload-turn' } };
+        const timer = setInterval(() => {
+          if (!existsSync('finish-turn')) return;
+          clearInterval(timer);
+          send({ method: 'turn/completed', params: { threadId: 'reload-thread', turn: { id: 'reload-turn', status: 'completed' } } });
+        }, 12);
+      }
+      send({ id, result });
+    });
+  `);
+}
+
 test('IDE reload reattaches to the original job and daemon exits only after the finished job has had its grace period', async () => {
   await withTempDir(async (dataDir) => {
     const grace = 360;
     const client = new HubClient({ role: 'reload-before', dataDir });
     const after = new HubClient({ role: 'reload-after', dataDir });
     after.unregisterClient();
-    writeFileSync(join(dataDir, 'app-server'), `
-      const { createInterface } = require('node:readline');
-      const { existsSync } = require('node:fs');
-      const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
-      createInterface({ input: process.stdin }).on('line', (line) => {
-        const { id, method } = JSON.parse(line);
-        if (id === undefined) return;
-        let result = {};
-        if (method === 'model/list') result = { data: [] };
-        if (method === 'thread/start') result = { thread: { id: 'reload-thread' } };
-        if (method === 'turn/start') {
-          result = { turn: { id: 'reload-turn' } };
-          const timer = setInterval(() => {
-            if (!existsSync('finish-turn')) return;
-            clearInterval(timer);
-            send({ method: 'turn/completed', params: { threadId: 'reload-thread', turn: { id: 'reload-turn', status: 'completed' } } });
-          }, 12);
-        }
-        send({ id, result });
-      });
-    `);
+    writeControlledAppServer(dataDir);
     const daemon = spawn(process.execPath, [join(PLUGIN_ROOT, 'bridge-daemon.mjs')], {
       cwd: dataDir, windowsHide: true, stdio: 'ignore', env: { ...process.env, CODEX_BIN: process.execPath,
         AGY_CODEX_DISABLE_CDP: '1', AGY_CODEX_DATA_DIR: dataDir, AGY_CODEX_RECONNECT_GRACE_MS: String(grace) },
@@ -5839,12 +5849,27 @@ test('a shared narrow topbar keeps all applicable items and only the current win
   } finally { overlay.dispose(); }
 });
 
-test('headless Chrome measures the capsule in shared topbars and opens the Bridge from both panel buttons', async (t) => {
-  const chrome = process.env.CHROME_BIN || [
+function chromeExecutable() {
+  return process.env.CHROME_BIN || [
     ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean)
       .map((dir) => join(dir, 'Google/Chrome/Application/chrome.exe')),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   ].find(existsSync);
+}
+
+function readChromeDom(chrome, url, { virtualTime = true } = {}) {
+  return withTempDir(async (profile) => {
+    const { stdout } = await promisify(execFile)(chrome, [
+      '--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check',
+      ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []),
+      '--window-size=1024,600', ...(virtualTime ? ['--virtual-time-budget=4000'] : []), '--dump-dom', '--user-data-dir=' + profile, url,
+    ], { windowsHide: true, timeout: 30_000 });
+    return stdout;
+  });
+}
+
+test('headless Chrome measures the capsule in shared topbars and opens the Bridge from both panel buttons', async (t) => {
+  const chrome = chromeExecutable();
   if (!chrome) return t.skip('Set CHROME_BIN to run the browser layout test');
   const page = readFileSync(join(PLUGIN_ROOT, 'tests/fixtures/capsule-layout.html'));
   const overlay = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'));
@@ -5856,34 +5881,27 @@ test('headless Chrome measures the capsule in shared topbars and opens the Bridg
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    await withTempDir(async (profile) => {
-      const { stdout } = await promisify(execFile)(chrome, [
-        '--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check',
-        ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []),
-        '--window-size=1024,600', '--virtual-time-budget=4000', '--dump-dom', '--user-data-dir=' + profile,
-        'http://127.0.0.1:' + server.address().port + '/c/current',
-      ], { windowsHide: true, timeout: 30_000 });
-      const json = stdout.match(/<pre id="metrics">([^<]*)<\/pre>/)?.[1];
-      assert.ok(json, 'Chrome did not produce layout metrics');
-      const result = JSON.parse(json);
-      assert.ifError(result.error);
-      assert.deepEqual(result.opened, [true, true]);
-      assert.deepEqual([result.requests, result.busy, result.ticked, result.focused, result.redocked, result.quota], [1, true, true, true, true, '周 96%']);
-      const rows = result.rows;
-      assert.equal(rows.length, 20);
-      for (const { theme, width, peerCount, running, floating, x, y, w, h, clipping, peersExposed, text, inOrder, exposed } of rows) {
-        const name = `${theme} ${width}px, ${peerCount} peers, ${running ? 'running' : 'idle'}`;
-        assert.deepEqual(text, ['关', '', '5h 80%', '6.2-astra', 'max', ...(running ? ['1m12s', '42.3 tok/s'] : [])], name);
-        assert.equal(h, 24, name);
-        assert.equal(w, rows.find((r) => r.running === running).w, name);
-        assert.equal(inOrder, true, name);
-        assert.equal(clipping, 0, name);
-        assert.equal(exposed, true, name);
-        assert.equal(peersExposed, true, name);
-        assert.equal(floating, w + peerCount * (30 + 6) > width - 32, name);
-        if (theme === 'light') t.diagnostic(`${name}: (${x.toFixed(2)}, ${y}) ${w.toFixed(2)} × ${h}px, clipping=${clipping}px`);
-      }
-    });
+    const stdout = await readChromeDom(chrome, 'http://127.0.0.1:' + server.address().port + '/c/current');
+    const json = stdout.match(/<pre id="metrics">([^<]*)<\/pre>/)?.[1];
+    assert.ok(json, 'Chrome did not produce layout metrics');
+    const result = JSON.parse(json);
+    assert.ifError(result.error);
+    assert.deepEqual(result.opened, [true, true]);
+    assert.deepEqual([result.requests, result.busy, result.ticked, result.focused, result.redocked, result.quota], [1, true, true, true, true, '周 96%']);
+    const rows = result.rows;
+    assert.equal(rows.length, 20);
+    for (const { theme, width, peerCount, running, floating, x, y, w, h, clipping, peersExposed, text, inOrder, exposed } of rows) {
+      const name = `${theme} ${width}px, ${peerCount} peers, ${running ? 'running' : 'idle'}`;
+      assert.deepEqual(text, ['关', '', '5h 80%', '6.2-astra', 'max', ...(running ? ['1m12s', '42.3 tok/s'] : [])], name);
+      assert.equal(h, 24, name);
+      assert.equal(w, rows.find((r) => r.running === running).w, name);
+      assert.equal(inOrder, true, name);
+      assert.equal(clipping, 0, name);
+      assert.equal(exposed, true, name);
+      assert.equal(peersExposed, true, name);
+      assert.equal(floating, w + peerCount * (30 + 6) > width - 32, name);
+      if (theme === 'light') t.diagnostic(`${name}: (${x.toFixed(2)}, ${y}) ${w.toFixed(2)} × ${h}px, clipping=${clipping}px`);
+    }
   } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
@@ -6204,13 +6222,22 @@ test('two cold-start daemons cannot both replace the same stale leader lock', as
       const { join } = require('node:path');
       const dir = process.env.AGY_CODEX_DATA_DIR, name = process.env.FIXTURE_NAME;
       fs.writeFileSync(join(dir, name + '-started'), '');
+      const waitFor = (marker) => {
+        const deadline = Date.now() + 6000;
+        while (!fs.existsSync(join(dir, marker)) && Date.now() < deadline)
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      };
       const remove = fs.rmSync;
       fs.rmSync = function(file, ...args) {
         if (file === join(dir, 'hub.lock') && fs.existsSync(file) && JSON.parse(fs.readFileSync(file)).pid === 2147483647) {
           fs.writeFileSync(join(dir, name + '-reaping'), '');
-          const deadline = Date.now() + 6000;
-          while (!fs.existsSync(join(dir, name + '-release')) && Date.now() < deadline)
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          waitFor(name + '-release');
+          const result = remove(file, ...args);
+          if (name === 'first') {
+            fs.writeFileSync(join(dir, 'first-unlinked'), '');
+            waitFor('first-publish');
+          }
+          return result;
         }
         return remove(file, ...args);
       };
@@ -6232,6 +6259,12 @@ test('two cold-start daemons cannot both replace the same stale leader lock', as
       await until(() => existsSync(join(dir, 'second-started')));
       await delay(160);
       writeFileSync(join(dir, 'first-release'), '');
+      await until(() => existsSync(join(dir, 'first-unlinked')));
+      // Let the other contender retry while hub.lock is absent but the first owns the guard.
+      await delay(350);
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(paths.leaseFile), false);
+      writeFileSync(join(dir, 'first-publish'), '');
       await until(() => existsSync(paths.leaseFile));
       assert.equal(readJson(paths.leaseFile).pid, first.pid);
       writeFileSync(join(dir, 'second-release'), '');
@@ -6240,6 +6273,7 @@ test('two cold-start daemons cannot both replace the same stale leader lock', as
       assert.equal(readJson(paths.lockFile).pid, first.pid);
       assert.equal(second.exitCode, 0);
     } finally {
+      writeFileSync(join(dir, 'first-publish'), '');
       for (const name of ['first', 'second']) writeFileSync(join(dir, name + '-release'), '');
       for (const { child } of children) if (child.exitCode === null && !child.signalCode) child.kill();
       await Promise.all(children.map(({ exited }) => exited));
@@ -6432,6 +6466,9 @@ test('capsule pushes, reads and click receipts use only the target window withou
       for (const spy of spies) assert.equal(spy.mock.callCount(), 0);
       for (const path of ['/api/storage/retention', '/api/history/pin']) {
         await assert.rejects(srv.dispatchCapsuleApi(token, 'POST', path, {}, {}), { statusCode: 403 });
+      }
+      for (const [method, path, query] of [['POST', '/api/reload', {}], ['GET', '/api/panel-bundle', {}], ['GET', '/api/state', { panelBundle: '1' }]]) {
+        await assert.rejects(srv.dispatchCapsuleApi(token, method, path, query, {}), { statusCode: 403 });
       }
       const started = deferred(), finish = deferred();
       t.mock.method(hub, 'getModelsAndQuota', async () => { started.resolve(); await finish.promise; });
@@ -6944,8 +6981,11 @@ test('Diff parsing is lazy and shared by redraw, copy and expansion until the te
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
-    const panel = mountSidecarFixture(hub, 'lazy');
-    const parse = t.mock.method(panel.context, 'splitUnifiedDiff');
+    let parse;
+    const panel = mountSidecarFixture(hub, 'lazy', {
+      script: panelSource().replace("'use strict';", "'use strict'; splitUnifiedDiff = window.sidecar.trace(splitUnifiedDiff);"),
+      sidecar: { trace(fn) { parse = t.mock.fn(fn); return parse; } },
+    });
     const diff = 'diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n';
     try {
       for (const [i, text] of [diff, diff + '+changed\n'].entries()) {
@@ -7158,7 +7198,7 @@ test('Sidecar serves a classic self-contained /app.js bundle compatible with Saf
     .replace(/^import .+;\r?$/gm, '')
     .replace('fileURLToPath(import.meta.url)', JSON.stringify(mainPath));
   await runInNewContext('(async () => {' + main + '\n})()', {
-    SidecarApp, Response, HubClient, existsSync, readFileSync, dirname, join, URLSearchParams, process: { on() {} },
+    SidecarApp, Response, HubClient, loadPanelBundle, existsSync, readFileSync, dirname, join, URLSearchParams, process: { on() {} },
   });
 
   assert.deepEqual([...pages.keys()].sort(), ['/', '/app.js', '/logo.svg', '/styles.css']);
@@ -7167,6 +7207,10 @@ test('Sidecar serves a classic self-contained /app.js bundle compatible with Saf
   assert.doesNotMatch(indexRes.body, /<script[^>]*type="module"/i);
 
   const scriptRes = pages.get('/app.js')();
+  assert.equal(scriptRes.body, loadPanelBundle().script);
+  assert.equal(pages.get('/styles.css')().body, loadPanelBundle().css);
+  assert.equal(scriptRes.headers['Cache-Control'], 'no-store');
+  assert.equal(pages.get('/styles.css')().headers['Cache-Control'], 'no-store');
   assert.equal(scriptRes.contentType, 'application/javascript; charset=utf-8');
   assert.doesNotMatch(scriptRes.body, /^\s*(?:import|export)\s+/m);
   new Function(scriptRes.body);
@@ -7217,4 +7261,625 @@ test('Sidecar serves a classic self-contained /app.js bundle compatible with Saf
   assert.equal(reads[0]?.pathname, '/api/state');
   assert.equal(reads[0]?.query.conversationId, 'conv-blob');
   assert.equal(reads[0]?.query.project, 'proj-blob');
+});
+
+test('runtime hashes follow content and file membership across roots and unchanged polls reuse cached bytes', async (t) => {
+  await withInstallerFixture(({ source }) => {
+    const code = computeDaemonCodeHash(source);
+    const bundle = loadPanelBundle(source);
+    assert.match(code, /^[a-f0-9]{64}$/);
+    assert.equal(code, computeDaemonCodeHash(PLUGIN_ROOT));
+    assert.equal(bundle.version, getPanelAssetsVersion(PLUGIN_ROOT));
+    assert.match(bundle.version, /^[a-f0-9]{16}$/);
+    assert.ok(bundle.script.includes('window.__AGY_BRIDGE_PANEL_VERSION__ = ' + JSON.stringify(bundle.version)));
+    const read = t.mock.method(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      assert.equal(code, computeDaemonCodeHash(source));
+      assert.equal(bundle, loadPanelBundle(source));
+      assert.equal(bundle.version, getPanelAssetsVersion(source));
+      assert.equal(read.mock.callCount(), 0);
+    } finally { read.mock.restore(); syncBuiltinESMExports(); }
+
+    const extra = join(source, 'lib', 'extra.mjs');
+    writeFileSync(extra, 'export const extra = 1;');
+    assert.notEqual(computeDaemonCodeHash(source), code);
+    rmSync(extra);
+    assert.equal(computeDaemonCodeHash(source), code);
+    const panelFiles = ['sidecars/panel/web/styles.css', 'sidecars/panel/web/unified-diff.mjs',
+      'lib/step-format.mjs', 'sidecars/panel/web/render-helpers.mjs', 'sidecars/panel/web/app.js'];
+    for (const file of panelFiles) {
+      const path = join(source, file), bytes = readFileSync(path);
+      appendFileSync(path, '\n/* version change */');
+      assert.notEqual(getPanelAssetsVersion(source), bundle.version, file);
+      assert.equal(computeDaemonCodeHash(source) !== code, file.startsWith('lib/'), file);
+      writeFileSync(path, bytes);
+      assert.equal(getPanelAssetsVersion(source), bundle.version);
+    }
+    const transaction = mkdtempSync(join(dirname(source), '.agy-codex-install-'));
+    const marker = join(transaction, 'activating.json');
+    writeJsonFixture(marker, { pid: process.pid, pluginRoot: source });
+    const css = join(source, 'sidecars/panel/web/styles.css');
+    appendFileSync(css, '\n/* activating */');
+    assert.equal(getPanelAssetsVersion(source), bundle.version, 'an in-place install cannot publish a partial panel');
+    rmSync(marker);
+    const updated = loadPanelBundle(source);
+    assert.notEqual(updated.version, bundle.version);
+    renameSync(css, css + '.moving');
+    assert.equal(loadPanelBundle(source), updated, 'the last complete bundle remains usable while files are unavailable');
+  });
+});
+
+test('capsule versions hash the script even for same-size replacements with a preserved mtime', async () => {
+  await withTempDir((dir) => {
+    const path = join(dir, 'overlay-client.js');
+    const injector = new CdpCapsuleInjector({ overlayPath: path });
+    assert.equal(injector._loadOverlaySource(), null);
+    const timestamp = new Date('2020-01-01T00:00:00Z');
+    for (const code of ['first', 'other', 'a longer script']) {
+      const pending = join(dir, 'next');
+      writeFileSync(pending, code);
+      utimesSync(pending, timestamp, timestamp);
+      renameSync(pending, path);
+      const overlay = injector._loadOverlaySource();
+      assert.equal(overlay.mtimeMs, +timestamp);
+      assert.equal(overlay.code, code);
+      assert.equal(overlay.version, '1.4.0:' + createHash('sha256').update(code).digest('hex').slice(0, 12));
+      assert.equal(injector._loadOverlaySource(), overlay);
+      utimesSync(path, new Date(), new Date());
+      assert.equal(injector._loadOverlaySource().version, overlay.version, 'touching unchanged content does not remount the capsule');
+      utimesSync(path, timestamp, timestamp);
+      injector._loadOverlaySource();
+    }
+  });
+});
+
+test('a bounded content recheck detects edits on volumes that alias all file metadata', async (t) => {
+  await withInstallerFixture(({ source }) => {
+    const module = join(source, 'lib', 'coarse.mjs');
+    const css = join(source, 'sidecars/panel/web/styles.css');
+    const overlay = join(source, 'sidecars/panel/overlay-client.js');
+    const files = [module, css, overlay];
+    for (const file of files) writeFileSync(file, '/* one */');
+    const fixed = new Map(files.map((file) => [file, statSync(file)]));
+    const stat = fs.statSync;
+    const metadata = t.mock.method(fs, 'statSync', (file, ...args) => fixed.get(file) ?? stat(file, ...args));
+    let now = performance.now();
+    const clock = t.mock.method(performance, 'now', () => now);
+    syncBuiltinESMExports();
+    try {
+      const injector = new CdpCapsuleInjector({ overlayPath: overlay });
+      const versions = () => [computeDaemonCodeHash(source), getPanelAssetsVersion(source), injector._loadOverlaySource().version];
+      const before = versions();
+      for (const file of files) writeFileSync(file, '/* two */');
+      assert.deepEqual(versions(), before);
+      now += 60_001;
+      versions().forEach((version, i) => assert.notEqual(version, before[i]));
+    } finally { clock.mock.restore(); metadata.mock.restore(); syncBuiltinESMExports(); }
+  });
+});
+
+test('panel state and both authenticated bundle routes serve the same current generation', async (t) => {
+  await withInstallerFixture(async ({ source, geminiDir }) => {
+    const hub = new CodexBridgeHub({ dataDir: join(geminiDir, 'data') });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const http = new HttpBridgeServer({ hub, pluginRoot: source });
+    await http.start();
+    const full = { headers: { 'X-Bridge-Token': http.token } };
+    const capsule = { headers: { 'X-Bridge-Token': http.issueCapsuleToken('A', async () => ({ conversationId: null })) } };
+    const get = async (route) => {
+      const response = await fetch(http.baseUrl + route, full);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    try {
+      const ping = await get('/api/ping');
+      assert.equal(ping.pluginRoot, source);
+      assert.equal(ping.codeHash, computeDaemonCodeHash(source));
+      const old = await get('/api/state?view=monitor');
+      assert.equal(old.panelAssetsVersion, getPanelAssetsVersion(source));
+      assert.ok(!Object.hasOwn(old, 'panelBundle'));
+      appendFileSync(join(source, 'sidecars/panel/web/styles.css'), '\n/* updated panel */');
+      const { version, css, script } = loadPanelBundle(source);
+      assert.notEqual(version, old.panelAssetsVersion);
+      assert.deepEqual(await get('/api/panel-bundle'), { version, css, script });
+      const fallback = await get('/api/state?panelBundle=1');
+      assert.deepEqual(fallback.panelBundle, { version, css, script });
+      assert.equal(fallback.panelAssetsVersion, version);
+      assert.ok(Array.isArray(fallback.activeJobs));
+      for (const route of ['/api/panel-bundle', '/api/state?panelBundle=1', '/api/reload']) {
+        const method = route === '/api/reload' ? 'POST' : 'GET';
+        assert.equal((await fetch(http.baseUrl + route, { ...capsule, method })).status, 403, route);
+        const url = new URL(route, http.baseUrl);
+        url.searchParams.set('token', http.token);
+        assert.equal((await fetch(url, { method })).status, 401, 'the full credential must arrive in a header');
+      }
+    } finally { await http.stop(); await hub.shutdown(); }
+  });
+});
+
+async function withHotReloadDaemon(pluginRoot, dataDir, env, check) {
+  const client = new HubClient({ role: 'reload-test', dataDir });
+  const paths = getBridgePaths(dataDir);
+  writeControlledAppServer(dataDir);
+  const daemon = spawn(process.execPath, [join(pluginRoot, 'bridge-daemon.mjs')], {
+    cwd: dataDir, stdio: 'ignore', windowsHide: true,
+    env: { ...process.env, AGY_CODEX_RECONNECT_GRACE_MS: '320', AGY_CODEX_DISABLE_AUTO_RELOAD: '0', ...env,
+      AGY_CODEX_DATA_DIR: dataDir, AGY_CODEX_DISABLE_CDP: '1', CODEX_BIN: process.execPath, CODEX_HOME: join(dataDir, 'codex') },
+  });
+  const exited = once(daemon, 'exit');
+  const current = () => readJsonSafeSync(paths.leaseFile);
+  const replacement = async (pid) => {
+    await until(() => { const next = current(); return next?.pluginRoot === pluginRoot && next.pid !== pid; }, 6500);
+    return current();
+  };
+  try {
+    await until(() => current()?.pid === daemon.pid);
+    await check({ client, lease: current(), current, replacement, exited });
+  } finally {
+    writeFileSync(join(dataDir, 'finish-turn'), '');
+    rmSync(join(dataDir, 'hold-archive'), { force: true });
+    const live = current();
+    client.unregisterClient();
+    try {
+      if (live?.pluginRoot === pluginRoot) {
+        await fetch(live.url + '/api/client-heartbeat', { method: 'POST', headers: { 'X-Bridge-Token': live.token },
+          body: JSON.stringify({ pid: process.pid }), signal: AbortSignal.timeout(1200) });
+        await until(() => !existsSync(paths.lockFile));
+      }
+    } finally {
+      const remaining = current();
+      if (remaining?.pluginRoot === pluginRoot) { try { process.kill(remaining.pid); } catch {} }
+      if (daemon.exitCode === null && !daemon.signalCode) daemon.kill();
+      await exited;
+    }
+  }
+}
+
+async function startControlledJob(client, cwd) {
+  await client.callApi('/api/settings', { method: 'POST', body: { conversationId: 'reload', conversationState: { enabled: true } } });
+  const result = client.callApi('/api/run', { method: 'POST', body: { conversationId: 'reload', cwd, prompt: 'reload test' } });
+  let jobId;
+  await until(async () => {
+    const state = await client.callApi('/api/state?view=monitor');
+    jobId = state.activeJobs.find((job) => job.threadId === 'reload-thread')?.jobId;
+    return jobId;
+  });
+  return { jobId, result };
+}
+
+test('daemon reload drains active jobs and pending archives, rotates its lease, and clients recover a stale GET', async (t) => {
+  await withInstallerFixture(async ({ source, geminiDir }) => {
+    const data = join(geminiDir, 'data');
+    const preload = join(geminiDir, 'archive-lock.cjs');
+    writeFixtureFile(geminiDir, 'archive-lock.cjs', `
+      const fs = require('node:fs'), path = require('node:path'), rename = fs.renameSync;
+      fs.renameSync = function (from, to) {
+        if (path.basename(to) === 'history.jsonl' && fs.existsSync(path.join(process.env.AGY_CODEX_DATA_DIR, 'hold-archive')))
+          throw Object.assign(new Error('archive lock'), { code: 'EBUSY' });
+        return rename(from, to);
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    await withHotReloadDaemon(source, data, { AGY_CODEX_DISABLE_AUTO_RELOAD: '1', NODE_OPTIONS: '--require ' + JSON.stringify(preload) },
+      async ({ client, lease, current, replacement, exited }) => {
+        const ping = await client.callApi('/api/ping');
+        const codeHash = computeDaemonCodeHash(source);
+        assert.deepEqual([ping.codeHash, lease.codeHash, ping.pluginRoot, lease.pluginRoot], [codeHash, codeHash, source, source]);
+        appendFileSync(join(source, 'lib/store.mjs'), '\n// update with automatic polling disabled\n');
+        const desired = computeDaemonCodeHash(source);
+        const modified = Date.now();
+        await until(() => current()?.updatedAt > modified + 160);
+        assert.equal(current().pid, lease.pid);
+        const { jobId, result } = await startControlledJob(client, data);
+        writeFileSync(join(data, 'hold-archive'), '');
+        const reload = () => client.callApi('/api/reload', { method: 'POST' });
+        const deferred = { ok: true, pid: lease.pid, codeHash, status: 'deferred' };
+        assert.deepEqual(await reload(), { ...deferred, activeJobs: 1, pendingArchives: 0 });
+        writeFileSync(join(data, 'finish-turn'), '');
+        const finished = await result;
+        assert.equal(finished.status, 'completed');
+        assert.equal(finished.archivePending, true);
+        assert.deepEqual(await reload(), { ...deferred, activeJobs: 0, pendingArchives: 1 });
+        await delay(190);
+        assert.equal((await client.callApi('/api/ping')).pid, lease.pid);
+        rmSync(join(data, 'hold-archive'));
+        const next = await replacement(lease.pid);
+        assert.deepEqual(await exited, [0, null]);
+        assert.notEqual(next.token, lease.token);
+        assert.equal(next.codeHash, desired);
+        assert.equal(readJson(getBridgePaths(data).lockFile).pid, next.pid);
+        assert.equal((await client.callApi('/api/job?id=' + jobId)).job.status, 'completed');
+        // Simulate the rotation between ensureHub's ping and the application's GET.
+        const ensure = t.mock.method(client, 'ensureHub');
+        ensure.mock.mockImplementationOnce(async () => ({ ...next, token: lease.token }));
+        assert.equal((await client.callApi('/api/ping')).pid, next.pid);
+        assert.equal(ensure.mock.callCount(), 2);
+        const idle = await reload();
+        assert.deepEqual(idle, { ok: true, status: 'restarting', pid: next.pid, codeHash: desired });
+        const final = await replacement(next.pid);
+        assert.equal(final.codeHash, desired);
+        assert.notEqual(final.token, next.token);
+      });
+  });
+});
+
+test('SafeContentFrame swaps the panel in place, waits for edits and dialogs, and retires every old listener and timer', async (t) => {
+  await withInstallerFixture(async ({ source, geminiDir }) => {
+    const hub = new CodexBridgeHub({ dataDir: join(geminiDir, 'data') });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const cid = 'panel-chat', jobId = 'hot-panel-job';
+    hub.store.createJob({ conversationId: cid, jobId, prompt: 'needle reply', model: 'fixture-model' });
+    hub.store.finishJob(jobId, { status: 'completed' });
+    const subscriptions = new Set();
+    const panel = mountSidecarFixture(hub, cid, { pluginRoot: source, nativeDialog: true, sidecar: {
+      getWorkspaceUris: async () => ['file:///workspace/panel'],
+      onWorkspaceChange(fn) { subscriptions.add(fn); return () => subscriptions.delete(fn); },
+    } });
+    const { window, document, node } = panel;
+    window.location = new URL('blob:null/hot-panel');
+    const first = window.__AGYCodexBridgePanel;
+    window.AbortController = AbortController; // first generation uses manual cleanup, subsequent generations also use signals
+    let style, mode = 'legacy', native = true, attempts = 0, fallbacks = 0, injections = 0, removedScripts = 0;
+    let gate, holdStateFor;
+    const quota = deferred(), newState = deferred();
+    const originalCreate = document.createElement;
+    const oldLink = { disabled: false };
+    document.getElementById = (id) => id === 'agy-bridge-hot-css' ? style : node(id);
+    document.querySelector = (selector) => selector === 'link[rel="stylesheet"][href="/styles.css"]' ? oldLink : null;
+    document.head = { appendChild(el) { style = el; } };
+    document.createElement = (tag) => {
+      if (tag === 'dialog' && native) return originalCreate(tag);
+      return { tag, remove() {
+        if (tag === 'style') style = undefined;
+        if (tag === 'script') removedScripts++;
+      } };
+    };
+    document.body.appendChild = (el) => {
+      if (el.tag !== 'script') return;
+      injections++;
+      if (mode !== 'blocked') runInNewContext(el.textContent, panel.context);
+    };
+    const serve = window.sidecar.fetch;
+    window.sidecar.fetch = async (path, options) => {
+      if (path === '/api/refresh') return quota.promise;
+      if (path === '/api/panel-bundle') {
+        attempts++;
+        await gate?.promise;
+        if (mode === 'legacy') return Response.json({ error: 'Route not registered' }, { status: 404 });
+        const bundle = loadPanelBundle(source);
+        if (mode === 'invalid') return Response.json({ ...bundle, version: 'outdated' });
+        if (mode === 'crash') return Response.json({ ...bundle, script: "window.__AGYCodexBridgePanel.dispose(); throw Error('fixture')" });
+      }
+      if (path === '/api/state?panelBundle=1') fallbacks++;
+      else if (path.startsWith('/api/state?') && window.__AGYCodexBridgePanel?.version === holdStateFor) await newState.promise;
+      return serve(path, options);
+    };
+    const listeners = () => [[window, 'message scroll resize'], [document, 'visibilitychange keydown'],
+      [node('app'), 'toggle pointerdown focusin change focusout scroll']].flatMap(([target, types]) =>
+      types.split(' ').flatMap((type) => getEventListeners(target, type)));
+    const editCss = (label) => {
+      appendFileSync(join(source, 'sidecars/panel/web/styles.css'), '\n/* ' + label + ' */');
+      return loadPanelBundle(source);
+    };
+    try {
+      await panel.flush();
+      await panel.showTab('history');
+      const search = node('hist-search');
+      search.value = 'needle';
+      search.dispatchEvent(new Event('input'));
+      await panel.tick(220);
+      for (const [id, value] of [['hist-model', 'fixture-model'], ['hist-scope', 'current']]) {
+        node(id).value = value;
+        node(id).dispatchEvent(new Event('change'));
+        await panel.flush();
+      }
+      const card = node('hist-list-slot').querySelector('[data-hist-id]');
+      assert.equal(card.getAttribute('data-hist-id'), jobId);
+      const click = new Event('click');
+      Object.defineProperty(click, 'target', { value: { closest: (selector) => selector === '[data-hist-id]' ? card : null } });
+      node('hist-list-slot').dispatchEvent(click);
+      await panel.flush();
+      Object.assign(document.documentElement, { scrollTop: 137, scrollHeight: 1200, clientHeight: 300 });
+      const oldListeners = listeners(), oldTimers = [...panel.intervals.keys()];
+      const updated = editCss('updated in place');
+      for (const input of [search, node('hist-scope')]) {
+        input.focus();
+        await panel.poll();
+        assert.equal(document.activeElement, input);
+        assert.equal(attempts, 0);
+        input.blur();
+      }
+      for (native of [true, false]) {
+        node('btn-clear-conv').dispatchEvent(new Event('click'));
+        await panel.poll();
+        assert.equal(attempts, 0);
+        (native ? node('fixture-dialog').querySelector('[data-confirm-cancel]') : node('inline-confirm-cancel')).dispatchEvent(new Event('click'));
+      }
+      // A forced poll overlaps the slow download, and the user resumes typing before it arrives.
+      gate = deferred();
+      await panel.poll();
+      document.visibilityState = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await panel.flush();
+      assert.equal(attempts, 1);
+      search.focus();
+      gate.resolve();
+      await panel.flush();
+      assert.equal(injections, 0);
+      search.blur();
+      const before = first.getHotState();
+      holdStateFor = updated.version;
+      node('btn-refresh-top').dispatchEvent(new Event('click'));
+      await until(() => window.__AGYCodexBridgePanel?.version === updated.version);
+      const next = window.__AGYCodexBridgePanel;
+      assert.notEqual(next, first);
+      assert.equal(injections, 1);
+      assert.equal(removedScripts, 1);
+      assert.equal(fallbacks, 2);
+      assert.equal(style.id, 'agy-bridge-hot-css');
+      assert.equal(style.textContent, updated.css);
+      assert.equal(oldLink.disabled, true);
+      assert.equal(node('hist-search').value, 'needle');
+      assert.equal(node('tab-history').getAttribute('aria-selected'), 'true');
+      const restored = next.getHotState();
+      for (const key of ['state', 'stateReceivedAt', 'activeTab', 'manualSelectedJobId', 'historySearch', 'historyModel',
+        'historyScope', 'windowId', 'cachedWorkspacePath', 'scrollTop']) assert.equal(restored[key], before[key], key);
+      assert.equal(restored.scrollTop, 137);
+      assert.equal(restored.cachedWorkspacePath, '/workspace/panel');
+      assert.equal(restored.manualSelectedJobId, jobId);
+      assert.equal(listeners().length, oldListeners.length);
+      assert.ok(listeners().every((fn) => !oldListeners.includes(fn)));
+      assert.equal(panel.intervals.size, 2);
+      assert.ok(oldTimers.every((fn) => !panel.intervals.has(fn)));
+      assert.equal(subscriptions.size, 1);
+      newState.resolve();
+      quota.resolve(Response.json({ quota: null }));
+      await panel.flush();
+
+      for (mode of ['invalid', 'blocked', 'crash']) {
+        editCss(mode);
+        const count = attempts;
+        await panel.poll();
+        await panel.poll();
+        assert.equal(attempts, count + 1, mode + ' bundle attempted only once');
+        assert.equal(window.__AGYCodexBridgePanel.version, updated.version);
+        assert.equal(style.textContent, updated.css);
+        assert.equal(node('hist-search').value, 'needle');
+        assert.equal(panel.intervals.size, 2);
+      }
+      mode = 'direct';
+      const latest = editCss('fixed');
+      await panel.poll();
+      assert.equal(window.__AGYCodexBridgePanel.version, latest.version);
+      assert.equal(style.textContent, latest.css);
+      assert.equal(injections, removedScripts);
+      window.dispatchEvent(Object.assign(new Event('message'), { data: { type: 'theme-change' } }));
+      node('hist-search').dispatchEvent(new Event('input'));
+      node('btn-clear-conv').dispatchEvent(new Event('click'));
+      assert.equal(getEventListeners(document, 'keydown').length, 1);
+      assert.ok(panel.delays.size >= 2);
+      window.__AGYCodexBridgePanel.dispose();
+      document.dispatchEvent(new Event('visibilitychange'));
+      await panel.flush();
+      assert.equal(listeners().length, 0);
+      assert.equal(panel.intervals.size + panel.delays.size + subscriptions.size, 0);
+      assert.equal(node('app').innerHTML, '');
+    } finally {
+      gate?.resolve();
+      newState.resolve();
+      quota.resolve(Response.json({}));
+      window.__AGYCodexBridgePanel?.dispose();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Chrome upgrades an unversioned legacy Sidecar through the state fallback in a sandboxed blob iframe', async (t) => {
+  const chrome = chromeExecutable();
+  if (!chrome) return t.skip('Set CHROME_BIN to run the browser panel test');
+  await withInstallerFixture(async ({ source }) => {
+    const legacy = loadPanelBundle(source).script.replace(/^window\.__AGY_BRIDGE_PANEL_VERSION__ = .*;$/m, '');
+    appendFileSync(join(source, 'sidecars/panel/web/styles.css'), '\n:root { --fixture-hot-css: applied; }');
+    const bundle = loadPanelBundle(source);
+    const reported = deferred();
+    const parent = `<img src="/hold"><iframe sandbox="allow-scripts" allow="focus-without-user-activation *"></iframe><pre id="result"></pre><script>
+      const frame = document.querySelector('iframe');
+      window.addEventListener('message', e => {
+        if (e.source !== frame.contentWindow) return;
+        document.getElementById('result').textContent = JSON.stringify(e.data);
+        fetch('/done');
+      });
+      fetch('/frame').then(r => r.blob()).then(blob => { frame.src = URL.createObjectURL(blob); });
+    </script>`;
+    let origin;
+    const requests = [];
+    const server = createServer((req, res) => {
+      requests.push(req.url);
+      if (req.url === '/hold') return void reported.promise.then(() => res.writeHead(204).end());
+      if (req.url === '/done') { reported.resolve(); return res.writeHead(204).end(); }
+      if (req.url === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(parent);
+      if (req.url === '/app.js') return res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(legacy);
+      if (req.url === '/styles.css') return res.writeHead(200, { 'Content-Type': 'text/css' }).end(':root { --fixture-hot-css: old; }');
+      if (req.url === '/bundle') return res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+        .end(JSON.stringify({ panelBundle: bundle }));
+      if (req.url !== '/frame') return res.writeHead(404).end();
+      res.writeHead(200, { 'Content-Type': 'text/html;charset=utf-8' }).end(`<!DOCTYPE html><meta charset="utf-8">
+        <link id="agy-bridge-base-css" rel="stylesheet" href="${origin}/styles.css"><div id="app"></div>
+        <textarea id="editor"></textarea><script>
+        let advertised = null, misses = 0, fallbacks = 0;
+        window.__AGY_BRIDGE_BOOT__ = { mode: 'sidecar' };
+        window.sidecar = { async fetch(path) {
+          if (path === '/api/panel-bundle') { misses++; return Response.json({}, { status: 404 }); }
+          if (path === '/api/state?panelBundle=1') { fallbacks++; return fetch('${origin}/bundle'); }
+          return Response.json({ settings: {}, activeJobs: [], panelAssetsVersion: advertised });
+        } };
+        </script><script src="${origin}/app.js"></script><script>
+        (async () => {
+          const wait = async (test) => {
+            for (let i = 0; i < 100; i++) { if (test()) return; await new Promise(r => setTimeout(r, 20)); }
+            throw Error('Timed out waiting for frame update');
+          };
+          const poll = () => dispatchEvent(new MessageEvent('message', { source: parent, data: 'agy-codex-bridge:access-changed' }));
+          const old = window.__AGYCodexBridgePanel;
+          const editor = document.getElementById('editor');
+          editor.focus(); editor.value = 'unsent';
+          advertised = ${JSON.stringify(bundle.version)};
+          poll();
+          await wait(() => old.getHotState().state.panelAssetsVersion === advertised);
+          const deferred = old.version === null && misses === 0 && document.activeElement === editor;
+          editor.blur(); poll();
+          await wait(() => window.__AGYCodexBridgePanel?.version === advertised);
+          parent.postMessage({ protocol: location.protocol, origin: self.origin, deferred, misses, fallbacks,
+            value: editor.value, css: getComputedStyle(document.documentElement).getPropertyValue('--fixture-hot-css').trim(),
+            disabled: document.getElementById('agy-bridge-base-css').disabled }, '*');
+        })().catch(e => parent.postMessage({ error: String(e) }, '*'));
+        </script>`);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    origin = 'http://127.0.0.1:' + server.address().port;
+    const timeout = setTimeout(reported.resolve, 8000);
+    try {
+      const html = await readChromeDom(chrome, origin, { virtualTime: false });
+      const result = html.match(/<pre id="result">([^<]+)<\/pre>/)?.[1];
+      assert.ok(result, 'sandboxed frame did not report a result: ' + requests.join(', ') + '\n' + html.slice(0, 1500));
+      assert.deepEqual(JSON.parse(result), { protocol: 'blob:', origin: 'null', deferred: true, misses: 1, fallbacks: 1,
+        value: 'unsent', css: 'applied', disabled: true });
+    } finally { clearTimeout(timeout); reported.resolve(); await new Promise((resolve) => server.close(resolve)); }
+  });
+});
+
+test('HubClient retries one safe transport failure against a fresh lease and never replays an ambiguous POST', async (t) => {
+  const attempts = [];
+  let failure, persistent;
+  const fail = () => {
+    if (typeof failure === 'number') return Response.json({ error: 'fetch failed' }, { status: failure });
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('disconnected'), { code: failure }) });
+  };
+  t.mock.method(globalThis, 'fetch', async (_url, { headers, body }) => {
+    attempts.push([headers['X-Bridge-Token'], body]);
+    if (persistent || attempts.length === 1) return fail();
+    return Response.json({ ok: true });
+  });
+  for (const [method, reason, retries] of [
+    ['GET', 'ECONNRESET', true], ['GET', 'UND_ERR_SOCKET', true], ['GET', 401, true], ['GET', 500, false],
+    ['POST', 'ECONNREFUSED', true], ['POST', 'ECONNRESET', false], ['POST', 'UND_ERR_SOCKET', false], ['POST', 401, false],
+  ]) {
+    let probes = 0;
+    const client = { ensureHub: async () => ({ port: 1234, token: 'lease-' + ++probes }) };
+    attempts.length = 0;
+    failure = reason;
+    const request = HubClient.prototype.callApi.call(client, '/api/example', { method, body: method === 'POST' ? {} : undefined });
+    if (retries) assert.deepEqual(await request, { ok: true });
+    else await assert.rejects(request);
+    assert.equal(probes, retries ? 2 : 1, method + ' ' + reason);
+    assert.equal(attempts.length, probes);
+    assert.equal(attempts.at(-1)[0], 'lease-' + probes);
+    if (retries) assert.equal(attempts[0][1], attempts[1][1]);
+  }
+  persistent = true;
+  failure = 'ECONNREFUSED';
+  attempts.length = 0;
+  await assert.rejects(HubClient.prototype.callApi.call({ ensureHub: async () => ({ port: 1234, token: 'repeat' }) }, '/api/state'));
+  assert.equal(attempts.length, 2);
+});
+
+test('installer waits for the matching live daemon after both directory replacement and an EBUSY update', async () => {
+  await withInstallerFixture(async ({ source, target, run, geminiDir }) => {
+    run('install');
+    const data = join(geminiDir, 'data');
+    const preload = join(geminiDir, 'occupied.cjs');
+    writeFileSync(preload, `
+      const fs = require('node:fs'), path = require('node:path'), rename = fs.renameSync;
+      fs.renameSync = function (src, dest) {
+        if (src === process.env.TEST_INSTALL_TARGET && path.basename(dest) === 'previous')
+          throw Object.assign(new Error('occupied'), { code: 'EBUSY' });
+        return rename(src, dest);
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    await withHotReloadDaemon(target, data, { AGY_CODEX_DISABLE_AUTO_RELOAD: '1' }, async ({ current }) => {
+      for (const occupied of [false, true]) {
+        const before = current();
+        appendFileSync(join(source, 'lib/capsule-api.mjs'), '\n// install ' + occupied);
+        const output = run('install', 0, { AGY_CODEX_DATA_DIR: data,
+          ...(occupied && { NODE_OPTIONS: '--require ' + JSON.stringify(preload), TEST_INSTALL_TARGET: target }) });
+        const next = current();
+        assert.ok(output.includes(`[install] Reloaded live Control Hub daemon (pid ${before.pid} -> ${next.pid}).`), output);
+        assert.equal(output.includes('synchronizing files in place'), occupied);
+        assert.notEqual(next.token, before.token);
+        assert.equal(next.codeHash, computeDaemonCodeHash(source));
+        assert.equal(next.pluginRoot, target);
+      }
+      const before = current();
+      assert.doesNotMatch(run('install', 0, { AGY_CODEX_DATA_DIR: data }), /Reloaded live Control Hub/);
+      assert.equal(current().pid, before.pid, 'installing identical code leaves the current daemon running');
+    });
+  });
+});
+
+test('installer validates the authenticated plugin root even on forced reload and reports deferred and legacy hubs', async () => {
+  await withInstallerFixture(async ({ source, target, geminiDir }) => {
+    const dataDir = join(geminiDir, 'other-data'), token = 'test-only';
+    const seen = [];
+    let reportedRoot = source, codeHash = 'old', status = 'deferred';
+    const server = createServer((req, res) => {
+      assert.equal(req.headers['x-bridge-token'], token);
+      seen.push(req.method + ' ' + req.url);
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/ping') return res.end(JSON.stringify({ pid: process.pid, pluginRoot: reportedRoot, codeHash }));
+      if (req.url === '/api/reload' && status === 'legacy') res.writeHead(404);
+      res.end(JSON.stringify({ ok: true, status, activeJobs: 1, pendingArchives: 0 }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const lease = { pid: process.pid, port: server.address().port, token, pluginRoot: target };
+    mkdirSync(dataDir, { recursive: true });
+    writeJsonFixture(getBridgePaths(dataDir).leaseFile, lease);
+    const run = async () => {
+      seen.length = 0;
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [join(source, 'scripts/install.mjs'), 'install', '--force-reload'], {
+        windowsHide: true, env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: geminiDir, AGY_CODEX_DATA_DIR: dataDir, CODEX_BIN: process.execPath },
+      });
+      return stdout + stderr;
+    };
+    try {
+      for (reportedRoot of [source, undefined]) {
+        await run();
+        assert.ok(seen.includes('GET /api/ping'));
+        assert.ok(!seen.includes('POST /api/reload'), 'a matching path in the lease alone cannot authorize reload');
+      }
+      reportedRoot = process.platform === 'win32' ? target.toUpperCase() : target;
+      codeHash = computeDaemonCodeHash(source);
+      assert.match(await run(), /reload deferred.*active Codex jobs finish/i);
+      assert.equal(seen.filter((s) => s === 'POST /api/reload').length, 1);
+      status = 'legacy';
+      assert.match(await run(), /does not support \/api\/reload/);
+      assert.equal(seen.filter((s) => s === 'POST /api/reload').length, 1);
+    } finally { await new Promise((done) => server.close(done)); }
+  });
+});
+
+test('daemon detects an on-disk module change while a job runs and automatically respawns once idle', async () => {
+  await withInstallerFixture(async ({ source, geminiDir }) => {
+    const data = join(geminiDir, 'data');
+    await withHotReloadDaemon(source, data, {}, async ({ client, lease, current, replacement, exited }) => {
+      const { jobId, result } = await startControlledJob(client, data);
+      appendFileSync(join(source, 'lib/capsule-api.mjs'), '\n// updated module\n');
+      const expected = computeDaemonCodeHash(source);
+      assert.notEqual(lease.codeHash, expected);
+      const afterChange = Date.now();
+      await until(() => current()?.updatedAt > afterChange + 160);
+      assert.equal((await client.callApi('/api/ping')).codeHash, lease.codeHash);
+      assert.equal((await client.callApi('/api/job?id=' + jobId)).job.status, 'running');
+      writeFileSync(join(data, 'finish-turn'), '');
+      assert.equal((await result).status, 'completed');
+      const next = await replacement(lease.pid);
+      assert.deepEqual(await exited, [0, null]);
+      assert.equal(next.codeHash, expected);
+      assert.equal((await client.callApi('/api/ping')).pid, next.pid);
+      assert.equal((await client.callApi('/api/job?id=' + jobId)).job.status, 'completed');
+    });
+  });
 });

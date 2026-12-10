@@ -6,17 +6,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
+import { loadPanelBundle } from '../../lib/runtime-assets.mjs';
 import { HubClient } from '../../mcp/hub-client.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(HERE, 'web');
-const LIB_DIR = join(HERE, '..', '..', 'lib');
 const ASSETS_DIR = join(HERE, '..', '..', 'assets');
-const PANEL_HELPER_FILES = [
-  join(WEB_DIR, 'unified-diff.mjs'),
-  join(LIB_DIR, 'step-format.mjs'),
-  join(WEB_DIR, 'render-helpers.mjs'),
-];
 
 const app = new SidecarApp();
 const hubClient = new HubClient({ role: 'sidecar' });
@@ -30,21 +25,6 @@ function readWebAsset(filename) {
   return readFileSync(join(WEB_DIR, filename), 'utf8');
 }
 
-// Antigravity loads Sidecars inside a SafeContentFrame blob: document where
-// `<script type="module">` triggers strict CORS + relative-specifier failures.
-// Bundle local helper modules into one classic IIFE script on the fly so the
-// modular files stay single-source-of-truth for both Node and the browser.
-function readBundledPanelScript() {
-  const helpers = PANEL_HELPER_FILES.map((file) =>
-    readFileSync(file, 'utf8').replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, ''),
-  );
-  const appSource = readWebAsset('app.js').replace(
-    /^import\s+\{[^}]+\}\s+from\s+['"]\.\/[^'"]+\.mjs['"];\r?\n?/gm,
-    '',
-  );
-  return `(() => {\n'use strict';\n${helpers.join('\n')}\n${appSource}\n})();\n`;
-}
-
 app.page('/', () => {
   let html = readWebAsset('index.html');
   const bootScript = `<script>window.__AGY_BRIDGE_BOOT__={mode:"sidecar"};</script>`;
@@ -55,12 +35,12 @@ app.page('/', () => {
   });
 });
 
-app.page('/app.js', () => new Response(readBundledPanelScript(), {
+app.page('/app.js', () => new Response(loadPanelBundle().script, {
   contentType: 'application/javascript; charset=utf-8',
   headers: { 'Cache-Control': 'no-store' },
 }));
 
-app.page('/styles.css', () => new Response(readWebAsset('styles.css'), {
+app.page('/styles.css', () => new Response(loadPanelBundle().css, {
   contentType: 'text/css; charset=utf-8',
   headers: { 'Cache-Control': 'no-store' },
 }));
@@ -74,7 +54,7 @@ app.page('/logo.svg', () => {
   });
 });
 
-const GET_ROUTES = ['/api/state', '/api/job', '/api/history', '/api/storage/retention'];
+const GET_ROUTES = ['/api/state', '/api/panel-bundle', '/api/job', '/api/history', '/api/storage/retention'];
 // These calls can wait for app-server initialization and a subsequent live RPC.
 const APP_SERVER_ROUTES = new Set(['/api/settings', '/api/sync-config', '/api/refresh', '/api/test-connection', '/api/steer', '/api/cancel', '/api/thread']);
 const POST_ROUTES = [

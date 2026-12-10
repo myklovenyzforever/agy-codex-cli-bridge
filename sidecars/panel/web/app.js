@@ -5,8 +5,43 @@ import { splitUnifiedDiff } from './unified-diff.mjs';
 /**
  * @fileoverview AGY-Codex-Bridge Right Sidecar Panel frontend inside Antigravity.
  */
-(() => {
+(function startPanel(recoveryState, failedVersion) {
+const PANEL_ASSET_VERSION = window.__AGY_BRIDGE_PANEL_VERSION__ || null;
+const previousPanel = window.__AGYCodexBridgePanel;
+let carry = recoveryState;
+try { carry ??= previousPanel?.getHotState?.(); } catch {}
+try { previousPanel?.dispose?.(); } catch {}
+const Controller = window.AbortController || globalThis.AbortController;
+const lifecycle = Controller ? new Controller() : null;
+const cleanups = new Set();
+let disposed = false;
+let hotReloadInFlight = false;
+let hotReloadAttemptedVersion = failedVersion || null;
+let handoffState = null;
+let pendingMutations = 0;
+let themeTimer = null;
+
+function listen(target, type, listener, options = {}) {
+  if (!target?.addEventListener) return;
+  let registration = typeof options === 'boolean' ? { capture: options } : options;
+  if (lifecycle) registration = { ...registration, signal: lifecycle.signal };
+  try { target.addEventListener(type, listener, registration); }
+  catch {
+    registration = options;
+    target.addEventListener(type, listener, registration);
+  }
+  // Some hosts accept the options object but ignore its signal.
+  const remove = () => {
+    target.removeEventListener?.(type, listener, registration);
+    cleanups.delete(remove);
+  };
+  cleanups.add(remove);
+  return remove;
+}
+
 const rootEl = document.getElementById('app');
+// Late action completions may only update controls belonging to their own instance.
+function currentControl(id) { return disposed ? null : document.getElementById(id); }
 const AGENT_AUTO = 'agent';
 const AUTO_MODEL_LABEL = '按需分配';
 const AUTO_EFFORT_LABEL = '按需分配 (≤max)';
@@ -42,36 +77,18 @@ function initialWindowId() {
   } catch { return create(); }
 }
 
-let windowId = initialWindowId();
+let windowId = carry?.windowId || initialWindowId();
 let bindingWindowId = null;
 const currentProject = () => sidecarSearchParams().get('project') || undefined;
 
-let cachedWorkspacePath = '';
-function decodeFileUriToPath(rawUri) {
-  try {
-    if (!rawUri) return '';
-    const url = new URL(rawUri);
-    if (url.protocol !== 'file:') return '';
-    const path = decodeURIComponent(url.pathname);
-    if (url.hostname) return `//${url.hostname}${path}`;
-    return /^\/[a-z]:\//i.test(path) ? path.slice(1).replace(/\//g, '\\') : path;
-  } catch {
-    return '';
-  }
-}
-// The host may leave this promise pending for the lifetime of a new chat.
-void Promise.resolve().then(() => window.sidecar?.getWorkspaceUris?.()).then((uris) => {
-  if (!cachedWorkspacePath) cachedWorkspacePath = decodeFileUriToPath(uris?.[0]);
-}).catch(() => {});
-try {
-  window.sidecar?.onWorkspaceChange?.((uris) => {
-    const p = decodeFileUriToPath(Array.isArray(uris) ? uris[0] : uris?.workspaceUris?.[0]);
-    if (p) cachedWorkspacePath = p;
-  });
-} catch {}
+// The host can keep the initial lookup pending, or expose a subscription with no
+// unsubscribe method. Both belong to the frame and only retain its current workspace.
+const workspace = window[Symbol.for('agy-codex-bridge.panel-workspace')] ??= { path: carry?.cachedWorkspacePath || '' };
+watchPanelWorkspace(window.sidecar, workspace);
+if (workspace.unsubscribe) cleanups.add(workspace.unsubscribe);
 
-let activeTab = 'monitor';
-let state = {
+let activeTab = carry?.activeTab || 'monitor';
+let state = carry?.state || {
   settings: {
     defaultModel: null,
     defaultReasoningEffort: null,
@@ -107,13 +124,13 @@ let state = {
   conversationGroups: [],
   threads: [],
 };
-let manualSelectedJobId = null;
+let manualSelectedJobId = carry?.manualSelectedJobId ?? null;
 let inspectorDetail = null;
 let detailRequestKey = '';
 let activeDetailKey = null;
 let queuedDetail = null;
 let detailError = '';
-let historySearch = '';
+let historySearch = carry?.historySearch || '';
 let searchTimer = null;
 let pollSequence = 0;
 let historyRevision = 0;
@@ -122,9 +139,9 @@ const loadingPages = new Map();
 const threadResults = new Map();
 const threadActions = new Set();
 let draftConfigWrite = Promise.resolve();
-let historyModel = '';
-let historyScope = 'grouped';
-const steerDrafts = new Map();
+let historyModel = carry?.historyModel || '';
+let historyScope = carry?.historyScope || 'grouped';
+const steerDrafts = new Map(carry?.steerDrafts);
 const steerDraftVersion = new Map();
 const steerPending = new Set();
 const cancelPending = new Set();
@@ -134,7 +151,7 @@ const selectedDiffFiles = new Map();
 const expandedDiffJobs = new Set();
 let diffCache = null;
 const unwrappedDiffJobs = new Set();
-const timeoutDrafts = new Map();
+const timeoutDrafts = new Map(carry?.timeoutDrafts);
 let pendingTheme = null;
 let savingCapsuleSettings = false;
 let toastTimer = null;
@@ -151,13 +168,13 @@ let pollTimer = null;
 let liveTickTimer = null;
 let currentPoll = null;
 let refreshingQuota = false;
-let retentionDraft = null;
+let retentionDraft = carry?.retentionDraft ?? null;
 let retentionPreview = null;
 let retentionBusy = false;
 let clearingHistory = false;
 let savingTimeouts = false;
 let pollFailureCount = 0;
-let stateReceivedAt = 0;
+let stateReceivedAt = carry?.stateReceivedAt || 0;
 let inlineConfirmCleanup = null;
 let lastHealthSig = '';
 
@@ -170,7 +187,7 @@ let followBottom = false;
 let activeSelectEl = null;
 let selectGraceUntil = 0;
 
-rootEl.addEventListener?.('toggle', (e) => {
+listen(rootEl, 'toggle', (e) => {
   updateScrollButtons();
   const det = e.target;
   if (det?.tagName !== 'DETAILS') return;
@@ -184,23 +201,23 @@ rootEl.addEventListener?.('toggle', (e) => {
   else openDetailKeys.delete(key);
 }, true);
 
-rootEl.addEventListener?.('pointerdown', (e) => {
+listen(rootEl, 'pointerdown', (e) => {
   const sel = e.target?.closest?.('select');
   if (sel) {
     activeSelectEl = sel;
     selectGraceUntil = performance.now() + 250;
   }
 }, true);
-rootEl.addEventListener?.('focusin', (e) => {
+listen(rootEl, 'focusin', (e) => {
   if (e.target?.tagName === 'SELECT') selectGraceUntil = performance.now() + 250;
 }, true);
-rootEl.addEventListener?.('change', (e) => {
+listen(rootEl, 'change', (e) => {
   if (e.target?.tagName === 'SELECT') {
     activeSelectEl = null;
     selectGraceUntil = performance.now() + 150;
   }
 }, true);
-rootEl.addEventListener?.('focusout', (e) => {
+listen(rootEl, 'focusout', (e) => {
   if (activeSelectEl === e.target) {
     activeSelectEl = null;
     selectGraceUntil = performance.now() + 150;
@@ -456,6 +473,7 @@ function fmtReset(epochSec) {
 }
 
 function showToast(msg) {
+  if (disposed) return;
   const box = document.getElementById('toast-box');
   if (!box) return;
   box.textContent = msg;
@@ -477,11 +495,13 @@ function confirmDestructive({ title, message, confirmText = '确认', danger = t
   return new Promise((resolve) => {
     let settled = false;
     let dialog = null;
-    let onKeyDown = null;
+    let removeKeyListener;
+    let focusTimer;
     const finish = (ok) => {
       if (settled) return;
       settled = true;
-      if (onKeyDown) document.removeEventListener?.('keydown', onKeyDown, true);
+      removeKeyListener?.();
+      if (focusTimer != null) clearTimeout(focusTimer);
       if (dialog) {
         try { dialog.close?.(); } catch {}
         dialog.remove?.();
@@ -492,6 +512,7 @@ function confirmDestructive({ title, message, confirmText = '确认', danger = t
       resolve(Boolean(ok));
     };
 
+    inlineConfirmCleanup = () => finish(false);
     try {
       if (typeof document.createElement === 'function') {
         dialog = document.createElement('dialog');
@@ -518,7 +539,7 @@ function confirmDestructive({ title, message, confirmText = '确认', danger = t
             e.preventDefault();
             finish(false);
           });
-          if (typeof setTimeout === 'function') setTimeout(() => dialog.querySelector?.('[data-confirm-cancel]')?.focus?.(), 0);
+          if (typeof setTimeout === 'function') focusTimer = setTimeout(() => dialog.querySelector?.('[data-confirm-cancel]')?.focus?.(), 0);
           return;
         }
         dialog.remove?.();
@@ -547,15 +568,13 @@ function confirmDestructive({ title, message, confirmText = '确认', danger = t
         e.currentTarget.disabled = true;
         finish(true);
       });
-      onKeyDown = (e) => {
+      removeKeyListener = listen(document, 'keydown', (e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
           finish(false);
         }
-      };
-      document.addEventListener?.('keydown', onKeyDown, true);
-      inlineConfirmCleanup = () => finish(false);
-      if (typeof setTimeout === 'function') setTimeout(() => document.getElementById('inline-confirm-cancel')?.focus?.(), 0);
+      }, true);
+      if (typeof setTimeout === 'function') focusTimer = setTimeout(() => document.getElementById('inline-confirm-cancel')?.focus?.(), 0);
       return;
     }
 
@@ -565,18 +584,30 @@ function confirmDestructive({ title, message, confirmText = '确认', danger = t
 }
 
 async function api(path, { method = 'GET', body } = {}) {
+  if (disposed) throw new Error('Panel disposed');
   const sidecar = window.sidecar;
   const fetchFn = sidecar?.fetch ? sidecar.fetch.bind(sidecar) : window.fetch.bind(window);
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetchFn(path, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { statusCode: res.status });
-  return data;
+  const mutating = method === 'POST' && path !== '/api/refresh' && path !== '/api/test-connection';
+  if (mutating) pendingMutations++;
+  // The Sidecar RPC transport cannot serialize an AbortSignal. Release the UI
+  // waiter on disposal even if the host never completes its underlying request.
+  let cancel;
+  const cancelled = new Promise((_, reject) => { cancel = () => reject(new Error('Panel disposed')); });
+  cleanups.add(cancel);
+  try {
+    const request = fetchPanelJson(fetchFn, path, {
+      method, headers, body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(!sidecar?.fetch && lifecycle && { signal: lifecycle.signal }),
+    });
+    const data = await Promise.race([request, cancelled]);
+    if (disposed) throw new Error('Panel disposed');
+    return data;
+  } finally {
+    cleanups.delete(cancel);
+    if (mutating) pendingMutations--;
+  }
 }
 
 function isMissingRoute(err) {
@@ -633,6 +664,7 @@ function hostThemeMode() {
 }
 
 function applyTheme() {
+  if (disposed) return;
   const host = hostThemeMode();
   const preference = pendingTheme ?? state.settings?.uiTheme ?? 'auto';
   const mode = preference === 'auto' ? host : preference;
@@ -641,9 +673,10 @@ function applyTheme() {
   root?.setAttribute?.('data-cb-host-palette', String(mode === host));
 }
 
-window.addEventListener?.('message', (event) => {
+listen(window, 'message', (event) => {
   if (event.data?.type === 'theme-change') {
-    setTimeout(applyTheme, 0);
+    if (themeTimer !== null) clearTimeout(themeTimer);
+    themeTimer = setTimeout(applyTheme, 0);
   }
 });
 
@@ -711,9 +744,9 @@ function mountShell() {
   updateCapsuleToggleButton();
   document.getElementById('btn-scroll-top')?.addEventListener?.('click', scrollToTop);
   document.getElementById('btn-scroll-bottom')?.addEventListener?.('click', scrollToBottom);
-  window.addEventListener?.('scroll', handleScroll, { passive: true });
-  window.addEventListener?.('resize', updateScrollButtons, { passive: true });
-  rootEl.addEventListener?.('scroll', handleScroll, { capture: true, passive: true });
+  listen(window, 'scroll', handleScroll, { passive: true });
+  listen(window, 'resize', updateScrollButtons, { passive: true });
+  listen(rootEl, 'scroll', handleScroll, { capture: true, passive: true });
   updateScrollButtons();
 
   document.getElementById('tab-nav')?.addEventListener('click', (e) => {
@@ -767,6 +800,7 @@ function selectedDefaultCapsuleDockMode(settings) {
 }
 
 function updateCapsuleToggleButton() {
+  if (disposed) return;
   const button = document.getElementById('btn-toggle-capsule');
   if (!button) return;
   const cid = getCurrentConvId();
@@ -824,7 +858,7 @@ async function saveCapsuleSettings(body, message) {
   } finally {
     savingCapsuleSettings = false;
     updateCapsuleToggleButton();
-    const current = document.getElementById('set-dock');
+    const current = currentControl('set-dock');
     if (current) {
       current.value = selectedDefaultCapsuleDockMode(state.settings);
       current.disabled = false;
@@ -908,6 +942,14 @@ function switchTab(tab) {
     queuedDetail = null;
   }
   closeInlineConfirm();
+  updateTabNavigation(tab);
+  lastDynamicSig = '';
+  renderActiveTab(true);
+  updateScrollButtons();
+  if (changed || refreshHistory) void pollState(true);
+}
+
+function updateTabNavigation(tab) {
   for (const btn of document.querySelectorAll?.('.tab-btn') || []) {
     const selected = btn.getAttribute('data-tab') === tab;
     toggleClass(btn, 'active', selected);
@@ -916,10 +958,6 @@ function switchTab(tab) {
   }
   const panel = document.getElementById('tab-content');
   panel?.setAttribute?.('aria-labelledby', `tab-${tab}`);
-  lastDynamicSig = '';
-  renderActiveTab(true);
-  updateScrollButtons();
-  if (changed || refreshHistory) void pollState(true);
 }
 
 function currentAccess(cid) {
@@ -976,6 +1014,7 @@ function updateHealthBanner() {
 }
 
 function updateAccessBanner() {
+  if (disposed) return;
   const bar = document.getElementById('access-banner');
   if (!bar) return;
   const cid = getCurrentConvId();
@@ -1000,7 +1039,7 @@ async function toggleConversationAccess() {
   updateAccessBanner();
   try {
     const write = updateAccessApi(cid ? { conversationId: cid, enabled } : {
-      pendingNewConversation: true, enabled, windowId, project: currentProject(), workspacePath: cachedWorkspacePath || undefined,
+      pendingNewConversation: true, enabled, windowId, project: currentProject(), workspacePath: workspace.path || undefined,
     });
     if (!cid) pendingDraftWrite = { enabled, write };
     const res = await write;
@@ -1092,7 +1131,7 @@ function bindWelcomeConfig() {
   for (const [key, id] of [['model', 'draft-model'], ['reasoningEffort', 'draft-effort'], ['sandbox', 'draft-sandbox']]) {
     document.getElementById(id)?.addEventListener('change', (event) => {
       if (getCurrentConvId()) return;
-      const body = { windowId, project: currentProject(), workspacePath: cachedWorkspacePath || undefined,
+      const body = { windowId, project: currentProject(), workspacePath: workspace.path || undefined,
         draftConfig: { [key]: event.target.value || null } };
       draftConfigWrite = draftConfigWrite.then(async () => {
         const res = await api('/api/settings', { method: 'POST', body });
@@ -1209,6 +1248,8 @@ function updateQuotaRefreshButton() {
 
 async function refreshPanelQuota() {
   if (refreshingQuota) return;
+  if (needsPanelUpdate(state.panelAssetsVersion) && state.panelAssetsVersion !== hotReloadAttemptedVersion) void applyPanelUpdate(state.panelAssetsVersion);
+  else if (PANEL_ASSET_VERSION || window.__AGY_BRIDGE_BOOT__?.mode === 'sidecar') void pollState(true);
   const cid = getCurrentConvId();
   refreshingQuota = true;
   updateQuotaRefreshButton();
@@ -1229,7 +1270,7 @@ async function refreshPanelQuota() {
     showToast(`刷新失败: ${err.message}`);
   } finally {
     refreshingQuota = false;
-    updateQuotaRefreshButton();
+    if (!disposed) updateQuotaRefreshButton();
   }
 }
 
@@ -1839,7 +1880,7 @@ function bindLiveControls(job) {
       showToast(`中止失败: ${err.message}`);
     } finally {
       cancelPending.delete(id);
-      const current = document.getElementById('btn-job-cancel');
+      const current = currentControl('btn-job-cancel');
       if (current?.getAttribute('data-id') === id) {
         current.disabled = false;
         current.textContent = '中止任务';
@@ -1881,7 +1922,7 @@ function bindLiveControls(job) {
       showToast(`纠偏失败: ${err.message}`);
     } finally {
       steerPending.delete(id);
-      const current = document.getElementById('wb-steer-send');
+      const current = currentControl('wb-steer-send');
       if (current?.getAttribute('data-id') === id) {
         current.disabled = false;
         current.textContent = '发送纠偏';
@@ -2216,6 +2257,7 @@ function bindRetentionSettings() {
 }
 
 function updateTimeoutDirtyHint() {
+  if (disposed) return;
   const hint = document.getElementById('timeout-dirty-hint');
   if (!hint) return;
   const dirty = ['set-wait', 'set-idle', 'set-max'].some((id) => timeoutDrafts.has(id));
@@ -2224,6 +2266,7 @@ function updateTimeoutDirtyHint() {
 }
 
 function renderActiveTab(force = false) {
+  if (disposed) return;
   const container = document.getElementById('tab-content');
   if (!container) return;
   const cid = getCurrentConvId();
@@ -2542,7 +2585,7 @@ function renderActiveTab(force = false) {
           showToast('新对话默认调用开关已更新');
           await pollState(true);
         } catch (err) {
-          const current = document.getElementById('set-default-codex');
+          const current = currentControl('set-default-codex');
           if (current) current.value = String(Boolean(state.settings?.defaultCodexEnabled));
           showToast(`保存失败: ${err.message}`);
         }
@@ -2564,7 +2607,7 @@ function renderActiveTab(force = false) {
         } finally {
           pendingTheme = null;
           applyTheme();
-          const current = document.getElementById('set-theme');
+          const current = currentControl('set-theme');
           if (current) {
             current.disabled = false;
             current.value = state.settings?.uiTheme || 'auto';
@@ -2587,7 +2630,7 @@ function renderActiveTab(force = false) {
         } catch (err) {
           showToast(`保存失败: ${err.message}`);
         } finally {
-          const current = document.getElementById('set-autosync');
+          const current = currentControl('set-autosync');
           if (current) {
             current.checked = Boolean(state.settings?.syncToConfigToml);
             current.disabled = false;
@@ -2628,7 +2671,7 @@ function renderActiveTab(force = false) {
           showToast(`保存失败: ${err.message}`);
         } finally {
           savingTimeouts = false;
-          const current = document.getElementById('set-save-timeouts');
+          const current = currentControl('set-save-timeouts');
           if (current) {
             current.disabled = false;
             current.textContent = '保存参数';
@@ -2688,8 +2731,96 @@ function selectJob(jobId) {
   renderActiveTab(true);
 }
 
+function getHotState() {
+  return handoffState || { activeTab, manualSelectedJobId, historySearch, historyModel, historyScope, windowId,
+    cachedWorkspacePath: workspace.path, state, stateReceivedAt, scrollTop: pageScroller()?.scrollTop ?? 0,
+    steerDrafts: [...steerDrafts], timeoutDrafts: [...timeoutDrafts], retentionDraft };
+}
+
+function dispose() {
+  if (disposed) return;
+  disposed = true;
+  currentPoll = null;
+  detailRequestKey = '';
+  queuedDetail = null;
+  closeInlineConfirm();
+  lifecycle?.abort();
+  for (const remove of cleanups) remove();
+  cleanups.clear();
+  if (pollTimer != null) clearInterval(pollTimer);
+  if (liveTickTimer != null) clearInterval(liveTickTimer);
+  for (const timer of [toastTimer, searchTimer, themeTimer]) if (timer != null) clearTimeout(timer);
+  // Descendant controls and their local handlers are owned by this shell.
+  rootEl.innerHTML = '';
+  if (window.__AGYCodexBridgePanel === controller) delete window.__AGYCodexBridgePanel;
+}
+
+function panelIsEditing() {
+  return pendingMutations > 0 || Boolean(inlineConfirmCleanup) || /^(input|textarea|select)$/i.test(document.activeElement?.tagName);
+}
+
+function needsPanelUpdate(version) {
+  // A still-running legacy Sidecar bundler sets the boot marker but cannot stamp its script.
+  return version && version !== PANEL_ASSET_VERSION && (PANEL_ASSET_VERSION || window.__AGY_BRIDGE_BOOT__?.mode === 'sidecar');
+}
+
+async function applyPanelUpdate(version) {
+  if (disposed || hotReloadInFlight || hotReloadAttemptedVersion === version || panelIsEditing()) return;
+  hotReloadInFlight = true;
+  let style, oldCss, link, wasDisabled;
+  try {
+    let bundle;
+    try { bundle = await api('/api/panel-bundle'); }
+    catch (err) {
+      if (!isMissingRoute(err)) throw err;
+      bundle = (await api('/api/state?panelBundle=1')).panelBundle;
+    }
+    // Focus, conversation and even the advertised version can change during the fetch.
+    if (disposed || panelIsEditing() || state.panelAssetsVersion !== version) return;
+    hotReloadAttemptedVersion = version;
+    if (bundle?.version !== version || typeof bundle.css !== 'string' || typeof bundle.script !== 'string' || !bundle.script.trim()) {
+      throw new Error('Invalid panel bundle');
+    }
+    handoffState = getHotState(); // capture scroll before changing the layout with new CSS
+    style = document.getElementById('agy-bridge-hot-css');
+    if (style) oldCss = style.textContent;
+    else {
+      style = document.createElement('style');
+      style.id = 'agy-bridge-hot-css';
+      document.head.appendChild(style);
+    }
+    style.textContent = bundle.css;
+    link = document.getElementById('agy-bridge-base-css') || document.querySelector?.('link[rel="stylesheet"][href="/styles.css"]');
+    if (link) {
+      wasDisabled = link.disabled;
+      link.disabled = true;
+    }
+    const scriptEl = document.createElement('script');
+    scriptEl.textContent = bundle.script;
+    try { document.body.appendChild(scriptEl); }
+    finally { scriptEl.remove?.(); }
+    // A CSP rejection or script parse error need not throw from appendChild.
+    if (!disposed || window.__AGYCodexBridgePanel?.version !== version) throw new Error('Panel did not initialize');
+  } catch {
+    if (disposed && !handoffState) return;
+    if (handoffState) {
+      if (oldCss !== undefined) style.textContent = oldCss;
+      else style?.remove?.();
+      if (link) link.disabled = wasDisabled;
+      window.__AGY_BRIDGE_PANEL_VERSION__ = PANEL_ASSET_VERSION;
+    }
+    if (disposed) startPanel(handoffState, version);
+    else if (hotReloadAttemptedVersion === version) showToast('面板更新未能应用，保留当前版本');
+    // Transport failures can recover on the next poll. Invalid or blocked scripts
+    // are attempted only once until the server advertises different content.
+  } finally {
+    handoffState = null;
+    hotReloadInFlight = false;
+  }
+}
+
 async function pollState(forceRender = false) {
-  if ((searchTimer !== null && activeTab === 'history') || (currentPoll && !forceRender)) return;
+  if (disposed || (searchTimer !== null && activeTab === 'history') || (currentPoll && !forceRender)) return;
   const poll = ++pollSequence;
   currentPoll = poll;
   try {
@@ -2724,7 +2855,7 @@ async function pollState(forceRender = false) {
     if ((state.conversationId || '') !== cid) updateCapsuleToggleButton();
     if (cid) qs.set('conversationId', cid);
     qs.set('windowId', windowId);
-    if (cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
+    if (workspace.path) qs.set('workspacePath', workspace.path);
     if (currentProject()) qs.set('project', currentProject());
     if (activeTab === 'history' && historySearch) qs.set('search', historySearch);
     if (activeTab === 'history' && historyModel) qs.set('model', historyModel);
@@ -2753,6 +2884,11 @@ async function pollState(forceRender = false) {
     if (newAccessClaim === claim && claim?.cid === cid) newAccessClaim = null;
     stateReceivedAt = Date.now();
     pollFailureCount = 0;
+    if (needsPanelUpdate(next.panelAssetsVersion)) {
+      if (panelIsEditing()) return;
+      await applyPanelUpdate(next.panelAssetsVersion);
+      if (currentPoll !== poll || panelIsEditing()) return;
+    }
     updateCapsuleToggleButton();
     applyTheme();
     updateHealthBanner();
@@ -2773,8 +2909,7 @@ async function pollState(forceRender = false) {
   }
 }
 
-mountShell();
-window.addEventListener?.('message', async (event) => {
+listen(window, 'message', async (event) => {
   if (event.source !== window.parent) return;
   if (event.data === 'agy-codex-bridge:access-changed') return void pollState(true);
   const id = event.data?.windowId;
@@ -2791,7 +2926,6 @@ window.addEventListener?.('message', async (event) => {
     bindingWindowId = null;
   }
 });
-void pollState(true);
 function schedulePoll() {
   const hidden = document.visibilityState === 'hidden';
   if (pollTimer !== null) clearInterval(pollTimer);
@@ -2799,9 +2933,64 @@ function schedulePoll() {
   liveTickTimer = !hidden && document.querySelectorAll ? setInterval(updateLiveDurations, 1000) : null;
   pollTimer = setInterval(() => void pollState(false), hidden ? 15_000 : 1600);
 }
-document.addEventListener?.('visibilitychange', () => {
+listen(document, 'visibilitychange', () => {
   schedulePoll();
   if (document.visibilityState === 'visible') void pollState(true);
 });
-schedulePoll();
+const controller = { version: PANEL_ASSET_VERSION, dispose, getHotState };
+try {
+  mountShell();
+  if (carry) {
+    updateTabNavigation(activeTab);
+    updateTopSub();
+    renderActiveTab(true);
+    const scroller = pageScroller();
+    if (scroller) setScrollTop(scroller, carry.scrollTop ?? 0);
+    updateScrollButtons();
+  }
+  window.__AGYCodexBridgePanel = controller;
+  schedulePoll();
+  void pollState(!carry);
+  carry = null;
+} catch (err) {
+  dispose();
+  throw err;
+}
 })();
+
+async function fetchPanelJson(fetchFn, path, options) {
+  const res = await fetchFn(path, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { statusCode: res.status });
+  return data;
+}
+
+function watchPanelWorkspace(host, workspace) {
+  function update(uris) {
+    try {
+      const url = new URL(Array.isArray(uris) ? uris[0] : uris?.workspaceUris?.[0]);
+      if (url.protocol !== 'file:') return;
+      const path = decodeURIComponent(url.pathname);
+      workspace.path = url.hostname ? `//${url.hostname}${path}` : /^\/[a-z]:\//i.test(path) ? path.slice(1).replace(/\//g, '\\') : path;
+    } catch {}
+  }
+  if (!workspace.queried && host?.getWorkspaceUris) {
+    workspace.queried = true;
+    void Promise.resolve().then(() => host.getWorkspaceUris()).then((uris) => {
+      if (!workspace.path) update(uris);
+    }).catch(() => { workspace.queried = false; });
+  }
+  if (!workspace.watching && host?.onWorkspaceChange) {
+    try {
+      const sub = host.onWorkspaceChange(update);
+      workspace.watching = true;
+      const remove = typeof sub === 'function' ? sub : sub?.dispose?.bind(sub) || sub?.unsubscribe?.bind(sub) ||
+        (host.offWorkspaceChange && (() => host.offWorkspaceChange(update)));
+      if (remove) workspace.unsubscribe = () => {
+        try { remove(); } catch {}
+        workspace.watching = false;
+        delete workspace.unsubscribe;
+      };
+    } catch {}
+  }
+}

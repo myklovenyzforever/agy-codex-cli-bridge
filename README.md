@@ -98,9 +98,16 @@ cd agy-codex-cli-bridge
 node scripts/install.mjs install
 ```
 
-安装完成后重启一次 Antigravity（或在插件管理中刷新启用）：
+首次安装后，在 Antigravity 插件管理中刷新启用，或重启一次 Antigravity。
+
 - 右侧辅助栏可通过 `+ -> 插件 -> Codex Bridge` 打开面板；
 - 若已开启 Antigravity 本地调试端口（`DevToolsActivePort`），主窗口右上角会自动挂载悬浮胶囊。
+
+**后续更新**可直接运行 `node scripts/install.mjs install`。Control Hub 会在 Codex 任务与归档写入全部结束后自动换代，Sidecar 和 MCP 客户端会重新连接。顶栏胶囊和已打开的右侧面板按内容哈希原地更新。面板会保留标签页、搜索和滚动位置，等输入框失焦或确认框关闭后再应用更新。点击面板顶栏的刷新按钮也会立即检查新版。
+
+从尚未支持热更新的旧版升级时，请在当前任务结束后重新加载一次插件及面板，以启用后续自动更新。
+
+`AGY_CODEX_DISABLE_AUTO_RELOAD=1` 可关闭 Hub 的磁盘代码轮询。安装器仍会通知匹配的 Hub，`install --force-reload` 可在代码相同时请求重启，同样会等待任务和归档完成。
 
 ---
 

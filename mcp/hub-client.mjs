@@ -16,6 +16,14 @@ import {
   writeJsonAtomicSync,
 } from '../lib/paths.mjs';
 
+function canRetryRequest(err, method, receivedHeaders) {
+  if (err.statusCode) return method === 'GET' && err.statusCode === 401;
+  const detail = [err.code, err.message, err.cause?.code, err.cause?.message].join(' ');
+  // A refused connection never delivered a request. Other disconnects can follow a committed write.
+  if (!receivedHeaders && /\bECONNREFUSED\b/i.test(detail)) return true;
+  return method === 'GET' && /fetch failed|ECONNRESET|UND_ERR_SOCKET|socket/i.test(detail);
+}
+
 export class HubClient {
   constructor({ role = 'client', dataDir = resolveBridgeDataDir() } = {}) {
     this.role = role;
@@ -55,7 +63,8 @@ export class HubClient {
       const res = await fetch(`http://127.0.0.1:${lease.port}/api/ping`, {
         headers: { 'X-Bridge-Token': lease.token }, redirect: 'error', signal: AbortSignal.timeout(1200),
       });
-      return res.ok && (await res.json()).pid === lease.pid ? lease : null;
+      const ping = await res.json();
+      return res.ok && ping?.pid === lease.pid ? lease : null;
     } catch {
       return null;
     }
@@ -101,28 +110,36 @@ export class HubClient {
   }
 
   async callApi(path, { method = 'GET', body = undefined, timeoutMs = 150_000 } = {}) {
-    const lease = await this.ensureHub();
+    method = method.toUpperCase();
+    let lease = await this.ensureHub();
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     timer.unref?.();
     try {
-      const res = await fetch(`http://127.0.0.1:${lease.port}${path}`, {
-        method,
-        redirect: 'error',
-        headers: {
-          'X-Bridge-Token': lease.token,
-          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: ctrl.signal,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const err = new Error(data?.error || `HTTP ${res.status}`);
-        err.statusCode = res.status;
-        throw err;
+      for (let attempt = 0; ; attempt++) {
+        let receivedHeaders = false;
+        try {
+          const res = await fetch(`http://127.0.0.1:${lease.port}${path}`, {
+            method, redirect: 'error', signal: ctrl.signal,
+            headers: {
+              'X-Bridge-Token': lease.token,
+              ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+            },
+            body: payload,
+          });
+          receivedHeaders = true;
+          const data = await res.json().catch((err) => {
+            if (err instanceof SyntaxError) return {};
+            throw err;
+          });
+          if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { statusCode: res.status });
+          return data;
+        } catch (err) {
+          if (attempt || ctrl.signal.aborted || !canRetryRequest(err, method, receivedHeaders)) throw err;
+          lease = await this.ensureHub();
+        }
       }
-      return data;
     } finally {
       clearTimeout(timer);
     }
