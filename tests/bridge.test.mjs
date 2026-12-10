@@ -21,6 +21,7 @@ import { CodexAppClient } from '../lib/codex-client.mjs';
 import { HubClient } from '../mcp/hub-client.mjs';
 import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file-tools.mjs';
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
+import { captureGitSnapshot, workspaceChangesSince } from '../lib/git-changes.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
 import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { commandStep, formatStepLabel, largeFileInstructions } from '../lib/step-format.mjs';
@@ -226,6 +227,22 @@ test('large file slice reader handles >100k lines and UTF-16LE without overflow'
     const ctx = buildFileRefContext([{ path: bigPath, focus: 'inspect tail' }]);
     assert.ok(ctx.contextBlock.includes('120000 lines'));
     assert.ok(ctx.contextBlock.length < 10_000);
+  });
+});
+
+test('a long first line obeys the slice and attachment byte budgets at Unicode boundaries', async () => {
+  await withTempDir((dir) => {
+    const path = join(dir, '字 & emoji.txt');
+    writeFileSync(path, '😀'.repeat(6000) + '\nlast');
+    for (const maxBytes of [0, 2, 8, 19, 3200]) {
+      const slice = readFileSlice(path, { maxBytes });
+      assert.ok(Buffer.byteLength(slice.content) <= maxBytes);
+      assert.equal(slice.truncatedByBytes, true);
+      assert.doesNotMatch(slice.content, /\uFFFD|[\uD800-\uDFFF]/u);
+    }
+    const { contextBlock } = buildFileRefContext([{ path }]);
+    const preview = contextBlock.match(/`{3}\n([\s\S]*?)\n`{3}/)[1];
+    assert.ok(Buffer.byteLength(preview) <= 3200);
   });
 });
 
@@ -529,7 +546,9 @@ test('scoped settings and access persist independently, inherit defaults, and sy
     try {
       assert.equal(hub.getConversationAccess().scope, 'default');
       assert.equal(hub.store.getSettings().syncToConfigToml, false);
-      await post('settings', { settings: { defaultModel: 'default-model', defaultReasoningEffort: 'medium' } });
+      const globalDefaults = { defaultModel: 'default-model', defaultReasoningEffort: 'medium', defaultSandbox: 'read-only', defaultUiLockOverride: false };
+      const saved = await post('settings', { settings: globalDefaults });
+      for (const [key, value] of Object.entries(globalDefaults)) assert.equal(saved.settings[key], value);
       await post('settings', { settings: { syncToConfigToml: true } });
       const globalFile = hub.store.paths.settingsFile;
       const initial = readFileSync(globalFile, 'utf8');
@@ -967,6 +986,14 @@ test('reverse command and file approvals write protocol rejections and coalesce 
     hub.client._handleMessage({ id: 50, method: methods[0], params: { threadId, turnId: 'previous-turn' } });
     hub.client._handleMessage({ id: 51, method: methods[0], params: { threadId: 'other-thread', turnId: turn.id } });
     assert.equal(replies.mock.callCount(), 10);
+    for (const [method, expected] of [
+      ['item/permissions/requestApproval', { result: { permissions: {}, scope: 'turn' } }],
+      ['item/tool/requestUserInput', { result: { answers: {} } }],
+      ['fixture/unsupported', { error: { code: -32601, message: 'Unsupported app-server request: fixture/unsupported' } }],
+    ]) {
+      hub.client._handleMessage({ id: 52, method, params: {} });
+      assert.deepEqual(replies.mock.calls.at(-1).arguments, [{ jsonrpc: '2.0', id: 52, ...expected }]);
+    }
     await finish(1000);
     const rejected = hub.store.getJob(jobId).steps.filter((s) => s.kind === 'approval');
     assert.equal(rejected.length, 2);
@@ -1057,6 +1084,52 @@ test('Thread close preserves metadata on RPC failure and removes every alias on 
     } finally {
       await hub.shutdown();
     }
+  });
+});
+
+test('thread maintenance and job admission reserve the thread in both directions', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, finish, conversationId, dir }) => {
+    const { threadId } = hub.store.getJob(jobId);
+    const gate = deferred();
+    const archive = t.mock.method(hub.client, 'archiveThread', async () => ({}));
+    const compact = t.mock.method(hub.client, 'compactThread', async () => ({}));
+    for (const action of ['compact', 'close']) {
+      await assert.rejects(hub.manageThread({ action, threadId }), { statusCode: 409 });
+    }
+    assert.deepEqual([archive, compact].map((rpc) => rpc.mock.callCount()), [0, 0]);
+    await finish(1000);
+    archive.mock.mockImplementation(() => gate.promise);
+    const closing = hub.manageThread({ action: 'close', threadId });
+    try {
+      await assert.rejects(hub.startAndWaitJob({ conversationId, cwd: dir, threadId, prompt: 'resume' }), { statusCode: 409 });
+    } finally { gate.resolve(); await closing; }
+    assert.equal(hub._threadOwners.size, 0);
+  });
+});
+
+test('a refused interrupt racing natural completion never acknowledges a cancellation', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, finish }) => {
+    const gate = deferred(), entered = deferred();
+    t.mock.method(hub.client, 'interruptTurn', async () => { entered.resolve(); await gate.promise; throw new Error('turn already completed'); });
+    const cancel = hub.waitJob(jobId, { cancel: true });
+    await entered.promise;
+    await finish(1000);
+    gate.resolve();
+    const result = await cancel;
+    assert.equal(result.status, 'completed');
+    assert.equal(result.cancelAccepted, false);
+    assert.equal(result.alreadyFinished, true);
+  });
+});
+
+test('Hub shutdown settles and archives a running waiter when interrupt has no terminal notification', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId }) => {
+    t.mock.method(hub.client, 'interruptTurn', async () => ({}));
+    await hub.shutdown();
+    assert.equal(hub.store.activeJobCount, 0);
+    assert.equal(hub._jobRuntime.size, 0);
+    assert.deepEqual(readJson(hub.store.paths.activeJobsFile).jobIds, []);
+    assert.equal((await hub.waitJob(jobId)).status, 'cancelled');
   });
 });
 
@@ -1547,7 +1620,7 @@ test('connection probes use live RPC and scoped settings through the Hub and HTT
       assert.equal(smart.ok, true);
       assert.equal(smart.model, 'auto');
       assert.equal(smart.reasoningEffort, 'high');
-      assert.match(smart.message, /智能选模 \/ 智能调档（最高 max）/);
+      assert.match(smart.message, /按需分配 \/ 按需分配（最高 max）/);
       assert.doesNotMatch(smart.message, /模型未在列表/);
     } finally {
       await server.stop();
@@ -1629,6 +1702,115 @@ test('manual quota refresh reads live rate limits with a warm cache and reports 
   });
 });
 
+test('overlapping metadata callers share each live read and retain independent failure contracts', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const api = new HttpBridgeServer({ hub });
+    const gate = deferred();
+    let broken = 'account/rateLimits/read';
+    const calls = [];
+    t.mock.method(hub.client, 'request', async (method) => {
+      calls.push(method);
+      await gate.promise;
+      if (method === broken) throw new Error('unavailable ' + method);
+      if (method === 'model/list') return { data: [{ id: 'shared' }] };
+      return {};
+    });
+    try {
+      await api.dispatchApi('GET', '/api/state', { view: 'monitor' });
+      const concurrent = Promise.allSettled([
+        hub.warmMetadata(), api.dispatchApi('GET', '/api/models', { force: '1' }),
+        api.dispatchApi('POST', '/api/refresh'), hub.testConnection(),
+      ]);
+      gate.resolve();
+      const [, discovery, refresh, probe] = await concurrent;
+      assert.deepEqual(calls.sort(), ['account/rateLimits/read', 'account/read', 'config/read', 'model/list']);
+      assert.equal(discovery.value.models[0].id, 'shared');
+      assert.match(refresh.reason.message, /rateLimits/);
+      assert.equal(probe.value.ok, true);
+      await hub.warmMetadata();
+      assert.equal(calls.length, 4, 'an unavailable quota must not trigger another passive poll');
+      broken = 'model/list';
+      const [manual, failedProbe] = await Promise.all([api.dispatchApi('POST', '/api/refresh'), hub.testConnection()]);
+      assert.equal(calls.length, 8);
+      assert.equal(manual.models[0].id, 'shared');
+      assert.equal(failedProbe.ok, false);
+      assert.match(failedProbe.error, /model\/list/);
+    } finally { gate.resolve(); await hub.shutdown(); }
+  });
+});
+
+test('a delayed metadata snapshot preserves a newer quota push and an acknowledged config write', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const gate = deferred();
+    t.mock.method(hub.client, 'listModels', () => gate.promise);
+    t.mock.method(hub.client, 'readRateLimits', async () => ({ rateLimits: { primary: { usedPercent: 10 } } }));
+    t.mock.method(hub.client, 'readAccount', async () => ({}));
+    t.mock.method(hub.client, 'readConfig', async () => ({ config: { model: 'previous' } }));
+    t.mock.method(hub.client, 'writeConfigEdits', async () => ({}));
+    try {
+      const warming = hub.warmMetadata();
+      const latest = { rateLimits: { primary: { usedPercent: 42 } } };
+      hub.client.emit('notification', { method: 'account/rateLimits/updated', params: latest });
+      await hub.syncSettingsToConfigToml({ model: 'edited' });
+      gate.resolve([{ id: 'edited' }]);
+      await warming;
+      assert.equal(hub._quotaCache, latest);
+      assert.equal(hub._configDefaults.model, 'edited');
+    } finally { gate.resolve([]); await hub.shutdown(); }
+  });
+});
+
+test('a completed job refreshes quota alone and shares that read with concurrent discovery', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub.client, 'ensureStarted', async () => {});
+    const metadata = [];
+    const gate = deferred();
+    let reads = 0;
+    t.mock.method(hub.client, 'request', async (method, params) => {
+      if (method === 'thread/start') return { thread: { id: 'thread' } };
+      if (method === 'turn/start') return completeTestTurn(hub, params.threadId, 't');
+      metadata.push(method);
+      if (method === 'account/rateLimits/read' && ++reads === 2) await gate.promise;
+      return method === 'model/list' ? { data: [{ id: 'model' }] } : {};
+    });
+    await hub.updateConversationState('chat', configA);
+    try {
+      await hub.getModelsAndQuota();
+      metadata.length = 0;
+      const result = await hub.startAndWaitJob({ conversationId: 'chat', cwd: dir, prompt: 'run' });
+      assert.equal(result.status, 'completed');
+      assert.deepEqual(metadata, ['account/rateLimits/read']);
+      const forced = hub.getModelsAndQuota({ force: true });
+      gate.resolve();
+      await forced;
+      assert.deepEqual(metadata.sort(), ['account/rateLimits/read', 'account/read', 'config/read', 'model/list']);
+    } finally { gate.resolve(); await hub.shutdown(); }
+  });
+});
+
+test('model discovery follows app-server cursors, including later supported efforts and hidden models in the total', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const pages = [];
+    t.mock.method(hub.client, 'request', async (method, params) => {
+      if (method !== 'model/list') return {};
+      pages.push(params);
+      if (!params.cursor) return { data: [{ id: 'first' }], nextCursor: 'next' };
+      return { data: [{ id: 'later', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+        ...(params.includeHidden ? [{ id: 'hidden', hidden: true }] : [])], nextCursor: null };
+    });
+    const result = await hub.getModelsAndQuota();
+    assert.deepEqual(result.models.map((m) => m.id), ['first', 'later']);
+    assert.equal(result.allModelsCount, 3);
+    assert.deepEqual(result.models[1].supportedReasoningEfforts, ['low']);
+    assert.deepEqual(pages.map((p) => p.cursor), [undefined, 'next']);
+    await hub.shutdown();
+  });
+});
+
 test('passive state polls preserve focus and isolate explicit and cwd-inferred jobs', async (t) => {
   await withTempDir(async (dir) => {
     const archive = Array.from({ length: 125 }, (_, i) => JSON.stringify({ jobId: 'archived-' + i, status: 'completed' }));
@@ -1706,10 +1888,212 @@ test('passive state polls preserve focus and isolate explicit and cwd-inferred j
   });
 });
 
+test('model discovery, refresh and connection diagnostics use the requesting workspace or window', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const api = new HttpBridgeServer({ hub });
+    t.mock.method(hub, '_refreshMetadata', async () => ({ models: [] }));
+    const windowId = 'welcome';
+    hub.capsuleHealth = (id) => ({ injectable: null, reason: id || 'aggregate' });
+    await hub.updateSettings({ defaultModel: 'global' });
+    await hub.updateConversationState('focused', { ...configA, workspacePath: join(dir, 'one') });
+    await hub.updateConversationState('requested', { ...configB, workspacePath: join(dir, 'two') });
+    hub.setActiveConversation('focused');
+    hub.observeWindow(windowId, { conversationId: null });
+    const scoped = await api.dispatchApi('GET', '/api/models', { cwd: join(dir, 'two') });
+    assert.equal(scoped.codexAccess.conversationId, 'requested');
+    const unrelated = await api.dispatchApi('GET', '/api/models', { cwd: join(dir, 'three') });
+    assert.equal(unrelated.codexAccess.conversationId, null);
+    const probe = await api.dispatchApi('POST', '/api/test-connection', {}, { windowId });
+    assert.equal(probe.model, 'global');
+    const refresh = await api.dispatchApi('POST', '/api/refresh', {}, { windowId });
+    assert.equal(refresh.codexAccess.conversationId, null);
+    assert.equal(refresh.health.capsule.reason, windowId);
+    const ui = await api.dispatchApi('GET', '/api/state', { view: 'settings' });
+    assert.equal(ui.codexAccess.conversationId, 'focused');
+    assert.equal(ui.effectiveDefaults.model, configA.model);
+    await hub.shutdown();
+  });
+});
+
+test('foreground wait includes cold metadata latency and elapsed time keeps advancing during a silent turn', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    let now = Date.now(), mono = 0;
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(performance, 'now', () => mono);
+    const started = deferred();
+    mockJobRpc(t, hub, async (method) => {
+      if (method === 'turn/start') { started.resolve(); return { turn: { id: 't' } }; }
+      return { thread: { id: 'thread' } };
+    });
+    hub.warmMetadata.mock.mockImplementationOnce(async () => { now += 7500; mono += 7500; });
+    const wait = t.mock.method(hub, '_waitForJobOrTimeout', async () => ({ status: 'running' }));
+    await hub.updateConversationState('chat', configA);
+    try {
+      await hub.startAndWaitJob({ conversationId: 'chat', cwd: dir, prompt: 'run', waitSec: 10 });
+      const [jobId, remaining] = wait.mock.calls[0].arguments;
+      assert.equal(remaining, 2500);
+      await started.promise;
+      now += 25_000;
+      wait.mock.restore();
+      const [snapshot] = await Promise.all([hub._waitForJobOrTimeout(jobId, 1), delay(5)]);
+      assert.equal(snapshot.elapsedSec, 25);
+    } finally {
+      completeTestTurn(hub, 'thread', 't');
+      await hub.shutdown();
+    }
+  });
+});
+
+test('a delayed Sidecar welcome switch follows the verified new chat and cannot arm the next unrelated conversation', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const api = new HttpBridgeServer({ hub });
+    const body = { pendingNewConversation: true, enabled: true, windowId: 'panel-welcome', workspacePath: dir };
+    await hub.getState({ windowId: body.windowId, workspacePath: dir });
+    await hub.getState({ windowId: body.windowId, workspacePath: dir, conversationId: 'fresh' });
+    const response = await api.dispatchApi('POST', '/api/access', {}, body);
+    assert.equal(response.codexAccess.conversationId, 'fresh');
+    assert.equal(response.codexAccess.enabled, true);
+    assert.deepEqual(response.pendingNewAccess, {});
+    await hub.getState({ windowId: body.windowId, workspacePath: dir, conversationId: 'other' });
+    await assert.rejects(api.dispatchApi('POST', '/api/access', {}, body), { statusCode: 409 });
+    assert.equal(hub.getConversationAccess('other').enabled, false);
+    await hub.shutdown();
+  });
+});
+
+test('thread-only resume retains its stored owner and cwd while another conversation has focus', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const rpc = mockJobRpc(t, hub, async (method, params) => method === 'turn/start'
+      ? completeTestTurn(hub, params.threadId, 'resume') : { thread: { id: params.threadId } });
+    await hub.updateConversationState('owner', { ...configA, enabled: false });
+    await hub.updateConversationState('focused', configA);
+    hub.setActiveConversation('focused');
+    hub.store.saveThreadMeta('owned', { conversationId: 'owner', cwd: dir });
+    const run = () => hub.startAndWaitJob({ threadId: 'owned', prompt: 'resume' });
+    await assert.rejects(run(), { statusCode: 403 });
+    assert.equal(rpc.mock.callCount(), 0);
+    await hub.updateConversationState('owner', { enabled: true });
+    assert.equal((await run()).cwd, dir);
+    assert.equal(hub.store.getThreads().owned.conversationId, 'owner');
+    await hub.shutdown();
+  });
+});
+
+test('disabling a conversation during admission releases both reservations before starting a job', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const rpc = mockJobRpc(t, hub, async (method, p) => method === 'turn/start'
+      ? completeTestTurn(hub, p.threadId, 't') : { thread: { id: p.threadId } });
+    const gate = deferred();
+    hub.warmMetadata.mock.mockImplementationOnce(() => gate.promise);
+    await hub.updateConversationState('chat', configA);
+    const run = () => hub.startAndWaitJob({ cwd: dir, conversationId: 'chat', threadId: 'thread', sessionKey: 'alias', prompt: 'run' });
+    const pending = run();
+    hub.setConversationAccess({ conversationId: 'chat', enabled: false });
+    gate.resolve();
+    await assert.rejects(pending, { statusCode: 403 });
+    assert.equal(rpc.mock.callCount(), 0);
+    assert.deepEqual([hub.store.activeJobCount, hub._sessionOwners.size, hub._threadOwners.size], [0, 0, 0]);
+    hub.setConversationAccess({ conversationId: 'chat', enabled: true });
+    assert.equal((await run()).status, 'completed');
+    await hub.shutdown();
+  });
+});
+
+test('an implicit server model receives a supported effort on fixed and explicitly forced runs', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    hub._modelsCache = [{ id: 'implicit', supportedReasoningEfforts: ['low'], defaultReasoningEffort: 'low' }];
+    const rpc = mockJobRpc(t, hub, async (method, params) => method === 'turn/start'
+      ? completeTestTurn(hub, params.threadId, 't') : { model: 'implicit', thread: { id: 'thread' } });
+    for (const forceModel of [false, true]) {
+      rpc.mock.resetCalls();
+      await hub.updateConversationState('chat', { enabled: true, sandbox: 'read-only', reasoningEffort: forceModel ? AGENT_AUTO : 'max' });
+      const job = await hub.startAndWaitJob({ conversationId: 'chat', cwd: dir, prompt: 'run', forceModel, reasoningEffort: 'high' });
+      assert.equal(job.status, 'completed');
+      const [thread, turn] = rpc.mock.calls.map((call) => call.arguments[1]);
+      assert.equal(thread.config, undefined);
+      assert.equal(turn.effort, 'low');
+      assert.equal(job.reasoningEffort, 'low');
+    }
+    await hub.shutdown();
+  });
+});
+
 // Minimal host used by routing tests. The full DOM fixture below exercises docking and missing controls.
 function testCapsuleElement(id) {
   return id === 'agy-codex-bridge-capsule' ? { shadowRoot: { getElementById: (name) => name === 'cap-switch' } } : null;
 }
+
+test('CDP distinguishes local hiding from global hiding and revokes capabilities when the overlay disappears', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const server = new HttpBridgeServer({ hub });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
+    let cid = 'local';
+    let overlay = { version: 'test', code: '' };
+    const window = { __AGYCodexBridgeOverlay: { version: 'test', updateState() {} } };
+    const document = { visibilityState: 'visible', getElementById: testCapsuleElement };
+    const session = { wsUrl: 'one', close() {},
+      async evaluate(expr) { return { result: { value: runInNewContext(expr, { window, document }) } }; } };
+    injector._sessions.set('one', session);
+    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'one', url: 'https://localhost/' + (cid ? 'c/' + cid : '') }]);
+    t.mock.method(injector, '_loadOverlaySource', () => overlay);
+    try {
+      await hub.updateConversationState(cid, { capsuleVisible: false });
+      await injector.syncNow();
+      assert.equal(injector.health.injectable, null);
+      assert.match(injector.health.reason, /窗口/);
+      cid = null;
+      hub.setWindowCapsuleVisible(session.windowId, false);
+      await injector.syncNow();
+      assert.match(injector.health.reason, /窗口/);
+      hub.store.updateSettings({ enableWindowOverlay: false });
+      await injector.syncNow();
+      assert.match(injector.health.reason, /设置/);
+      assert.equal(server._capsuleTokens.size, 0);
+      hub.store.updateSettings({ enableWindowOverlay: true });
+      hub.setWindowCapsuleVisible(session.windowId, true);
+      await injector.syncNow();
+      assert.equal(server._capsuleTokens.size, 1);
+      overlay = null;
+      await injector.syncNow();
+      assert.equal(server._capsuleTokens.size, 0);
+    } finally { await injector.dispose(); await hub.shutdown(); }
+  });
+});
+
+test('disposing during a CDP probe cannot publish another capsule token or remount a controller', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const server = new HttpBridgeServer({ hub });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
+    const entered = deferred(), gate = deferred();
+    let updates = 0;
+    const session = { wsUrl: 'one', close() {}, async evaluate(expr) {
+      if (expr.includes('hasFocus')) { entered.resolve(); await gate.promise; return { result: { value: { mounted: false } } }; }
+      if (expr.includes('controller.updateState')) updates++;
+      return { result: { value: true } };
+    } };
+    injector._sessions.set('one', session);
+    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'one', url: 'https://localhost/' }]);
+    const syncing = injector.syncNow();
+    await entered.promise;
+    const disposing = injector.dispose();
+    gate.resolve();
+    await Promise.all([syncing, disposing]);
+    assert.equal(updates, 0);
+    assert.equal(server._capsuleTokens.size, 0);
+    await hub.shutdown();
+  });
+});
 
 test('CDP chooses a focused conversation, then a visible one, then the primary page', async (t) => {
   await withTempDir(async (dir) => {
@@ -2066,6 +2450,28 @@ test('history clear requires an unambiguous JSON body on the wire and preserves 
   });
 });
 
+test('HTTP clients receive JSON status codes for missing inputs, absent jobs and oversized requests', async () => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const server = new HttpBridgeServer({ hub });
+    await server.start();
+    try {
+      await hub.updateSettings({ defaultCodexEnabled: true });
+      for (const [route, body, status] of [
+        ['job', undefined, 400], ['run', { cwd: dir }, 400], ['steer', { jobId: 'job' }, 400],
+        ['wait', {}, 400], ['cancel', {}, 400], ['wait', { jobId: 'absent' }, 404], ['cancel', { jobId: 'absent' }, 404],
+        ['thread', { action: 'read' }, 400], ['run', { prompt: 'x'.repeat(2 * 1024 * 1024) }, 413],
+      ]) {
+        const res = await fetch(server.baseUrl + '/api/' + route, { method: body ? 'POST' : 'GET',
+          headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': server.token }, body: JSON.stringify(body) });
+        assert.equal(res.status, status, route);
+        assert.ok((await res.json()).error);
+      }
+      assert.equal(hub.store.activeJobCount, 0);
+    } finally { await server.stop(); await hub.shutdown(); }
+  });
+});
+
 test('Global settings writes request immediate CDP sync even during a running sync', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -2208,6 +2614,7 @@ test('CDP keeps window controllers online for scoped opt-ins under a hidden defa
 // Create fresh nodes when the panel replaces a slot, with the controls used by its event handlers.
 function createMarkupFixture(onWrite = () => {}) {
   const nodes = new Map();
+  const voidTags = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);
   let activeElement = null;
   const entities = { amp: '&', lt: '<', gt: '>', quot: '"' };
   const unescapeText = (text) => text.replace(/&(amp|lt|gt|quot);/g, (_, entity) => entities[entity]);
@@ -2240,14 +2647,19 @@ function createMarkupFixture(onWrite = () => {}) {
       for (const child of this.children) child.remove();
       this.html = html;
       this.children = [];
-      for (const [, tag, props, text] of html.matchAll(/<([a-z][\w-]*)\b([^<>]*)>([^<]*)/gi)) {
+      const parents = [this];
+      for (const [, closing, tag, props, text] of html.matchAll(/<(\/?)([a-z][\w-]*)\b([^<>]*)>([^<]*)/gi)) {
+        if (closing) {
+          if (parents.length > 1 && parents.at(-1).tagName === tag.toUpperCase()) parents.pop();
+          continue;
+        }
         const attributes = new Map(Array.from(props.matchAll(/\s([\w-]+)(?:="([^"]*)")?(?=\s|$|\/)/g),
           ([, name, value = '']) => [name, unescapeText(value)]));
         const id = attributes.get('id') || '';
-        if (!id && tag !== 'button' && !attributes.has('data-live-dur')) continue;
         const child = new MarkupNode(id, tag, attributes, unescapeText(text));
-        child.parentElement = this;
-        this.children.push(child);
+        child.parentElement = parents.at(-1);
+        child.parentElement.children.push(child);
+        if (!voidTags.has(tag) && !props.endsWith('/')) parents.push(child);
       }
       onWrite();
     }
@@ -2267,13 +2679,16 @@ function createMarkupFixture(onWrite = () => {}) {
       return this.querySelectorAll(selector)[0] || null;
     }
     querySelectorAll(selector) {
-      const attribute = /^\[([\w-]+)\]$/.exec(selector)?.[1];
+      const [, attribute, value] = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector) || [];
       const className = selector.startsWith('.') ? selector.slice(1) : '';
       if (!attribute && !className) return [];
       const matches = [];
       const visit = (node) => {
         for (const child of node.children) {
-          if (attribute ? child.attributes.has(attribute) : child.classList.contains(className)) matches.push(child);
+          const matched = attribute
+            ? child.attributes.has(attribute) && (value === undefined || child.getAttribute(attribute) === value)
+            : child.classList.contains(className);
+          if (matched) matches.push(child);
           visit(child);
         }
       };
@@ -2765,7 +3180,7 @@ test('capsule shows a short model, an effort-only tag, the brand vector and the 
   overlay.dispose();
 });
 
-test('Capsule shows independent smart settings when idle and concrete selections while running', () => {
+test('Capsule shows independent on-demand settings when idle and concrete selections while running', () => {
   const { context, load, byId } = createCapsuleWindow();
   const now = 1800000000000;
   context.Date = class extends Date { static now() { return now; } };
@@ -2783,14 +3198,14 @@ test('Capsule shows independent smart settings when idle and concrete selections
   });
   try {
     show(true, false);
-    assert.equal(node('cap-label').textContent, 'Codex · 智能');
+    assert.equal(node('cap-label').textContent, 'Codex · 按需');
     assert.match(markup(), /class="pill-tag">high<\/span>/);
     show(false, true);
     assert.equal(node('cap-label').textContent, 'Codex · fallback');
-    assert.match(markup(), /class="pill-tag">智能≤max<\/span>/);
+    assert.match(markup(), /class="pill-tag">按需≤max<\/span>/);
     show(true, true);
-    assert.equal(node('cap-label').textContent, 'Codex · 智能');
-    assert.match(node('cap-btn').getAttribute('title'), /模型：由 Gemini 智能选择 · 思考档位：由 Gemini 智能选择（最高 max）/);
+    assert.equal(node('cap-label').textContent, 'Codex · 按需');
+    assert.match(node('cap-btn').getAttribute('title'), /模型：按需分配 · 思考档位：按需分配（最高 max）/);
 
     for (const reasoningEffort of ['medium', 'max']) {
       show(true, true, [{ conversationId: 'current', model: 'gpt-6.2-sol', reasoningEffort, durationMs: 2400 }]);
@@ -2799,8 +3214,8 @@ test('Capsule shows independent smart settings when idle and concrete selections
       assert.ok(node('cap-btn').getAttribute('title').includes(`模型：gpt-6.2-sol · 思考档位：${reasoningEffort}`));
     }
     show(true, true);
-    assert.equal(node('cap-label').textContent, 'Codex · 智能');
-    assert.match(markup(), /class="pill-tag">智能≤max<\/span>/);
+    assert.equal(node('cap-label').textContent, 'Codex · 按需');
+    assert.match(markup(), /class="pill-tag">按需≤max<\/span>/);
   } finally {
     overlay.dispose();
   }
@@ -3023,6 +3438,29 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
   }
 });
 
+test('expired capsule calls leave the CDP queue and a refresh has time for the live RPCs', async () => {
+  const { context, byId, load } = createCapsuleWindow();
+  const config = context.window.__AGYCodexBridgeConfig = { transport: 'cdp', windowId: 'fixture-window' };
+  const timers = new Map();
+  context.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  context.clearTimeout = (fn) => timers.delete(fn);
+  const overlay = load();
+  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
+  try {
+    for (const button of ['cap-switch', 'cap-refresh']) {
+      shadow.getElementById(button).dispatchEvent(new Event('click'));
+      assert.equal(config.rpcQueue.length, 1);
+      const { id } = config.rpcQueue[0];
+      const timer = config.rpcPending.get(id).timer;
+      if (button === 'cap-refresh') assert.ok(timers.get(timer) >= 25_000);
+      timer();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(config.rpcPending.size, 0);
+      assert.equal(config.rpcQueue.length, 0);
+    }
+  } finally { overlay.dispose(); }
+});
+
 test('capsule without the Navigation API observes route events and the docking timer without animation frames', () => {
   const { context, byId, load, frames, tick, timers } = createCapsuleWindow();
   delete context.window.navigation;
@@ -3200,6 +3638,9 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.doesNotMatch(header, /btn-test-conn/);
   assert.match(app.innerHTML, /aria-controls="connection-diagnostics"/);
   assert.equal(getElementById('set-theme'), null);
+  assert.deepEqual(getElementById('access-banner').parentElement.children.map((el) => el.id), [
+    'access-banner', 'mon-control-slot', 'mon-active-slot', 'live-control-slot', 'mon-inspector-slot',
+  ]);
 
   const bolt = getElementById('btn-test-conn');
   const toast = getElementById('toast-box');
@@ -3250,7 +3691,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   await settle();
   assert.deepEqual(posts.slice(2), [
     { path: '/api/test-connection', body: { conversationId: cid, windowId: panelWindow } },
-    { path: '/api/refresh', body: { conversationId: cid } },
+    { path: '/api/refresh', body: { conversationId: cid, windowId: panelWindow } },
   ]);
   assert.ok(bolt.disabled && bolt.classList.contains('is-testing'));
   now += 85;
@@ -3303,21 +3744,26 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.equal(toast.textContent, '保存配色失败：写入失败');
 });
 
-test('Sidecar proxy exposes only UI routes and forwards a missing clear body intact', async () => {
+test('Sidecar proxy exposes only UI routes, preserves clear bodies and lets slow live RPCs finish alongside MCP', async (t) => {
   const calls = [];
   const routes = new Map();
+  let coldStart = false;
   class SidecarApp {
     page() {}
     api(path, callback, method) { routes.set(method + ' ' + path, callback); }
     async run() {}
   }
-  class HubClient {
-    async ensureHub() {}
-    async callApi(path, options) { calls.push({ path, ...options }); }
+  class FixtureHubClient {
+    async ensureHub() { return { port: 1, token: 'fixture' }; }
+    async callApi(path, options) {
+      calls.push({ path, ...options });
+      if (coldStart) return HubClient.prototype.callApi.call(this, path, options);
+    }
   }
   const main = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/main.mjs'), 'utf8')
     .replace(/^import .+;\r?$/gm, '').replace('fileURLToPath(import.meta.url)', '"main.mjs"');
-  await runInNewContext('(async () => {' + main + '\n})()', { SidecarApp, HubClient, dirname, join, URLSearchParams, process: { on() {} } });
+  const host = { SidecarApp, HubClient: FixtureHubClient, dirname, join, URLSearchParams, process: { stdin: new PassThrough(), on() {} } };
+  await runInNewContext('(async () => {' + main + '\n})()', host);
   assert.deepEqual([...routes.keys()].sort(), [
     'GET /api/state', 'GET /api/job', 'GET /api/history', 'GET /api/storage/retention',
     ...['settings', 'access', 'window/bind', 'capsule/visibility', 'sync-config', 'refresh',
@@ -3333,6 +3779,23 @@ test('Sidecar proxy exposes only UI routes and forwards a missing clear body int
   await assert.rejects(thread({ action: 'list', threadId: 'x' }), /Unsupported/);
   await assert.rejects(thread({ action: 'fork', threadId: ' ' }), /Unsupported/);
   assert.equal(calls.length, 5);
+  coldStart = true;
+  const mcp = readFileSync(join(PLUGIN_ROOT, 'mcp/server.mjs'), 'utf8').replace(/^import .+;\r?$/gm, '');
+  const tool = runInNewContext(mcp + '\nhandleToolCall', { ...host, ...await import('../lib/paths.mjs') });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async (_url, { signal }) => new Promise((resolve, reject) => {
+    // 19 s for initialization and 14 s for the live RPC are both within app-server limits.
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    setTimeout(() => resolve(Response.json({ ok: true })), 33_000);
+  }));
+  const requests = Promise.allSettled([
+    tool('codex_models', { forceRefresh: true }), tool('codex_sessions', { action: 'read', threadId: 'x' }),
+    ...['refresh', 'test-connection', 'sync-config', 'thread'].map((route) =>
+      routes.get('POST /api/' + route)({ action: 'read', threadId: 'x' })),
+  ]);
+  await new Promise((ready) => setImmediate(ready));
+  t.mock.timers.tick(33_000);
+  for (const reply of await requests) assert.deepEqual(reply.value, { ok: true }, reply.reason?.message);
 });
 
 test('two welcome windows share identity only with their own Sidecar, including a draft written before CDP connects', async (t) => {
@@ -3541,6 +4004,7 @@ test('Sidecar top refresh is single-flight across polls and tabs, shows fresh st
   const stateReplies = [];
   let holdState = false;
   const window = {
+    parent: { __AGYCodexBridgeWindowId: 'quota-window' },
     location: new URL('https://localhost/panel/'),
     sidecar: {
       conversationId: cid,
@@ -3583,7 +4047,7 @@ test('Sidecar top refresh is single-flight across polls and tabs, shows fresh st
     refreshReplies.shift()(Response.json(body, { status }));
     await settle();
   };
-  const request = { path: '/api/refresh', method: 'POST', body: { conversationId: cid } };
+  const request = { path: '/api/refresh', method: 'POST', body: { conversationId: cid, windowId: 'quota-window' } };
   const emptyQuotaMessage = /暂无配额数据，可从顶栏刷新/;
   await settle();
   assertButton(false);
@@ -3617,7 +4081,6 @@ test('Sidecar top refresh is single-flight across polls and tabs, shows fresh st
   assert.equal(stateReplies.length, 2);
   const assertFreshDisplay = () => {
     assert.match(node('tab-content').innerHTML, />剩 84%<\/span>/);
-    assert.match(node('tab-content').innerHTML, /跟随 config.toml \(live-model\)[\s\S]*Live Model/);
     assert.match(node('top-sub').textContent, /上次更新于 \d{2}:\d{2}:\d{2}/);
   };
   assertFreshDisplay();
@@ -3633,6 +4096,7 @@ test('Sidecar top refresh is single-flight across polls and tabs, shows fresh st
   assert.equal(node('toast-box').textContent, '已刷新模型、配额与连接状态');
 
   showTab('monitor');
+  assert.match(node('mon-control-slot').innerHTML, /默认 \(live-model\)[\s\S]*>Live Model</);
   assert.match(node('mon-control-slot').innerHTML, /scoped-model \/ max/);
   assert.match(node('access-quota').innerHTML, />5h 84%</);
   showTab('settings');
@@ -3693,7 +4157,7 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
   assert.deepEqual(requests, [null, 'convA', 'convB', 'from-query']);
 });
 
-test('Sidecar offers one smart preset per selector and shows actual parameters for running tasks', async (t) => {
+test('Sidecar saves on-demand presets from Monitor and shows actual parameters for running tasks', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
@@ -3701,13 +4165,12 @@ test('Sidecar offers one smart preset per selector and shows actual parameters f
     hub._modelsCache = [{ id: 'fixed-model', supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'medium' }];
     hub._configDefaults = { model: 'toml-model', model_reasoning_effort: 'high' };
     const conversationId = 'smart-panel';
-    await hub.updateConversationState(conversationId, { enabled: true, model: 'fixed-model', reasoningEffort: 'medium' });
+    await hub.updateConversationState(conversationId, { enabled: true, model: 'fixed-model', reasoningEffort: 'medium', sandbox: 'read-only', uiLockOverride: false });
     const panel = mountSidecarFixture(hub, conversationId);
     const { node } = panel;
-    const modelLabel = '由 Gemini 智能选择（按任务匹配模型）';
-    const effortLabel = '由 Gemini 智能选择（按难度调档 · 最高 max）';
+    const modelLabel = '按需分配';
+    const effortLabel = '按需分配（最高 max）';
     const control = () => node('mon-control-slot').innerHTML;
-    const settings = () => node('tab-content').innerHTML;
     const choose = async (id, value) => {
       const field = node(id);
       field.value = value;
@@ -3732,36 +4195,33 @@ test('Sidecar offers one smart preset per selector and shows actual parameters f
       await choose('wb-model-sel', AGENT_AUTO);
       checkOptions(control(), 'wb-model-sel', modelLabel, true);
       assert.ok(checkOptions(control(), 'wb-effort-sel', effortLabel, false).includes('ultra'));
-      assert.match(control(), /当前生效：<strong>智能选模 \/ medium<\/strong>/);
+      assert.match(control(), /当前生效：<strong>按需分配 \/ medium<\/strong>/);
       await choose('wb-effort-sel', AGENT_AUTO);
       checkOptions(control(), 'wb-effort-sel', effortLabel, true);
-      assert.match(control(), /当前生效：<strong>智能选模 \/ 智能调档 \(≤max\)<\/strong>/);
+      assert.match(control(), /当前生效：<strong>按需分配 \/ 按需分配 \(≤max\)<\/strong>/);
 
-      await panel.showTab('settings');
-      checkOptions(settings(), 'set-default-model', modelLabel, false);
-      checkOptions(settings(), 'set-default-effort', effortLabel, false);
-      await choose('set-default-model', AGENT_AUTO);
-      await choose('set-default-effort', AGENT_AUTO);
-      checkOptions(settings(), 'set-default-model', modelLabel, true);
-      checkOptions(settings(), 'set-default-effort', effortLabel, true);
-      assert.equal(hub.store.getSettings().defaultModel, 'agent');
-      assert.equal(hub.store.getSettings().defaultReasoningEffort, 'agent');
-      await panel.showTab('monitor');
+      node('wb-set-default').dispatchEvent(new Event('click'));
+      await panel.flush();
+      const defaults = hub.store.getSettings();
+      assert.equal(defaults.defaultModel, AGENT_AUTO);
+      assert.equal(defaults.defaultReasoningEffort, AGENT_AUTO);
+      assert.equal(defaults.defaultSandbox, 'read-only');
+      assert.equal(defaults.defaultUiLockOverride, false);
       node('wb-sync-toml').dispatchEvent(new Event('click'));
       await panel.flush();
-      assert.equal(node('toast-box').textContent, '智能选择模式仅保存在插件内，无需写入 config.toml');
+      assert.equal(node('toast-box').textContent, '按需分配模式仅保存在插件内，无需写入 config.toml');
       assert.equal(write.mock.callCount(), 0);
 
       await choose('wb-model-sel', '');
       await choose('wb-effort-sel', '');
-      assert.match(control(), /默认 \(智能选模\)/);
-      assert.match(control(), /默认 \(智能调档 \(≤max\)\)/);
+      assert.match(control(), /默认 \(按需分配\)/);
+      assert.match(control(), /默认 \(按需分配 \(≤max\)\)/);
       hub.store.createJob({ jobId: 'smart-job', conversationId, model: 'gpt-6.2-sol', reasoningEffort: 'medium' });
       await panel.poll();
       assert.equal(node('live-phase').textContent, '准备中');
       assert.match(node('mon-inspector-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
       await panel.showTab('history');
-      assert.match(node('hist-list-slot').innerHTML, /class="badge">智能选模 · 智能调档 \(≤max\)<\/span>/);
+      assert.match(node('hist-list-slot').innerHTML, /class="badge">按需分配 · 按需分配 \(≤max\)<\/span>/);
     } finally {
       await hub.shutdown();
     }
@@ -3873,11 +4333,51 @@ test('Capsule arms and cancels welcome drafts and hands off only to a new SPA co
   });
 });
 
-test('Sidecar keeps the access switch scoped and stable while welcome windows edit defaults in settings', async (t) => {
+test('Sidecar access fallback uses HTTP status and rejected global settings restore the saved controls', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
-    const sync = t.mock.method(hub, 'syncSettingsToConfigToml', async () => ({ synced: true }));
+    const panel = mountSidecarFixture(hub, 'older-sidecar');
+    const originalFetch = panel.window.sidecar.fetch;
+    let accessStatus = 404;
+    panel.window.sidecar.fetch = async (path, opts) => {
+      if (path !== '/api/access') return originalFetch(path, opts);
+      if (!accessStatus) throw new Error('Sidecar HTTP 404');
+      return Response.json({ error: accessStatus === 404 ? 'Route not registered' : 'backend error 4042' }, { status: accessStatus });
+    };
+    try {
+      await panel.flush();
+      const changeAccess = async () => { panel.node('btn-toggle-codex').dispatchEvent(new Event('click')); await panel.flush(); };
+      await changeAccess();
+      assert.equal(hub.store.getConversationState('older-sidecar').enabled, true);
+      accessStatus = 500;
+      await changeAccess();
+      assert.equal(hub.store.getConversationState('older-sidecar').enabled, true);
+      assert.match(panel.node('toast-box').textContent, /backend error 4042/);
+      accessStatus = 0;
+      await changeAccess();
+      assert.equal(hub.store.getConversationState('older-sidecar').enabled, false);
+      await panel.showTab('settings');
+      t.mock.method(hub, 'updateSettings', async () => { throw new Error('occupied settings file'); });
+      const sync = panel.node('set-autosync');
+      sync.checked = true;
+      sync.dispatchEvent(new Event('change'));
+      await panel.flush();
+      assert.equal(panel.node('set-autosync').checked, false);
+      assert.match(panel.node('toast-box').textContent, /occupied settings file/);
+      const access = panel.node('set-default-codex');
+      access.value = 'true';
+      access.dispatchEvent(new Event('change'));
+      await panel.flush();
+      assert.equal(panel.node('set-default-codex').value, 'false');
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('Sidecar keeps the access switch scoped and offers only global controls in Settings', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
     const panel = mountSidecarFixture(hub, '');
     const { node } = panel;
     try {
@@ -3887,14 +4387,19 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
       assert.equal(node('access-paused').hidden, false);
       assert.equal(node('wb-model-sel'), null);
       await panel.showTab('settings');
-      const lock = node('set-default-lock');
-      lock.checked = false;
-      lock.dispatchEvent(new Event('change'));
+      const settings = node('tab-content');
+      assert.deepEqual(settings.querySelectorAll('.card-title').map((el) => el.textContent.split(' (')[0]), [
+        '新对话默认行为', 'Codex 官方配额', '界面与超时参数', '任务详情保留', '活跃持久化线程',
+      ]);
+      assert.deepEqual(settings.querySelector('.card').querySelectorAll('[id]').map((el) => el.id),
+        ['set-default-codex', 'set-dock', 'set-autosync']);
+      assert.doesNotMatch(settings.innerHTML, /id="(?:set-default-(?:model|effort|sandbox|lock)|set-sync-toml)"/);
+      assert.match(settings.innerHTML, /监控.*设为默认/);
+      const sync = node('set-autosync');
+      sync.checked = true;
+      sync.dispatchEvent(new Event('change'));
       await panel.flush();
-      assert.equal(hub.store.getSettings().defaultUiLockOverride, false);
-      node('set-sync-toml').dispatchEvent(new Event('click'));
-      await panel.flush();
-      assert.deepEqual(sync.mock.calls[0].arguments, [undefined]);
+      assert.equal(hub.store.getSettings().syncToConfigToml, true);
 
       await panel.showTab('monitor');
       panel.window.location.search = '?project=p1';
@@ -3946,6 +4451,13 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
       assert.equal(node('access-id').textContent, '#87654321');
       assert.equal(toggle.getAttribute('aria-checked'), 'false');
       assert.equal(node('access-paused').hidden, false);
+      await panel.showTab('settings');
+      assert.doesNotMatch(settings.innerHTML, /id="(?:set-default-(?:model|effort|sandbox|lock)|set-sync-toml)"/);
+      const access = node('set-default-codex');
+      access.value = 'true';
+      access.dispatchEvent(new Event('change'));
+      await panel.flush();
+      assert.equal(hub.store.getSettings().defaultCodexEnabled, true);
     } finally {
       await hub.shutdown();
     }
@@ -4773,6 +5285,59 @@ test('Node without WebSocket negotiates local CDP, masks requests and handles fr
   }
 });
 
+test('a retiring CDP socket promptly releases only its own pending evaluations', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+  class Socket extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
+    send(line) { this.sent = JSON.parse(line); }
+    close() { this.dispatchEvent(new Event('close')); }
+  }
+  Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: Socket });
+  const session = new CdpSession('ws://localhost/devtools/page/test');
+  try {
+    const first = session.evaluate('1').catch((err) => err);
+    await until(() => session.ws?.sent);
+    const old = session.ws;
+    old.readyState = 2;
+    const second = session.evaluate('2');
+    await until(() => session.ws !== old && session.ws.sent);
+    old.close();
+    const remaining = session.pending.size;
+    session.ws.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify({ id: session.ws.sent.id, result: 'second' }) }));
+    assert.equal(await second, 'second');
+    assert.equal(remaining, 1);
+    assert.match((await first).message, /closed/);
+  } finally {
+    session.close();
+    if (original) Object.defineProperty(globalThis, 'WebSocket', original);
+    else delete globalThis.WebSocket;
+  }
+});
+
+test('a peer-initiated WebSocket close has a deadline even if the peer holds its TCP half open', async () => {
+  const server = createServer();
+  let peer;
+  server.on('upgrade', (req, socket) => {
+    peer = socket;
+    socket.allowHalfOpen = true;
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+    socket.write(serverFrame(8, Buffer.from([3, 232])));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const ws = new LoopbackWebSocket('ws://127.0.0.1:' + server.address().port);
+  try {
+    await until(() => ws.readyState === 3, 2200);
+  } finally {
+    peer?.destroy();
+    ws.close();
+    await new Promise((r) => server.close(r));
+  }
+});
+
 test('doctor reports the authenticated Hub and actual capsule probe independently of a working CLI', async () => {
   await withInstallerFixture(async ({ source, geminiDir }) => {
     const dataDir = join(geminiDir, 'test-hub');
@@ -4781,19 +5346,20 @@ test('doctor reports the authenticated Hub and actual capsule probe independentl
     await server.start();
     const lease = { pid: process.pid, port: server.port, token: server.token };
     writeFileSync(getBridgePaths(dataDir).leaseFile, JSON.stringify(lease));
-    const doctor = async () => (await promisify(execFile)(process.execPath, [join(source, 'scripts/install.mjs'), 'doctor'], {
+    const run = async (action) => (await promisify(execFile)(process.execPath, [join(source, 'scripts/install.mjs'), action], {
       windowsHide: true, env: { ...process.env, AGY_CODEX_DATA_DIR: dataDir, CODEX_BIN: process.execPath, ANTIGRAVITY_GEMINI_DIR: geminiDir },
     })).stdout;
     try {
       hub.capsuleHealth = () => ({ injectable: false, reason: '未发现可注入的 AGY 主窗口' });
-      await assert.rejects(doctor(), (error) => {
+      await assert.rejects(run('doctor'), (error) => {
         assert.equal(error.code, 1);
         assert.match(error.stdout, /Codex CLI 可执行 · 是[\s\S]*Hub 可达 · 是[\s\S]*胶囊可注入（WebSocket\/CDP） · 否 · 未发现/);
         assert.doesNotMatch(error.stdout, /All checks passed/);
         return true;
       });
+      assert.match(await run('install'), /Installed AGY-Codex-Bridge/);
       hub.capsuleHealth = () => ({ injectable: true, reason: '控制器已验证' });
-      assert.match(await doctor(), /胶囊可注入（WebSocket\/CDP） · 是 · 控制器已验证/);
+      assert.match(await run('doctor'), /胶囊可注入（WebSocket\/CDP） · 是 · 控制器已验证/);
     } finally {
       await server.stop();
       await hub.shutdown();
@@ -4849,6 +5415,17 @@ test('app-server generations wait for exit, back off and isolate late stdout, er
     current.stdout.write(JSON.stringify({ id, result: 'current' }) + '\n');
     assert.equal(await pending, 'current');
     assert.equal(disconnects, 1);
+    const duringClose = client.request('test/closing');
+    await until(() => nextRequest?.method === 'test/closing');
+    current.stdin.end();
+    const rejected = assert.rejects(duringClose, /stdin is not writable/);
+    try {
+      current.stdout.write(JSON.stringify({ id: 17, method: 'item/tool/requestUserInput' }) + '\n');
+    } finally {
+      reportExit(current);
+      await rejected;
+    }
+    assert.equal(disconnects, 2);
   } finally {
     reportExit(current);
     await client.shutdown();
@@ -4946,6 +5523,22 @@ function gitWorkspace(cwd, tracked) {
   git('-c', 'user.name=Bridge Test', '-c', 'user.email=bridge@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Fixture');
   return git;
 }
+
+test('Git summaries retain committed additions and renames when the same files have later working-tree edits', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = join(dir, 'repo');
+    const git = gitWorkspace(cwd, { 'original.txt': 'original\n' });
+    const before = await captureGitSnapshot(cwd);
+    git('mv', 'original.txt', '改名 & 文件.txt');
+    writeFileSync(join(cwd, 'added.txt'), 'new\n');
+    git('add', '.');
+    git('-c', 'user.name=Bridge Test', '-c', 'user.email=bridge@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Fixture change');
+    for (const name of ['added.txt', '改名 & 文件.txt']) appendFileSync(join(cwd, name), 'another edit\n');
+    const changes = await workspaceChangesSince(before, cwd);
+    assert.deepEqual(changes.find((change) => change.path === 'added.txt'), { path: 'added.txt', status: 'A' });
+    assert.deepEqual(changes.find((change) => change.path === '改名 & 文件.txt'), { path: '改名 & 文件.txt', status: 'R', from: 'original.txt' });
+  });
+});
 
 test('overlapping windows keep their own reported changes while both workspace snapshots see both edits', async (t) => {
   await withTempDir(async (dir) => {
@@ -5234,6 +5827,28 @@ test('capsule measures shared topbar space, retains quota alerts and only animat
   } finally { overlay.dispose(); }
 });
 
+test('history cursors are integral and equal-time rows keep their pages when conversation metadata changes', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const api = new HttpBridgeServer({ hub });
+    try {
+      for (const [n, id] of ['chat-a', 'chat-b'].entries()) {
+        hub.store.updateConversationState(id, { title: id }, 1000 + n);
+        const row = { jobId: id, conversationId: id, finishedAt: new Date(500).toISOString() };
+        writeFileSync(getConversationStoragePaths(dir, id).historyFile, JSON.stringify(row) + '\n');
+      }
+      const first = await api.dispatchApi('GET', '/api/state', { limit: '1.5' });
+      const id = first.history[0].jobId;
+      const other = id === 'chat-a' ? 'chat-b' : 'chat-a';
+      hub.store.updateConversationState(other, { title: 'renamed' }, 2000);
+      const next = await api.dispatchApi('GET', '/api/history', { offset: first.nextOffset, limit: 1 });
+      assert.deepEqual([id, next.history[0]?.jobId].sort(), ['chat-a', 'chat-b']);
+      assert.equal(first.nextOffset, 1);
+    } finally { await hub.shutdown(); }
+  });
+});
+
 test('history exposes real global and per-conversation cursors, page 51, debounced search ordering and scoped read/fork actions', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -5506,6 +6121,72 @@ test('a client arriving during idle daemon teardown waits for the old leader the
   });
 });
 
+test('concurrent Sidecar requests share the authenticated lease probe', async (t) => {
+  await withTempDir(async (dir) => {
+    const client = new HubClient({ dataDir: dir });
+    const gate = deferred();
+    const probe = t.mock.method(client, '_pingLease', () => gate.promise);
+    const pending = Promise.all(Array.from({ length: 8 }, () => client.ensureHub()));
+    gate.resolve({ pid: process.pid, port: 1234 });
+    assert.equal((await pending).length, 8);
+    assert.equal(probe.mock.callCount(), 1);
+    client.unregisterClient();
+  });
+});
+
+test('two cold-start daemons cannot both replace the same stale leader lock', async () => {
+  await withTempDir(async (dir) => {
+    const paths = getBridgePaths(dir);
+    writeJsonFixture(paths.lockFile, { pid: 2147483647 });
+    const preload = join(dir, 'election.cjs');
+    writeFileSync(preload, `
+      const fs = require('node:fs');
+      const { join } = require('node:path');
+      const dir = process.env.AGY_CODEX_DATA_DIR, name = process.env.FIXTURE_NAME;
+      fs.writeFileSync(join(dir, name + '-started'), '');
+      const remove = fs.rmSync;
+      fs.rmSync = function(file, ...args) {
+        if (file === join(dir, 'hub.lock') && fs.existsSync(file) && JSON.parse(fs.readFileSync(file)).pid === 2147483647) {
+          fs.writeFileSync(join(dir, name + '-reaping'), '');
+          const deadline = Date.now() + 6000;
+          while (!fs.existsSync(join(dir, name + '-release')) && Date.now() < deadline)
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+        return remove(file, ...args);
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const children = [];
+    const launch = (name) => {
+      const child = spawn(process.execPath, ['--require', preload, join(PLUGIN_ROOT, 'bridge-daemon.mjs')], {
+        cwd: dir, stdio: 'ignore', windowsHide: true,
+        env: { ...process.env, AGY_CODEX_DATA_DIR: dir, AGY_CODEX_DISABLE_CDP: '1', CODEX_BIN: process.execPath, FIXTURE_NAME: name },
+      });
+      children.push({ child, exited: once(child, 'exit') });
+      return child;
+    };
+    try {
+      const first = launch('first');
+      await until(() => existsSync(join(dir, 'first-reaping')));
+      const second = launch('second');
+      await until(() => existsSync(join(dir, 'second-started')));
+      await delay(160);
+      writeFileSync(join(dir, 'first-release'), '');
+      await until(() => existsSync(paths.leaseFile));
+      assert.equal(readJson(paths.leaseFile).pid, first.pid);
+      writeFileSync(join(dir, 'second-release'), '');
+      await until(() => second.exitCode !== null || readJson(paths.leaseFile).pid !== first.pid);
+      assert.equal(readJson(paths.leaseFile).pid, first.pid);
+      assert.equal(readJson(paths.lockFile).pid, first.pid);
+      assert.equal(second.exitCode, 0);
+    } finally {
+      for (const name of ['first', 'second']) writeFileSync(join(dir, name + '-release'), '');
+      for (const { child } of children) if (child.exitCode === null && !child.signalCode) child.kill();
+      await Promise.all(children.map(({ exited }) => exited));
+    }
+  });
+});
+
 test('two IDE windows displaying the same conversation receive only the running job attributable to each window', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -5686,6 +6367,13 @@ test('capsule pushes, reads and click receipts use only the target window withou
       for (const path of ['/api/storage/retention', '/api/history/pin']) {
         await assert.rejects(srv.dispatchCapsuleApi(token, 'POST', path, {}, {}), { statusCode: 403 });
       }
+      const started = deferred(), finish = deferred();
+      t.mock.method(hub, 'getModelsAndQuota', async () => { started.resolve(); await finish.promise; });
+      const refresh = srv.dispatchCapsuleApi(token, 'POST', '/api/refresh', {}, scope);
+      await started.promise;
+      srv.revokeCapsuleToken(token);
+      finish.resolve();
+      await assert.rejects(refresh, { statusCode: 403 });
     } finally { await injector.dispose(); await hub.shutdown(); }
   });
 });
@@ -5890,19 +6578,42 @@ test('the Sidecar pins history and reclaims only the confirmed preview while sum
     const cid = 'ui-history';
     for (const id of ['keep', 'trim']) {
       hub.store.createJob({ conversationId: cid, jobId: id, prompt: id });
-      hub.store.finishJob(id, { status: 'completed', responseText: 'summary ' + id });
+      hub.store.finishJob(id, { status: 'completed', responseText: 'summary ' + id, threadId: 'thread-' + id });
     }
     const panel = mountSidecarFixture(hub, cid, { nativeDialog: true });
     const { node } = panel;
     try {
       await panel.flush();
       await panel.showTab('history');
-      const pinButton = node('hist-list-slot').querySelectorAll('[data-pin-job]').find((b) => b.getAttribute('data-pin-job') === 'keep');
+      const list = node('hist-list-slot');
+      assert.equal(node('hist-inspector-slot').innerHTML, '');
+      assert.equal(list.classList.contains('has-selection'), false);
+      const styles = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/styles.css'), 'utf8');
+      assert.doesNotMatch(styles, /#hist-list-slot\s*\{[^}]*max-height:\s*(?:\d|min\(|clamp\()/);
+      assert.match(styles, /#hist-list-slot\.has-selection\s*\{[^}]*max-height:/);
+      const entries = list.querySelectorAll('.history-entry');
+      assert.equal(entries.length, 2);
+      for (const entry of entries) {
+        const id = entry.querySelector('[data-hist-id]').getAttribute('data-hist-id');
+        const actions = entry.querySelector('.history-row-actions');
+        const pin = actions.querySelector('[data-pin-job]');
+        const menu = actions.querySelector('.history-actions');
+        assert.equal(pin.parentElement, actions);
+        assert.equal(menu.parentElement, actions);
+        assert.equal(pin.getAttribute('data-pin-job'), id);
+        assert.equal(pin.getAttribute('data-owner'), cid);
+        assert.equal(pin.getAttribute('aria-pressed'), 'false');
+        assert.equal(pin.textContent, '固定');
+        assert.equal(menu.getAttribute('data-detail-key'), 'thread-menu:' + id);
+        assert.deepEqual(menu.querySelectorAll('[data-thread-action]').map((button) => button.getAttribute('data-job')), [id, id]);
+      }
+      const pinButton = list.querySelector('[data-pin-job="keep"]');
       const click = new Event('click');
       Object.defineProperty(click, 'target', { value: { closest: (sel) => sel === '[data-pin-job]' ? pinButton : null } });
       node('hist-list-slot').dispatchEvent(click);
       await panel.flush();
-      assert.match(node('hist-list-slot').innerHTML, /data-pin-job="keep" aria-pressed="true"[^>]*>取消固定/);
+      assert.match(list.innerHTML, /data-pin-job="keep" aria-pressed="true"[^>]*>已固定/);
+      assert.equal(node('hist-inspector-slot').innerHTML, '');
       await panel.showTab('settings');
       const input = node('retention-limit');
       input.value = '0';
@@ -5927,8 +6638,17 @@ test('the Sidecar pins history and reclaims only the confirmed preview while sum
       Object.defineProperty(select, 'target', { value: { closest: (sel) => sel === '[data-hist-id]' ? { getAttribute: () => 'trim' } : null } });
       node('hist-list-slot').dispatchEvent(select);
       await panel.flush();
+      assert.equal(node('hist-list-slot').classList.contains('has-selection'), true);
       assert.match(node('hist-inspector-slot').innerHTML, /仅存历史摘要[\s\S]+summary trim/);
       assert.doesNotMatch(node('hist-inspector-slot').innerHTML, /加载失败/);
+      const collapse = node('hist-inspector-slot').querySelector('.reply-head').querySelector('#hist-collapse-detail');
+      assert.equal(collapse.textContent, '收起详情');
+      collapse.dispatchEvent(new Event('click'));
+      await panel.poll();
+      assert.equal(node('hist-list-slot').classList.contains('has-selection'), false);
+      assert.equal(node('hist-inspector-slot').innerHTML, '');
+      assert.equal(node('live-control-slot').innerHTML, '');
+      assert.equal(panel.document.activeElement.getAttribute('data-hist-id'), 'trim');
     } finally { await hub.shutdown(); }
   });
 });
@@ -6184,6 +6904,15 @@ test('Diff parsing is lazy and shared by redraw, copy and expansion until the te
   });
 });
 
+test('panel, capsule, connection messages and usage guides use the on-demand labels', () => {
+  for (const file of ['sidecars/panel/web/app.js', 'sidecars/panel/overlay-client.js', 'lib/hub-service.mjs',
+    'README.md', 'rules/AGENTS.md', 'skills/codex-bridge/SKILL.md']) {
+    const source = readFileSync(join(PLUGIN_ROOT, file), 'utf8');
+    assert.match(source, /按需分配/, file);
+    assert.doesNotMatch(source, /由 Gemini 智能选择|智能选模|智能调档|智能≤/, file);
+  }
+});
+
 test('the installed rule and skill share the complete dispatch decision table', () => {
   const docs = ['rules/AGENTS.md', 'skills/codex-bridge/SKILL.md'].map((file) => readFileSync(join(PLUGIN_ROOT, file), 'utf8'));
   const tables = docs.map((doc) => doc.match(/## 调度决策表\r?\n\r?\n((?:\|[^\r\n]*\r?\n?)+)/)?.[1].trim());
@@ -6219,6 +6948,101 @@ test('failed initial detail and interrupted archive commits preserve the manifes
     const restarted = new BridgeStore(dir);
     assert.equal(restarted.getJob('retry').responseText, 'durable reply');
     assert.equal(restarted.listConversationHistory('scope').length, 1);
+  });
+});
+
+test('a locked archive index releases live jobs and retries the original result without losing recovery intents', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const { store } = hub;
+    mockJobRpc(t, hub, async (method, p) => {
+      if (method !== 'turn/start') return { thread: { id: p.threadId || 'archive-thread' } };
+      hub.client.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: p.threadId, turnId: 'T', delta: 'first reply' } });
+      return completeTestTurn(hub, p.threadId, 'T');
+    });
+    await hub.updateConversationState('chat', configA);
+    const lock = t.mock.method(store, '_writeHistory', () => { throw Object.assign(new Error('index occupied'), { code: 'EBUSY' }); });
+    try {
+      const result = await hub.startAndWaitJob({ cwd: dir, conversationId: 'chat', sessionKey: 'session', prompt: 'fixture' });
+      assert.equal(result.status, 'completed');
+      assert.equal(result.response, 'first reply');
+      assert.equal(result.fullResponseFile, null);
+      assert.equal(result.archivePending, true);
+      assert.equal(store.activeJobCount, 0);
+      assert.deepEqual(store.listActiveJobs(), []);
+      assert.equal(hub._threadOwners.size + hub._sessionOwners.size + hub._jobRuntime.size, 0);
+      store.createJob({ jobId: 'other', conversationId: 'chat' });
+      assert.deepEqual(new Set(readJson(store.paths.activeJobsFile).jobIds), new Set(['other', result.jobId]));
+      assert.equal(store.previewRetention(0).fileCount, 0);
+      lock.mock.restore();
+      store.finishJob('other', { status: 'completed' });
+      await until(() => readJson(store.paths.activeJobsFile).jobIds.length === 0);
+      const saved = await hub.waitJob(result.jobId);
+      assert.equal(readJson(saved.fullResponseFile).responseText, 'first reply');
+      assert.equal(saved.error, null);
+      assert.deepEqual(readdirSync(store.paths.pendingJobsDir), []);
+      assert.equal(store.listConversationHistory('chat').length, 2);
+    } finally { lock.mock.restore(); await hub.shutdown(); }
+  });
+});
+
+test('boot serves staged results and interrupted jobs while their history index is still occupied', async (t) => {
+  await withTempDir(async (dir) => {
+    const before = new BridgeStore(dir);
+    const paths = before.paths;
+    const original = before.createJob({ jobId: 'legacy-staged', conversationId: 'locked' });
+    before.createJob({ jobId: 'crashed', conversationId: 'locked' });
+    before.createJob({ jobId: 'other', conversationId: 'free' });
+    const legacyStage = join(paths.jobsDir, 'legacy-staged.json.pending');
+    writeJsonFixture(legacyStage, { ...original, status: 'completed', responseText: 'first reply', finishedAt: new Date().toISOString() });
+    const index = getConversationStoragePaths(dir, 'locked').historyFile;
+    const write = BridgeStore.prototype._writeHistory;
+    const lock = t.mock.method(BridgeStore.prototype, '_writeHistory', function (file, rows) {
+      if (file === index) throw Object.assign(new Error('occupied index'), { code: 'EBUSY' });
+      return write.call(this, file, rows);
+    });
+    let store;
+    try {
+      store = new BridgeStore(dir);
+      assert.equal(store.getJob('legacy-staged').responseText, 'first reply');
+      assert.equal(store.getJob('crashed').status, 'interrupted');
+      assert.equal(store.getJob('other').archivePending, undefined);
+      assert.deepEqual([store.pendingArchiveCount, store.activeJobCount], [2, 0]);
+      store.createJob({ jobId: 'live-now', conversationId: 'free' });
+      assert.deepEqual(readJson(paths.activeJobsFile).jobIds.sort(), ['crashed', 'legacy-staged', 'live-now']);
+    } finally { lock.mock.restore(); }
+    await until(() => store.pendingArchiveCount === 0);
+    assert.equal(existsSync(legacyStage), false);
+    assert.deepEqual(readJson(paths.activeJobsFile).jobIds, ['live-now']);
+    assert.equal(store.getJob('legacy-staged').responseText, 'first reply');
+    assert.equal(store.listConversationHistory('locked').length, 2);
+  });
+});
+
+test('clearing history keeps the row and last result of an occupied detail available for retry', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const { store } = hub;
+    const api = new HttpBridgeServer({ hub });
+    for (const jobId of ['free', 'busy']) {
+      store.createJob({ jobId, conversationId: 'chat' });
+      store.finishJob(jobId, { status: 'failed', error: jobId });
+    }
+    const remove = fs.rmSync;
+    const lock = t.mock.method(fs, 'rmSync', (file, opts) => {
+      if (file === join(store.paths.jobsDir, 'busy.json')) throw Object.assign(new Error('occupied'), { code: 'EBUSY' });
+      return remove(file, opts);
+    });
+    syncBuiltinESMExports();
+    const clear = () => api.dispatchApi('POST', '/api/history/clear', {}, { conversationId: 'chat' });
+    try {
+      assert.deepEqual(await clear(), { ok: true, clearedCount: 1, failedCount: 1 });
+      assert.deepEqual(store.listHistory().map((row) => row.jobId), ['busy']);
+      assert.equal(store.getConversationState('chat').lastResult.status, 'failed');
+    } finally { lock.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual(await clear(), { ok: true, clearedCount: 1 });
+    assert.equal(store.getConversationState('chat').lastResult, null);
+    await hub.shutdown();
   });
 });
 

@@ -2,7 +2,7 @@
  * @fileoverview Single-leader Control Hub daemon hosting CodexBridgeHub, HttpBridgeServer, and CDP capsule injector.
  */
 
-import { closeSync, existsSync, openSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CdpCapsuleInjector } from './lib/cdp-injector.mjs';
@@ -23,6 +23,49 @@ const paths = getBridgePaths(DATA_DIR);
 ensurePrivateDataDir(paths.dataDir);
 ensureDirSync(paths.clientsDir);
 
+function removeEmptyDirectory(dir) {
+  try { rmdirSync(dir); }
+  catch (err) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EBUSY', 'EPERM'].includes(err.code)) throw err;
+  }
+}
+
+// Serialize the stale check and unlink. An exclusive create alone cannot stop a
+// second reaper from unlinking the new leader after both observed the dead PID.
+function reapStaleLockSync() {
+  const guard = paths.lockFile + '.reap';
+  const staged = mkdtempSync(join(paths.dataDir, '.hub-reap-'));
+  const owner = String(process.pid);
+  let owned = staged;
+  try {
+    writeFileSync(join(staged, owner), '', { mode: 0o600 });
+    try {
+      // A nonempty directory is published atomically and cannot be replaced by rename.
+      renameSync(staged, guard);
+      owned = guard;
+    } catch (err) {
+      if (!['ENOTEMPTY', 'EEXIST', 'EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+      let owners;
+      try { owners = readdirSync(guard); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+      for (const pid of owners) {
+        if (/^\d+$/.test(pid) && !isProcessAlive(pid)) rmSync(join(guard, pid), { force: true });
+      }
+      removeEmptyDirectory(guard);
+      return;
+    }
+    let raw;
+    try { raw = readFileSync(paths.lockFile, 'utf8'); } catch (err) { if (err.code === 'ENOENT') return; throw err; }
+    let lock;
+    try { lock = JSON.parse(raw); } catch { /* An interrupted wx write can be empty. */ }
+    if (isProcessAlive(lock?.pid)) return;
+    if (!lock && Date.now() - statSync(paths.lockFile).mtimeMs < 2500) return;
+    rmSync(paths.lockFile, { force: true });
+  } finally {
+    rmSync(join(owned, owner), { force: true });
+    removeEmptyDirectory(owned);
+  }
+}
+
 function acquireLeaderLockSync() {
   const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now() });
   for (let attempt = 0; attempt < 25; attempt++) {
@@ -35,7 +78,7 @@ function acquireLeaderLockSync() {
       }
       return true;
     } catch (err) {
-      if (err?.code !== 'EEXIST') break;
+      if (err?.code !== 'EEXIST') throw err;
       const existing = readJsonSafeSync(paths.lockFile, null);
       if (existing?.pid && existing.pid !== process.pid && isProcessAlive(existing.pid)) {
         // Another live daemon owns hub.lock (maybe still warming up httpBridge); wait briefly or exit cleanly
@@ -48,31 +91,15 @@ function acquireLeaderLockSync() {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
         continue;
       }
-      // Guard against deleting a brand-new 0-byte 'wx' lock while its owner is writing the PID
-      if (!existing) {
-        try {
-          if (Date.now() - statSync(paths.lockFile).mtimeMs < 2500) {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-            continue;
-          }
-        } catch {
-          // ignore
-        }
-      }
-      // Stale or corrupt lock file from a dead process: remove and retry atomic 'wx'
       try {
-        rmSync(paths.lockFile, { force: true });
-      } catch {
-        // ignore
+        reapStaleLockSync();
+      } catch (error) {
+        if (!['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
       }
+      if (existsSync(paths.lockFile)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
     }
   }
-  const existing = readJsonSafeSync(paths.lockFile, null);
-  if (existing?.pid && existing.pid !== process.pid && isProcessAlive(existing.pid)) {
-    return false;
-  }
-  writeJsonAtomicSync(paths.lockFile, { pid: process.pid, startedAt: Date.now() });
-  return true;
+  return false;
 }
 
 if (!acquireLeaderLockSync()) {
@@ -120,16 +147,8 @@ async function shutdown(code = 0) {
   } catch {
     // ignore
   }
-  try {
-    await httpBridge.stop();
-  } catch {
-    // ignore
-  }
-  try {
-    await hub.shutdown();
-  } catch {
-    // ignore
-  }
+  // Closing the listener waits for in-progress HTTP calls, including codex_wait.
+  await Promise.allSettled([httpBridge.stop(), hub.shutdown()]);
   try {
     const curLease = readJsonSafeSync(paths.leaseFile, null);
     if (curLease?.pid === process.pid) rmSync(paths.leaseFile, { force: true });
@@ -201,7 +220,7 @@ const clientWatchTimer = setInterval(() => {
       updatedAt: Date.now(),
     });
 
-    if (liveClients || hub.store.activeJobCount) {
+    if (liveClients || hub.store.activeJobCount || hub.store.pendingArchiveCount) {
       idleSince = null;
     } else {
       const now = Date.now();

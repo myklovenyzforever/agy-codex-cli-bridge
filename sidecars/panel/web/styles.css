@@ -176,7 +176,6 @@ input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var
 }
 .segments button:hover { color: var(--cb-text); }
 .segments [aria-pressed="true"] { background: var(--cb-float); color: var(--cb-text); box-shadow: 0 1px 3px rgb(0 0 0 / 12%); }
-.default-options { gap: 7px 14px; }
 .control-foot { border-top: 1px solid var(--cb-rule); padding-top: 8px; }
 .config-source { margin-top: -6px; }
 .config-source strong { font-weight: 500; color: var(--cb-secondary-text); }
@@ -284,9 +283,13 @@ details[open] > summary > .tl-chevron { transform: rotate(90deg); }
 .list-item { display: grid; gap: 3px; min-width: 0; padding: 8px; text-align: start; border: 0; border-radius: 6px; background: transparent; }
 button.list-item:hover, button.list-item.selected { background: var(--cb-surface); }
 #mon-active-slot, .conv-group-body, #hist-list-slot { display: grid; min-width: 0; gap: 4px; }
-#hist-list-slot { max-height: 360px; overflow: auto; }
+#hist-list-slot.has-selection { max-height: min(38vh, 320px); overflow: auto; }
 .conv-group-head { padding: 8px 2px; overflow-wrap: anywhere; }
 .conv-group-head > * { margin-inline-end: 4px; }
+.history-entry { display: grid; min-width: 0; }
+.history-entry + .history-entry { border-top: 1px solid var(--cb-rule); }
+.history-row-actions { display: flex; align-items: flex-start; gap: 8px; padding: 0 8px 4px; }
+.history-row-actions > .btn { flex: none; padding: 2px 5px; font-size: 12px; }
 .history-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; }
 .thread-item { padding-inline: 0; }
 .thread-item + .thread-item { border-top: 1px solid var(--cb-rule); border-radius: 0; }
@@ -304,8 +307,9 @@ button.list-item:hover, button.list-item.selected { background: var(--cb-surface
 .live-controls { display: grid; gap: 6px; }
 #live-action { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-error { color: var(--cb-error-text); }
-.draft-config > summary, .history-actions > summary { color: var(--cb-muted); padding-block: 5px; }
-.history-actions { margin-inline-start: 8px; font-size: 12px; }
+.draft-config > summary { color: var(--cb-muted); padding-block: 5px; }
+.history-actions { min-width: 0; font-size: 12px; }
+.history-actions > summary { color: var(--cb-muted); padding-block: 3px; }
 .history-page { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--cb-muted); }
 .badge.neutral { color: var(--cb-secondary-text); background: var(--cb-surface); }
 .scroll-fab {

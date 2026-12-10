@@ -62,11 +62,8 @@ export class HubClient {
   }
 
   async ensureHub() {
-    this.registerClient();
-    const existing = await this._pingLease(readJsonSafeSync(this.paths.leaseFile, null));
-    if (existing) return existing;
-
     if (this._ensuring) return this._ensuring;
+    if (!existsSync(this.clientFile)) this.registerClient();
     this._ensuring = this._spawnAndWaitHub().finally(() => {
       this._ensuring = null;
     });
@@ -74,7 +71,7 @@ export class HubClient {
   }
 
   async _spawnAndWaitHub() {
-    // Double check right before spawning
+    // Concurrent callers share the lease probe as well as any cold start.
     const recheck = await this._pingLease(readJsonSafeSync(this.paths.leaseFile, null));
     if (recheck) return recheck;
 

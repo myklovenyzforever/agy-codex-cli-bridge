@@ -333,8 +333,10 @@
       const id = `ov_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const timer = setTimeout(() => {
         cfg.rpcPending.delete(id);
+        const queued = cfg.rpcQueue.findIndex((req) => req.id === id);
+        if (queued >= 0) cfg.rpcQueue.splice(queued, 1);
         reject(new Error('Bridge request timeout'));
-      }, 6000);
+      }, path === '/api/refresh' ? 75_000 : 6000);
       cfg.rpcPending.set(id, { timer, resolve, reject });
       cfg.rpcQueue.push({ id, path, method, body });
     });
@@ -772,10 +774,10 @@
       .find((value) => value && value !== AGENT_AUTO) || 'auto';
     const idleSmartModel = !active && smartModel;
     const idleSmartEffort = !active && smartEffort;
-    const mName = idleSmartModel ? '智能' : shortModel(model);
-    const effortTag = idleSmartEffort ? `智能≤${cap}` : effort;
-    const modelTitle = idleSmartModel ? '由 Gemini 智能选择' : model;
-    const effortTitle = idleSmartEffort ? `由 Gemini 智能选择（最高 ${cap}）` : effort;
+    const mName = idleSmartModel ? '按需' : shortModel(model);
+    const effortTag = idleSmartEffort ? `按需≤${cap}` : effort;
+    const modelTitle = idleSmartModel ? '按需分配' : model;
+    const effortTitle = idleSmartEffort ? `按需分配（最高 ${cap}）` : effort;
     const qPri = state.quota?.primary;
     const qSec = state.quota?.secondary;
     const qPriRemaining = qPri?.remainingPercent;

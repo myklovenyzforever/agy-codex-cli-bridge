@@ -106,7 +106,7 @@ function inspectPlugin(dir, fail) {
   return coreFiles;
 }
 
-async function runDoctor(dir, installedDir, verifiedFiles) {
+async function runDoctor(dir, installedDir, { verifiedFiles, requireLiveHealth = true } = {}) {
   let healthy = true;
   function fail(message) {
     console.error(`[doctor] ${message}`);
@@ -151,7 +151,7 @@ async function runDoctor(dir, installedDir, verifiedFiles) {
   console.log('[doctor] 胶囊可注入（WebSocket/CDP） · ' + (capsule?.injectable === true ? '是' : capsule?.injectable === false ? '否' : '未验证')
     + ' · ' + (capsule?.reason || (hubReached ? 'Hub 尚未提供探测结果' : '等待 Hub 与 AGY 主窗口')));
 
-  if (capsule?.injectable === false) healthy = false;
+  if (requireLiveHealth && capsule?.injectable === false) healthy = false;
 
   if (installedDir && dir !== installedDir && existsSync(installedDir)) {
     const installed = inspectPlugin(installedDir, fail);
@@ -307,7 +307,8 @@ async function installPlugin() {
     const verified = inspectPlugin(staged, (message) => { throw new Error(message); });
     const desired = await fileManifest(staged, undefined, verified);
     verifyManifest(await fileManifest(SOURCE_ROOT, entries), desired, 'Staged entry differs from source');
-    if (!await runDoctor(staged, null, verified)) throw new Error('Installation check failed');
+    // The running Hub belongs to the old installation while the replacement is staged.
+    if (!await runDoctor(staged, null, { verifiedFiles: verified, requireLiveHealth: false })) throw new Error('Installation check failed');
     if (existsSync(TARGET_DIR)) {
       preserveInstalled(TARGET_DIR, staged, desired);
       try { renameSync(TARGET_DIR, previous); }

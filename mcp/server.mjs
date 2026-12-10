@@ -232,7 +232,7 @@ async function handleToolCall(name, args = {}) {
         if (args[key]) qs.set(key, args[key]);
       }
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
-      return hubClient.callApi(`/api/models${suffix}`, { method: 'GET', timeoutMs: 25_000 });
+      return hubClient.callApi(`/api/models${suffix}`, { method: 'GET' });
     }
     case 'codex_run': {
       return hubClient.callApi('/api/run', { method: 'POST', body: args, timeoutMs: 145_000 });
@@ -241,7 +241,7 @@ async function handleToolCall(name, args = {}) {
       return hubClient.callApi('/api/wait', { method: 'POST', body: args, timeoutMs: 145_000 });
     }
     case 'codex_sessions': {
-      return hubClient.callApi('/api/thread', { method: 'POST', body: args, timeoutMs: 30_000 });
+      return hubClient.callApi('/api/thread', { method: 'POST', body: args });
     }
     case 'codex_read_slice': {
       return readFileSlice(args.path, { startLine: args.startLine, endLine: args.endLine, encoding: args.encoding });

@@ -75,6 +75,8 @@ app.page('/logo.svg', () => {
 });
 
 const GET_ROUTES = ['/api/state', '/api/job', '/api/history', '/api/storage/retention'];
+// These calls can wait for app-server initialization and a subsequent live RPC.
+const APP_SERVER_ROUTES = new Set(['/api/settings', '/api/sync-config', '/api/refresh', '/api/test-connection', '/api/steer', '/api/cancel', '/api/thread']);
 const POST_ROUTES = [
   '/api/settings',
   '/api/access',
@@ -113,7 +115,7 @@ for (const route of POST_ROUTES) {
     return hubClient.callApi(route, {
       method: 'POST',
       body: data,
-      timeoutMs: 30_000,
+      timeoutMs: APP_SERVER_ROUTES.has(route) ? undefined : 30_000,
     });
   }, 'POST');
 }

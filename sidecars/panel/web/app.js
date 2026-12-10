@@ -8,8 +8,8 @@ import { splitUnifiedDiff } from './unified-diff.mjs';
 (() => {
 const rootEl = document.getElementById('app');
 const AGENT_AUTO = 'agent';
-const AUTO_MODEL_LABEL = '智能选模';
-const AUTO_EFFORT_LABEL = '智能调档 (≤max)';
+const AUTO_MODEL_LABEL = '按需分配';
+const AUTO_EFFORT_LABEL = '按需分配 (≤max)';
 const PENDING_NEW_KEY = Symbol('new conversation');
 
 function sidecarSearchParams() {
@@ -246,9 +246,9 @@ function isNearTop(el, threshold = 36) {
 
 function primaryScrollBoxes() {
   const boxes = Array.from(document.querySelectorAll?.('[data-scroll-key^="reply-pre:"]') || []);
-  if (activeTab === 'history' && !manualSelectedJobId) {
+  if (activeTab === 'history') {
     const list = document.getElementById('hist-list-slot');
-    if (list) boxes.push(list);
+    if (list?.classList.contains('has-selection')) boxes.push(list);
   }
   return boxes.filter((box) => box.clientHeight > 0);
 }
@@ -579,11 +579,16 @@ async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
+function isMissingRoute(err) {
+  const status = err?.statusCode ?? err?.status;
+  return status == null ? /\b404\b/.test(err?.message || '') : status === 404;
+}
+
 async function updateAccessApi(accessPayload) {
   try {
     return await api('/api/access', { method: 'POST', body: accessPayload });
   } catch (err) {
-    if (!accessPayload.pendingNewConversation && !accessPayload.claimPendingNew && String(err?.message || '').includes('404')) {
+    if (!accessPayload.pendingNewConversation && !accessPayload.claimPendingNew && isMissingRoute(err)) {
       return api('/api/settings', { method: 'POST', body: { access: accessPayload } });
     }
     throw err;
@@ -831,7 +836,7 @@ async function testPanelConnection(event) {
   const button = event.currentTarget;
   if (button.disabled) return;
   const cid = getCurrentConvId();
-  const request = { method: 'POST', body: { conversationId: cid || undefined } };
+  const request = { method: 'POST', body: { conversationId: cid || undefined, windowId } };
   button.disabled = true;
   button.setAttribute('aria-busy', 'true');
   button.classList.remove('is-ok', 'is-err');
@@ -839,10 +844,9 @@ async function testPanelConnection(event) {
   try {
     let result;
     try {
-      result = await api('/api/test-connection', { ...request, body: { ...request.body, windowId } });
+      result = await api('/api/test-connection', request);
     } catch (err) {
-      const status = err?.statusCode ?? err?.status;
-      if (status !== 404 && (status != null || !/\b404\b/.test(err?.message || ''))) throw err;
+      if (!isMissingRoute(err)) throw err;
       // A running Sidecar can still have the old route table.
       const startedAt = Date.now();
       const refreshed = await api('/api/refresh', request);
@@ -1059,7 +1063,7 @@ const sandboxChoices = [
 function modelOptions(selected) {
   const models = (state.models || []).filter((m) => m.id !== AGENT_AUTO);
   if (selected && selected !== AGENT_AUTO && !models.some((m) => m.id === selected)) models.push({ id: selected });
-  const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>由 Gemini 智能选择（按任务匹配模型）</option>`;
+  const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>${AUTO_MODEL_LABEL}</option>`;
   return auto + models.map((m) => `<option value="${esc(m.id)}" ${m.id === selected ? 'selected' : ''}>${esc(m.displayName || m.id)}${m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}k)` : ''}</option>`).join('');
 }
 
@@ -1068,7 +1072,7 @@ function effortOptions(model, selected) {
   const supported = meta?.supportedReasoningEfforts?.filter((effort) => effort !== AGENT_AUTO);
   const efforts = new Set(supported?.length ? supported : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
   if (selected && selected !== AGENT_AUTO) efforts.add(selected);
-  const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>由 Gemini 智能选择（按难度调档 · 最高 max）</option>`;
+  const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>按需分配（最高 max）</option>`;
   return auto + [...efforts].map((ef) => `<option value="${esc(ef)}" ${ef === selected ? 'selected' : ''}>${esc(ef)}${meta?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}</option>`).join('');
 }
 
@@ -1209,7 +1213,7 @@ async function refreshPanelQuota() {
   refreshingQuota = true;
   updateQuotaRefreshButton();
   try {
-    const res = await api('/api/refresh', { method: 'POST', body: { conversationId: cid || undefined } });
+    const res = await api('/api/refresh', { method: 'POST', body: { conversationId: cid || undefined, windowId } });
     if (res.quota !== undefined) state.quota = res.quota;
     if (getCurrentConvId() === cid) {
       for (const key of ['models', 'configDefaults', 'effectiveDefaults', 'health', 'diagnostics']) {
@@ -1350,7 +1354,7 @@ function renderChanges(job) {
 
 function renderJobInspectorHtml(job, emptyMessage) {
   if (!job) {
-    return `<section class="empty-state">${lineIcon('message')}<span>${esc(emptyMessage)}</span></section>`;
+    return emptyMessage ? `<section class="empty-state">${lineIcon('message')}<span>${esc(emptyMessage)}</span></section>` : '';
   }
 
   const running = job.status === 'running';
@@ -1609,7 +1613,10 @@ function renderJobInspectorHtml(job, emptyMessage) {
       <div>
         <div class="row reply-head">
           <div class="card-title">${running ? '实时回复' : 'Codex 最终回复'} (${replyText.length} 字)</div>
-          <button type="button" class="btn reply-view-toggle" id="btn-reply-view" aria-pressed="${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw'}">${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw' ? '渲染视图' : '原始文本'}</button>
+          <div class="row">
+            <button type="button" class="btn reply-view-toggle" id="btn-reply-view" aria-pressed="${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw'}">${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw' ? '渲染视图' : '原始文本'}</button>
+            ${activeTab === 'history' ? '<button type="button" class="btn" id="hist-collapse-detail">收起详情</button>' : ''}
+          </div>
         </div>
         ${replyText ? renderReplyViewHtml(job, replyText) : `<span class="muted">${running ? '等待 Codex 响应…' : '本次任务没有回复正文'}</span>`}
       </div>
@@ -1703,7 +1710,7 @@ async function syncToml(cid) {
     const res = await api('/api/sync-config', { method: 'POST', body: { conversationId: cid || undefined } });
     if (res.configDefaults) state.configDefaults = res.configDefaults;
     if (res.synced) showToast('已将具体配置同步到 ~/.codex/config.toml');
-    else if (res.reason === 'no_concrete_model_or_effort') showToast('智能选择模式仅保存在插件内，无需写入 config.toml');
+    else if (res.reason === 'no_concrete_model_or_effort') showToast('按需分配模式仅保存在插件内，无需写入 config.toml');
     else showToast('没有可写入的模型或档位');
     await pollState(true);
   } catch (err) {
@@ -1751,6 +1758,12 @@ function bindControlBarEvents(cid) {
 }
 
 function bindInspectorEvents(job) {
+  document.getElementById('hist-collapse-detail')?.addEventListener('click', () => {
+    manualSelectedJobId = null;
+    renderActiveTab(true);
+    const list = document.getElementById('hist-list-slot');
+    list.querySelector(`[data-hist-id="${CSS.escape(job.jobId)}"]`)?.focus();
+  });
   document.getElementById('btn-copy-prompt')?.addEventListener('click', () => {
     void copyText(job?.prompt || job?.promptPreview || '');
   });
@@ -2095,24 +2108,27 @@ function renderHistoryCard(row) {
   ].filter(Boolean).join(' · ');
   const result = threadResults.get(row.jobId);
   const key = 'thread-menu:' + row.jobId;
-  const pin = row.status !== 'running'
-    ? `<button type="button" class="btn ghost" data-pin-job="${esc(row.jobId)}" aria-pressed="${Boolean(row.pinned)}" data-owner="${esc(row.conversationId || '__unassigned__')}">${row.pinned ? '取消固定' : '固定记录'}</button>` : '';
   const actionButton = (action, label) => `<button type="button" class="btn ghost" data-thread-action="${action}" data-job="${esc(row.jobId)}" ${threadActions.has(row.jobId) ? 'disabled' : ''}>${label}</button>`;
-  return `
-    <button type="button" class="list-item ${row.jobId === manualSelectedJobId ? 'selected' : ''}" data-hist-id="${esc(row.jobId)}">
-      <span class="row row-between">
-        <span><strong>${esc(row.model || 'default')}</strong> · <span class="muted">${esc(row.reasoningEffort || '')}</span></span>
-        <span class="badge ${badge}">${esc(phaseZh(row.status))} · ${row.status === 'running' ? `<span data-live-dur="${esc(row.jobId)}" data-base-dur="${Number(row.durationMs) || 0}">${fmtDur(row.durationMs)}</span>` : fmtDur(row.durationMs)}</span>
-      </span>
-      <span class="muted truncate">${esc(row.promptPreview || '')}</span>
-      <span class="history-meta">${time ? `<span>${esc(time)}</span>` : ''}${clues ? `<span>${esc(clues)}</span>` : ''}</span>
-    </button>
-    ${pin}
-    ${row.status === 'completed' && row.threadId ? `<details class="history-actions" data-detail-key="${esc(key)}" ${isDetailOpen(key) ? 'open' : ''}>
+  const threadMenu = row.status === 'completed' && row.threadId ? `<details class="history-actions" data-detail-key="${esc(key)}" ${isDetailOpen(key) ? 'open' : ''}>
       <summary>线程操作</summary><div class="muted">工作区 ${esc(row.cwd || '未知')}</div>
       ${actionButton('read', '继续此线程')} ${actionButton('fork', '从此分支')}
       ${result ? `<div class="thread-guide">${result.fork ? '已创建分支 · ' : ''}${esc(result.guide)}</div>${actionButton('copy', '复制接回指引')}` : ''}
-    </details>` : ''}`;
+    </details>` : '';
+  return `
+    <div class="history-entry">
+      <button type="button" class="list-item ${row.jobId === manualSelectedJobId ? 'selected' : ''}" data-hist-id="${esc(row.jobId)}">
+        <span class="row row-between">
+          <span><strong>${esc(row.model || 'default')}</strong> · <span class="muted">${esc(row.reasoningEffort || '')}</span></span>
+          <span class="badge ${badge}">${esc(phaseZh(row.status))} · ${row.status === 'running' ? `<span data-live-dur="${esc(row.jobId)}" data-base-dur="${Number(row.durationMs) || 0}">${fmtDur(row.durationMs)}</span>` : fmtDur(row.durationMs)}</span>
+        </span>
+        <span class="muted truncate">${esc(row.promptPreview || '')}</span>
+        <span class="history-meta">${time ? `<span>${esc(time)}</span>` : ''}${clues ? `<span>${esc(clues)}</span>` : ''}</span>
+      </button>
+      ${row.status !== 'running' ? `<div class="history-row-actions">
+        <button type="button" class="btn ghost" data-pin-job="${esc(row.jobId)}" aria-pressed="${Boolean(row.pinned)}" data-owner="${esc(row.conversationId || '__unassigned__')}" title="${row.pinned ? '取消固定' : '固定记录'}">${row.pinned ? '已固定' : '固定'}</button>
+        ${threadMenu}
+      </div>` : ''}
+    </div>`;
 }
 
 function renderHistoryGroups(groups, currentCid) {
@@ -2233,10 +2249,10 @@ function renderActiveTab(force = false) {
             <span id="access-quota"></span>
             <button type="button" class="switch" id="btn-toggle-codex" role="switch" aria-label="当前对话调用 Codex" aria-checked="false"><span></span></button>
           </section>
+          <div id="mon-control-slot"></div>
+          <div id="mon-active-slot"></div>
           <div id="live-control-slot"></div>
           <div id="mon-inspector-slot"></div>
-          <div id="mon-active-slot"></div>
-          <div id="mon-control-slot"></div>
         </div>
       `;
       document.getElementById('btn-toggle-codex')?.addEventListener('click', toggleConversationAccess);
@@ -2367,7 +2383,10 @@ function renderActiveTab(force = false) {
         const action = e.target.closest('[data-thread-action]');
         if (action) return void historyThreadAction(action.getAttribute('data-thread-action'), action.getAttribute('data-job'));
         const card = e.target.closest('[data-hist-id]');
-        if (card) selectJob(card.getAttribute('data-hist-id'));
+        if (card) {
+          selectJob(card.getAttribute('data-hist-id'));
+          document.getElementById('hist-collapse-detail')?.focus();
+        }
       });
       const clear = async (currentOnly) => {
         const target = getCurrentConvId();
@@ -2390,7 +2409,7 @@ function renderActiveTab(force = false) {
           resetHistoryPages();
           const cleared = Number(res?.clearedCount);
           showToast(Number.isFinite(cleared) && cleared >= 0
-            ? `已清理 ${cleared} 条调用记录`
+            ? `已清理 ${cleared} 条调用记录${res.failedCount ? `，${res.failedCount} 条文件被占用，可稍后重试` : ''}`
             : currentOnly ? '当前对话历史已清空' : '全部历史已清空');
           await pollState(true);
         } catch (err) {
@@ -2405,6 +2424,9 @@ function renderActiveTab(force = false) {
 
     const groups = visibleGroups().filter((g) => historyScope !== 'current' || g.conversationId === cid);
     const rows = groups.flatMap((g) => [...g.activeJobs, ...g.history]);
+    const selected = rows.find((r) => r.jobId === manualSelectedJobId);
+    const listSlot = document.getElementById('hist-list-slot');
+    toggleClass(listSlot, 'has-selection', Boolean(selected));
     const count = groups.reduce((total, g) => total + g.historyCount + g.activeJobs.length, 0);
     const histTitle = document.getElementById('hist-title');
     if (histTitle) histTitle.textContent = `调用记录 (${count})`;
@@ -2415,11 +2437,10 @@ function renderActiveTab(force = false) {
       const listHtml = groups.length === 0
         ? '<div class="muted">暂无符合条件的调用记录</div>'
         : renderHistoryGroups(groups, cid);
-      if (patchSlotHtml(document.getElementById('hist-list-slot'), listHtml)) lastHistListSig = listSig;
+      if (patchSlotHtml(listSlot, listHtml)) lastHistListSig = listSig;
     }
 
-    const selected = rows.find((r) => r.jobId === manualSelectedJobId);
-    renderInspector('hist-inspector-slot', selected, force, '选择上方的一条调用记录可查看完整详情。');
+    renderInspector('hist-inspector-slot', selected, force);
     return;
   }
 
@@ -2434,28 +2455,17 @@ function renderActiveTab(force = false) {
     const selectedTheme = pendingTheme ?? s.uiTheme ?? 'auto';
     const selectedDock = selectedDefaultCapsuleDockMode(s);
     const diag = state.diagnostics || {};
-    const sig = JSON.stringify({ activeTab, cid, models: state.models, config: state.configDefaults, s, diag, health: state.health, threads: state.threads, quota: state.quota });
+    const sig = JSON.stringify({ activeTab, cid, s, diag, health: state.health, threads: state.threads, quota: state.quota });
     if (!force && sig === lastDynamicSig) return;
 
     const html = `
       <div class="page-stack">
         <section class="card">
-          <div class="card-head"><span class="card-title">新对话默认配置</span></div>
+          <div class="card-head"><span class="card-title">新对话默认行为</span></div>
           <div class="grid-2">
             <label>Codex 调用开关<select id="set-default-codex">
               <option value="false" ${!s.defaultCodexEnabled ? 'selected' : ''}>默认关闭</option>
               <option value="true" ${s.defaultCodexEnabled ? 'selected' : ''}>默认开启</option>
-            </select></label>
-            <label>默认模型<select id="set-default-model">
-              <option value="">跟随 config.toml (${esc(state.configDefaults?.model || 'auto')})</option>
-              ${modelOptions(s.defaultModel)}
-            </select></label>
-            <label>默认思考档位<select id="set-default-effort">
-              <option value="">跟随 config.toml (${esc(state.configDefaults?.model_reasoning_effort || 'auto')})</option>
-              ${effortOptions(s.defaultModel || state.configDefaults?.model, s.defaultReasoningEffort)}
-            </select></label>
-            <label>默认沙盒<select id="set-default-sandbox">
-              ${sandboxChoices.map(([sb, label]) => `<option value="${sb}" ${s.defaultSandbox === sb ? 'selected' : ''}>${label}</option>`).join('')}
             </select></label>
             <label>新对话悬浮胶囊<select id="set-dock" ${savingCapsuleSettings ? 'disabled' : ''}>
               <option value="dual" ${selectedDock === 'dual' ? 'selected' : ''}>顶栏显示（默认）</option>
@@ -2463,13 +2473,10 @@ function renderActiveTab(force = false) {
               <option value="sidebar" ${selectedDock === 'sidebar' ? 'selected' : ''}>默认隐藏（仅右侧面板）</option>
             </select></label>
           </div>
-          <div class="row default-options">
-            <label class="check-label" title="优先使用界面中选择的默认模型与档位"><input type="checkbox" id="set-default-lock" ${s.defaultUiLockOverride !== false ? 'checked' : ''} />默认 UI 优先</label>
-            <label class="check-label"><input type="checkbox" id="set-autosync" ${s.syncToConfigToml ? 'checked' : ''} />
-              <span>将默认模型与档位同步到 <code>config.toml</code></span>
-            </label>
-            ${!cid ? '<button type="button" class="btn ghost" id="set-sync-toml">同步默认配置到 TOML</button>' : ''}
-          </div>
+          <label class="check-label"><input type="checkbox" id="set-autosync" ${s.syncToConfigToml ? 'checked' : ''} />
+            <span>自动同步默认模型与档位到 <code>config.toml</code></span>
+          </label>
+          <small class="muted">新对话默认模型、档位与沙盒请在『监控』页调整后点击『设为默认』。</small>
         </section>
         ${renderQuotaCardHtml()}
         <section class="card">
@@ -2528,23 +2535,18 @@ function renderActiveTab(force = false) {
     `;
     if (patchSlotHtml(container, html, () => {
       bindRetentionSettings();
-      document.getElementById('set-sync-toml')?.addEventListener('click', () => syncToml(null));
-      for (const [id, key] of Object.entries({
-        'set-default-lock': 'defaultUiLockOverride', 'set-default-codex': 'defaultCodexEnabled', 'set-default-model': 'defaultModel',
-        'set-default-effort': 'defaultReasoningEffort', 'set-default-sandbox': 'defaultSandbox',
-      })) {
-        document.getElementById(id)?.addEventListener('change', async (e) => {
-          const value = key === 'defaultUiLockOverride' ? Boolean(e.target.checked)
-            : key === 'defaultCodexEnabled' ? e.target.value === 'true' : e.target.value || null;
-          try {
-            await api('/api/settings', { method: 'POST', body: { settings: { [key]: value } } });
-            showToast('新对话默认配置已更新');
-            await pollState(true);
-          } catch (err) {
-            showToast(`保存失败: ${err.message}`);
-          }
-        });
-      }
+      document.getElementById('set-default-codex')?.addEventListener('change', async (e) => {
+        const defaultCodexEnabled = e.target.value === 'true';
+        try {
+          await api('/api/settings', { method: 'POST', body: { settings: { defaultCodexEnabled } } });
+          showToast('新对话默认调用开关已更新');
+          await pollState(true);
+        } catch (err) {
+          const current = document.getElementById('set-default-codex');
+          if (current) current.value = String(Boolean(state.settings?.defaultCodexEnabled));
+          showToast(`保存失败: ${err.message}`);
+        }
+      });
       document.getElementById('set-theme')?.addEventListener('change', async (e) => {
         if (pendingTheme !== null) return;
         const select = e.currentTarget;
@@ -2575,8 +2577,22 @@ function renderActiveTab(force = false) {
         void saveCapsuleSettings({ settings: { capsuleDockMode, enableWindowOverlay: capsuleDockMode !== 'sidebar' } }, '已更新新对话的胶囊默认停靠位置');
       });
       document.getElementById('set-autosync')?.addEventListener('change', async (e) => {
-        await api('/api/settings', { method: 'POST', body: { settings: { syncToConfigToml: Boolean(e.target.checked) } } });
-        showToast('已更新全局同步开关');
+        const syncToConfigToml = Boolean(e.target.checked);
+        e.target.disabled = true;
+        try {
+          const result = await api('/api/settings', { method: 'POST', body: { settings: { syncToConfigToml } } });
+          currentPoll = null;
+          state.settings = result.settings || { ...state.settings, syncToConfigToml };
+          showToast('已更新全局同步开关');
+        } catch (err) {
+          showToast(`保存失败: ${err.message}`);
+        } finally {
+          const current = document.getElementById('set-autosync');
+          if (current) {
+            current.checked = Boolean(state.settings?.syncToConfigToml);
+            current.disabled = false;
+          }
+        }
       });
       for (const id of ['set-wait', 'set-idle', 'set-max']) {
         document.getElementById(id)?.addEventListener('input', (e) => {
