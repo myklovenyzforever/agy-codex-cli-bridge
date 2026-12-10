@@ -421,7 +421,7 @@
     .brand-icon { width: 12.5px; height: 12.5px; flex: none; }
     .pill-tag { padding: 2px 3px; font-size: 11px; border-radius: 4px; background: var(--cap-hover); }
     .pill-quota, #cap-duration, #cap-speed { font-size: 11px; color: var(--cap-muted); }
-    .pill-quota { position: relative; border-inline: 1px solid var(--cap-edge); }
+    .pill-quota { position: relative; }
     .pill-quota.is-warning { --cap-muted: var(--cap-error); color: var(--cap-error); }
     .pill-quota[aria-busy="true"] { color: transparent; }
     .pill-quota[aria-busy="true"]::after {
