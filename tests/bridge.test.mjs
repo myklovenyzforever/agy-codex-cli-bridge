@@ -2635,6 +2635,11 @@ function createMarkupFixture(onWrite = () => {}) {
         add: (...names) => names.forEach((name) => classes.add(name)),
         remove: (...names) => names.forEach((name) => classes.delete(name)),
         contains: (name) => classes.has(name),
+        toggle(name, force = !classes.has(name)) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+          return force;
+        },
       };
       if (id) nodes.set(id, this);
     }
@@ -2989,124 +2994,80 @@ test('composer, pane with and without usage-monitor, and fixed fallback stay sta
   assert.equal(own.parentElement, null);
 });
 
-test('Capsule hide follows the current route during a save, rollback and stale CDP snapshots', async () => {
+test('Sidecar visibility snapshots unmount and restore the capsule across conversations and docks', async (t) => {
   for (const mode of ['dual', 'composer']) {
-    const { byId, load, tick, composer, context } = createCapsuleWindow();
-    const capsuleId = 'agy-codex-bridge-capsule';
-    const slotId = 'agy-bridge-topbar-slot';
-    let now = 1_800_000_000_000;
-    context.Date = class extends Date { static now() { return now; } };
-    context.window.__AGYCodexBridgeConfig = { port: 1234 };
-    const requests = [];
-    let respond;
-    context.fetch = (url, { method, body }) => {
-      requests.push({ path: new URL(url).pathname, method, body: JSON.parse(body) });
-      return new Promise((resolve) => { respond = resolve; });
-    };
-    const settle = () => new Promise((resolve) => setImmediate(resolve));
-    const overlay = load();
-    const cid = 'conv-a';
-    context.window.location.pathname = `/c/${cid}`;
-    const visible = { ...overlay.getState(), settings: { capsuleDockMode: mode, enableWindowOverlay: true },
-      conversationStates: { [cid]: { capsuleVisible: null, effectiveCapsuleVisible: true, updatedAt: 1 } } };
-    const navigate = (id, event = 'currententrychange') => {
-      context.window.location.pathname = `/c/${id}`;
-      const target = event === 'currententrychange' ? context.window.navigation : context.window;
-      target.dispatchEvent(new Event(event));
-    };
-    try {
-      overlay.updateState(structuredClone(visible));
-      const capsule = byId(capsuleId);
-      const parent = mode === 'composer' ? composer : byId(slotId);
-      assert.ok(parent);
-      assert.equal(capsule.parentElement, parent);
-      const button = () => capsule.shadowRoot.getElementById('cap-hide');
-      const hide = (control = button()) => {
-        const ev = new Event('click');
-        let stopped = false;
-        ev.stopPropagation = () => { stopped = true; };
-        control.dispatchEvent(ev);
-        assert.ok(stopped);
+    await withTempDir(async (dir) => {
+      const hub = new CodexBridgeHub({ dataDir: dir });
+      t.mock.method(hub, 'warmMetadata', async () => {});
+      hub.store.updateSettings({ capsuleDockMode: mode });
+      const cid = 'conv-a';
+      const panel = mountSidecarFixture(hub, cid);
+      const { context, load, byId, tick, composer } = createCapsuleWindow();
+      const { window } = context;
+      window.location.pathname = '/c/' + cid;
+      const overlay = load();
+      const capsuleId = 'agy-codex-bridge-capsule';
+      const host = byId(capsuleId);
+      const dock = () => mode === 'composer' ? composer : byId('agy-bridge-topbar-slot');
+      const navigate = (id, event, target = window) => {
+        window.location.pathname = '/c/' + id;
+        target.dispatchEvent(new Event(event));
       };
-      assert.equal(button().getAttribute('aria-label'), '隐藏悬浮胶囊');
-      assert.equal(button().getAttribute('title'), '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）');
-      const control = button();
-      hide(control);
-      assert.equal(overlay.getState().conversationStates[cid].capsuleVisible, false);
-      assert.equal(byId(capsuleId), null);
-      assert.equal(byId(slotId), null);
-      hide(control);
-      overlay.updateState(structuredClone(visible));
-      tick(1500);
-      assert.equal(byId(capsuleId), null);
-      navigate('conv-b');
-      assert.equal(byId(capsuleId), capsule);
-      navigate(cid, 'popstate');
-      assert.equal(byId(capsuleId), null);
-      const hideRequest = { path: '/api/capsule/visibility', method: 'POST', body: { conversationId: cid, capsuleVisible: false } };
-      assert.deepEqual(requests, [hideRequest]);
+      const push = () => overlay.updateState(hub.getCapsuleState(hub.observeWindow('fixture-window', { conversationId: cid })));
+      const toggle = async () => {
+        panel.node('btn-toggle-capsule').dispatchEvent(new Event('click'));
+        await panel.flush();
+        push();
+      };
+      try {
+        await panel.flush();
+        push();
+        assert.equal(host.parentElement, dock());
+        const save = t.mock.method(hub, 'updateConversationState', async () => { throw new Error('写入失败'); });
+        await toggle();
+        save.mock.restore();
+        assert.match(panel.node('toast-box').textContent, /保存悬浮胶囊设置失败.*写入失败/);
+        assert.equal(byId(capsuleId), host);
+        await toggle();
+        assert.equal(panel.node('capsule-toggle-label').textContent, '显示胶囊');
+        assert.deepEqual(panel.requests.at(-1).body, { conversationId: cid, conversationState: { capsuleVisible: false } });
+        tick(1500);
+        assert.equal(byId(capsuleId), null);
+        assert.equal(byId('agy-bridge-topbar-slot'), null);
+        navigate('conv-b', 'currententrychange', window.navigation);
+        assert.equal(byId(capsuleId), host);
+        navigate(cid, 'popstate');
+        assert.equal(byId(capsuleId), null);
 
-      respond(Response.json({ error: '写入失败' }, { status: 500 }));
-      await settle();
-      assert.equal(byId(capsuleId), capsule);
-      assert.equal(capsule.parentElement, mode === 'composer' ? composer : byId(slotId));
-      assert.equal(overlay.getState().settings.enableWindowOverlay, true);
-      assert.match(button().getAttribute('title'), /隐藏悬浮胶囊失败：写入失败/);
-      assert.match(capsule.shadowRoot.getElementById('cap-btn').getAttribute('title'), /隐藏悬浮胶囊失败：写入失败/);
-      navigate('conv-b', 'hashchange');
-      assert.doesNotMatch(button().getAttribute('title'), /写入失败/);
-      navigate(cid);
-      now += 4001;
-      tick(1500);
-      assert.doesNotMatch(button().getAttribute('title'), /写入失败/);
-
-      hide();
-      assert.deepEqual(requests, [hideRequest, hideRequest]);
-      const hidden = { capsuleVisible: false, effectiveCapsuleVisible: false, updatedAt: 2 };
-      respond(Response.json({ conversationStates: { [cid]: hidden } }));
-      await settle();
-      assert.equal(overlay.getState().settings.enableWindowOverlay, true);
-      assert.equal(overlay.getState().settings.capsuleDockMode, mode);
-      overlay.updateState(structuredClone(visible));
-      assert.equal(byId(capsuleId), null);
-      assert.equal(overlay.getState().conversationStates[cid].updatedAt, 2);
-      navigate('conv-b');
-      assert.equal(byId(capsuleId), capsule);
-      navigate(cid);
-      assert.equal(byId(capsuleId), null);
-      const restored = { capsuleVisible: true, effectiveCapsuleVisible: true, updatedAt: 3 };
-      overlay.updateState({ ...visible, conversationStates: { [cid]: restored } });
-      assert.equal(byId(capsuleId), capsule);
-      assert.equal(capsule.parentElement, mode === 'composer' ? composer : byId(slotId));
-      hide();
-      respond(Response.json({ error: '再次写入失败' }, { status: 500 }));
-      await settle();
-      assert.equal(byId(capsuleId), capsule);
-      assert.equal(overlay.getState().conversationStates[cid].capsuleVisible, true);
-    } finally {
-      overlay.dispose();
-    }
+        await toggle();
+        assert.equal(panel.node('capsule-toggle-label').textContent, '隐藏胶囊');
+        assert.deepEqual(panel.requests.at(-1).body, { conversationId: cid, conversationState: { capsuleVisible: true } });
+        assert.equal(byId(capsuleId), host);
+        assert.equal(host.parentElement, dock());
+        assert.equal(hub.store.getSettings().capsuleDockMode, mode);
+      } finally {
+        overlay.dispose();
+        await hub.shutdown();
+      }
+    });
   }
 });
 
-test('Hiding a welcome-window capsule is local and is ignored when entering a conversation', async () => {
+test('welcome-window visibility follows its revision and stays local when navigating to a conversation', () => {
   const first = createCapsuleWindow();
   const second = createCapsuleWindow();
   const capsuleId = 'agy-codex-bridge-capsule';
-  let requests = 0;
-  for (const fixture of [first, second]) {
-    fixture.context.window.location.pathname = '/';
-    fixture.context.fetch = async () => { requests++; return Response.json({ windowCapsuleVisible: false, windowVisibilityRevision: 1 }); };
-    fixture.load();
-  }
+  for (const fixture of [first, second]) fixture.context.window.location.pathname = '/';
+  const overlay = first.load();
+  const other = second.load();
+  const base = overlay.getState();
   const navigate = (pathname) => {
     first.context.window.location.pathname = pathname;
     first.context.window.navigation.dispatchEvent(new Event('currententrychange'));
   };
   try {
-    first.byId(capsuleId).shadowRoot.getElementById('cap-hide').dispatchEvent(new Event('click'));
-    await new Promise((r) => setImmediate(r));
-    first.tick(1500);
+    overlay.updateState({ ...base, windowCapsuleVisible: false, windowVisibilityRevision: 2 });
+    overlay.updateState({ ...base, windowCapsuleVisible: true, windowVisibilityRevision: 1 });
     assert.equal(first.byId(capsuleId), null);
     assert.equal(first.byId('agy-bridge-topbar-slot'), null);
     assert.ok(second.byId(capsuleId));
@@ -3114,9 +3075,11 @@ test('Hiding a welcome-window capsule is local and is ignored when entering a co
     assert.ok(first.byId(capsuleId));
     navigate('/');
     assert.equal(first.byId(capsuleId), null);
-    assert.equal(requests, 1);
+    overlay.updateState({ ...base, windowCapsuleVisible: true, windowVisibilityRevision: 3 });
+    assert.ok(first.byId(capsuleId));
   } finally {
-    for (const fixture of [first, second]) fixture.context.window.__AGYCodexBridgeOverlay.dispose();
+    overlay.dispose();
+    other.dispose();
   }
 });
 
@@ -3151,33 +3114,47 @@ test('the transparent plugin logo supplies the light and dark favicon', () => {
   assert.match(favicon, /\bhref="\/logo\.svg"/);
 });
 
-test('capsule shows a short model, an effort-only tag, the brand vector and the quota', () => {
+test('capsule renders exactly the four controls and the seven ordered items for the current task', () => {
   const { load, byId } = createCapsuleWindow();
   const overlay = load();
-  const root = byId('agy-codex-bridge-capsule').shadowRoot.getElementById('root');
+  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
+  const node = shadow.getElementById;
+  const root = node('root');
+  const wrap = root.querySelector('.pill-wrap');
+  const tag = root.querySelector('.pill-tag');
   const base = { ...overlay.getState(), settings: { uiTheme: 'light', defaultModel: 'gpt-6.2-astra', defaultReasoningEffort: 'max' } };
-  const current = { conversationId: 'current', model: 'gpt-6.2-astra', reasoningEffort: 'max', durationMs: 2400 };
-  overlay.updateState({ ...base, quota: { primary: { windowHours: 5, remainingPercent: 80 } } });
-  assert.match(root.innerHTML, /class="pill-wrap"/);
-  assert.match(root.innerHTML, /aria-checked="false"/);
-  assert.match(root.innerHTML, />关</);
-  assertInlineBlossom(root.innerHTML, 'brand-icon');
-  assert.match(root.innerHTML, /<svg class="brand-icon" width="12\.5" height="12\.5"/);
-  assert.match(root.innerHTML, /<span id="cap-label">Codex · 6\.2-astra<\/span>\s*<span class="pill-tag">max<\/span>\s*<span class="pill-quota">5h 80%<\/span>/);
-  overlay.updateState({ ...base, settings: { ...base.settings, uiTheme: 'dark' },
-    conversationStates: { current: { enabled: true } }, quota: { secondary: { windowHours: 168, remainingPercent: 55 } }, activeJobs: [current] });
-  assert.match(root.innerHTML, />开</);
-  assert.match(root.innerHTML, /class="brand-icon running"/);
-  assert.match(root.innerHTML, /class="pill-wrap running"/);
-  assert.match(root.innerHTML, /<span id="cap-label">Codex · 6\.2-astra · 2\.4s<\/span>/);
-  assert.match(root.innerHTML, /class="pill-quota">周 55%</);
-  const failed = { conversationId: 'current', status: 'failed', finishedAt: new Date().toISOString() };
-  overlay.updateState({ ...base, history: [failed] });
-  assert.match(root.innerHTML, /class="pill-wrap failed"/);
-  overlay.updateState({ ...base, history: [{ ...failed, finishedAt: new Date(Date.now() - 31_000).toISOString() }] });
-  assert.match(root.innerHTML, /class="pill-wrap"/);
-  assert.match(root.innerHTML, /class="pill-quota"><\/span>/);
-  overlay.dispose();
+  const current = { conversationId: 'current', model: 'gpt-6.2-astra', reasoningEffort: 'max', durationMs: 2400,
+    phase: 'running_command', speed: { streamTps: 42.3 }, lastStep: '读取文件 · README.md' };
+  const values = () => [node('cap-switch'), node('cap-refresh'), node('cap-model'), tag, node('cap-duration'), node('cap-speed')]
+    .map((el) => el.textContent);
+  try {
+    assert.deepEqual(wrap.children.map((el) => [el.tagName, el.id]), [
+      ['BUTTON', 'cap-switch'], ['BUTTON', 'cap-logo'], ['BUTTON', 'cap-refresh'], ['BUTTON', 'cap-btn'],
+    ]);
+    assert.deepEqual(node('cap-btn').children, [node('cap-model'), tag, node('cap-duration'), node('cap-speed')]);
+    assert.deepEqual(node('cap-logo').children, [root.querySelector('.brand-icon')]);
+    assertInlineBlossom(root.innerHTML, 'brand-icon');
+    assert.match(root.innerHTML, /<svg class="brand-icon" width="12\.5" height="12\.5"/);
+    assert.equal(node('cap-hide'), null);
+    assert.doesNotMatch(root.innerHTML, /Codex ·/);
+    assert.equal(node('cap-refresh').children.length, 0);
+
+    overlay.updateState({ ...base, quota: { primary: { windowHours: 5, remainingPercent: 80 } } });
+    assert.equal(node('cap-switch').getAttribute('aria-checked'), 'false');
+    assert.deepEqual(values(), ['关', '5h 80%', '6.2-astra', 'max', '', '']);
+    overlay.updateState({ ...base, settings: { ...base.settings, uiTheme: 'dark' },
+      conversationStates: { current: { enabled: true } }, quota: { secondary: { windowHours: 168, remainingPercent: 96 } }, activeJobs: [current] });
+    assert.ok(wrap.classList.contains('running'));
+    assert.deepEqual(values(), ['开', '周 96%', '6.2-astra', 'max', '2.4s', '42.3 tok/s']);
+    assert.match(node('cap-btn').getAttribute('title'), /当前阶段：执行命令[\s\S]*最近步骤：读取文件 · README\.md/);
+
+    const failed = { ...current, status: 'failed', finishedAt: new Date().toISOString() };
+    overlay.updateState({ ...base, history: [failed] });
+    assert.ok(wrap.classList.contains('failed'));
+    assert.deepEqual(values(), ['关', '--%', '6.2-astra', 'max', '', '']);
+    overlay.updateState({ ...base, history: [{ ...failed, finishedAt: new Date(Date.now() - 31_000).toISOString() }] });
+    assert.equal(wrap.classList.contains('failed'), false);
+  } finally { overlay.dispose(); }
 });
 
 test('Capsule shows independent on-demand settings when idle and concrete selections while running', () => {
@@ -3188,7 +3165,7 @@ test('Capsule shows independent on-demand settings when idle and concrete select
   const base = overlay.getState();
   const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
   const node = (id) => shadow.getElementById(id);
-  const markup = () => node('root').innerHTML;
+  const tag = node('root').querySelector('.pill-tag');
   const show = (agentAutoModel, agentAutoReasoningEffort, activeJobs = []) => overlay.updateState({
     ...base,
     conversationStates: { current: {
@@ -3198,24 +3175,25 @@ test('Capsule shows independent on-demand settings when idle and concrete select
   });
   try {
     show(true, false);
-    assert.equal(node('cap-label').textContent, 'Codex · 按需');
-    assert.match(markup(), /class="pill-tag">high<\/span>/);
+    assert.equal(node('cap-model').textContent, '按需');
+    assert.equal(tag.textContent, 'high');
     show(false, true);
-    assert.equal(node('cap-label').textContent, 'Codex · fallback');
-    assert.match(markup(), /class="pill-tag">按需≤max<\/span>/);
+    assert.equal(node('cap-model').textContent, 'fallback');
+    assert.equal(tag.textContent, '按需≤max');
     show(true, true);
-    assert.equal(node('cap-label').textContent, 'Codex · 按需');
+    assert.equal(node('cap-model').textContent, '按需');
     assert.match(node('cap-btn').getAttribute('title'), /模型：按需分配 · 思考档位：按需分配（最高 max）/);
 
     for (const reasoningEffort of ['medium', 'max']) {
       show(true, true, [{ conversationId: 'current', model: 'gpt-6.2-sol', reasoningEffort, durationMs: 2400 }]);
-      assert.equal(node('cap-label').textContent, 'Codex · 6.2-sol · 2.4s');
-      assert.ok(markup().includes(`<span class="pill-tag">${reasoningEffort}</span>`));
+      assert.equal(node('cap-model').textContent, '6.2-sol');
+      assert.equal(node('cap-duration').textContent, '2.4s');
+      assert.equal(tag.textContent, reasoningEffort);
       assert.ok(node('cap-btn').getAttribute('title').includes(`模型：gpt-6.2-sol · 思考档位：${reasoningEffort}`));
     }
     show(true, true);
-    assert.equal(node('cap-label').textContent, 'Codex · 按需');
-    assert.match(markup(), /class="pill-tag">按需≤max<\/span>/);
+    assert.equal(node('cap-model').textContent, '按需');
+    assert.equal(tag.textContent, '按需≤max');
   } finally {
     overlay.dispose();
   }
@@ -3226,7 +3204,11 @@ test('Capsule gives the week window priority and marks critically low quota in t
   const overlay = load();
   const base = overlay.getState();
   const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
-  const markup = () => shadow.getElementById('root').innerHTML;
+  const quota = shadow.getElementById('cap-refresh');
+  const badge = (text, warning) => {
+    assert.equal(quota.textContent, text);
+    assert.equal(quota.classList.contains('is-warning'), warning);
+  };
   const show = (weeklyPercent, ordinaryUsageAllowed = true) => overlay.updateState({
     ...base,
     quota: {
@@ -3238,14 +3220,19 @@ test('Capsule gives the week window priority and marks critically low quota in t
   });
   try {
     show(5);
-    assert.match(markup(), /class="pill-quota is-warning">周 5%!<\/span>/);
-    assert.match(shadow.getElementById('cap-btn').getAttribute('title'), /5h 窗口：剩余 80%[\s\S]*7天周额度：剩余 5%/);
+    badge('周 5%!', true);
+    assert.match(quota.getAttribute('title'), /5h 窗口：剩余 80%[\s\S]*7天周额度：剩余 5%[\s\S]*配额更新：\d/);
     show(35);
-    assert.match(markup(), /class="pill-quota">周 35%<\/span>/);
+    badge('周 35%', false);
     show(36);
-    assert.match(markup(), /class="pill-quota">5h 80%<\/span>/);
+    badge('5h 80%', false);
     show(50, false);
-    assert.match(markup(), /class="pill-quota is-warning">5h 80%!<\/span>/);
+    badge('5h 80%!', true);
+    overlay.updateState({ ...base, quota: { ordinaryUsageAllowed: false } });
+    badge('额度受限!', true);
+    assert.match(quota.getAttribute('title'), /当前额度已受限/);
+    overlay.updateState({ ...base, quota: null });
+    badge('--%', false);
   } finally {
     overlay.dispose();
   }
@@ -3260,7 +3247,10 @@ test('capsule live ticks preserve focused controls, follow each conversation and
   let overlay = load();
   const shadow = () => byId('agy-codex-bridge-capsule').shadowRoot;
   const node = (id) => shadow().getElementById(id);
-  const label = () => node('cap-label').textContent;
+  const assertTask = (model, duration = '') => {
+    assert.equal(node('cap-model').textContent, model);
+    assert.equal(node('cap-duration').textContent, duration);
+  };
   const delays = () => [...timers.values()].sort((a, b) => a - b);
   const navigate = (cid, event, target = window) => {
     window.location.pathname = `/c/${cid}`;
@@ -3280,46 +3270,46 @@ test('capsule live ticks preserve focused controls, follow each conversation and
   overlay.updateState(snapshot);
   assert.equal(overlay.getStateReceivedAt(), receivedAt);
   assert.deepEqual(delays(), [200, 1500]);
-  assert.equal(label(), 'Codex · alpha · 2.0s');
+  assertTask('alpha', '2.0s');
 
-  const controlIds = ['cap-label', 'cap-switch', 'cap-btn', 'cap-refresh'];
+  const controlIds = ['cap-switch', 'cap-logo', 'cap-refresh', 'cap-btn', 'cap-model', 'cap-duration', 'cap-speed'];
   const controls = controlIds.map(node);
   const refresh = node('cap-refresh');
   refresh.focus();
   now += 200;
   tick(200);
-  assert.equal(label(), 'Codex · alpha · 2.2s');
+  assertTask('alpha', '2.2s');
   controlIds.forEach((id, index) => assert.equal(node(id), controls[index]));
   assert.equal(shadow().activeElement, refresh);
 
   now += 200;
   navigate('conv-b', 'currententrychange', window.navigation);
-  assert.equal(label(), 'Codex · beta · 6.4s');
+  assertTask('beta', '6.4s');
   now += 200;
   tick(200);
-  assert.equal(label(), 'Codex · beta · 6.6s');
+  assertTask('beta', '6.6s');
   navigate('conv-c', 'popstate');
-  assert.equal(label(), 'Codex · idle');
+  assertTask('idle');
   now += 200;
   tick(200);
-  assert.equal(label(), 'Codex · idle');
+  assertTask('idle');
   navigate('conv-a', 'hashchange');
-  assert.equal(label(), 'Codex · alpha · 2.8s');
+  assertTask('alpha', '2.8s');
 
   now += 300;
   const oldTimers = [...timers.keys()];
   overlay = load();
   assert.equal(overlay.getStateReceivedAt(), receivedAt);
-  assert.equal(label(), 'Codex · alpha · 3.1s');
+  assertTask('alpha', '3.1s');
   assert.deepEqual(delays(), [200, 1500]);
   assert.ok(oldTimers.every((timer) => !timers.has(timer)));
   now += 200;
   tick(200);
-  assert.equal(label(), 'Codex · alpha · 3.3s');
+  assertTask('alpha', '3.3s');
 
   overlay.updateState({ ...snapshot, activeJobs: [] });
   assert.equal(overlay.getStateReceivedAt(), now);
-  assert.equal(label(), 'Codex · idle');
+  assertTask('idle');
   assert.deepEqual(delays(), [1500]);
   overlay.updateState(snapshot);
   assert.deepEqual(delays(), [200, 1500]);
@@ -3350,7 +3340,7 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
   const overlay = load();
   const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
   const button = () => shadow.getElementById('cap-refresh');
-  const markup = () => shadow.getElementById('root').innerHTML;
+  const refresh = button();
   const title = '立即刷新 Codex 剩余额度';
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const click = () => {
@@ -3365,29 +3355,33 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
     replies.shift().resolve(Response.json(body, { status }));
     await settle();
   };
-  const assertButton = (busy, expectedTitle = title) => {
-    assert.equal(button().disabled, busy);
-    assert.equal(button().classList.contains('is-spinning'), busy);
+  const assertButton = (busy, expectedTitle = busy ? '正在刷新 Codex 剩余额度' : title) => {
+    assert.equal(button(), refresh);
+    assert.equal(shadow.activeElement, refresh);
+    assert.equal(button().getAttribute('aria-disabled'), String(busy));
     assert.equal(button().getAttribute('aria-busy'), String(busy));
-    assert.equal(button().getAttribute('title'), expectedTitle);
+    assert.equal(button().getAttribute('title').split('\n')[0], expectedTitle);
+    assert.match(button().getAttribute('title'), /5h 窗口[\s\S]*周额度[\s\S]*配额更新/);
   };
 
   try {
     overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'current', durationMs: 2000 }] });
-    assert.equal(button().getAttribute('aria-label'), '刷新额度');
+    refresh.focus();
+    assert.equal(button().textContent, '--%');
+    assert.match(button().getAttribute('aria-label'), /刷新.*额度.*--%/);
     assertButton(false);
     click();
     click();
     assert.deepEqual(requests, [{ path: '/api/refresh', method: 'POST', body: { conversationId: 'current' } }]);
     assertButton(true);
 
-    const controlIds = ['cap-refresh', 'cap-switch', 'cap-btn', 'cap-label'];
+    const controlIds = ['cap-refresh', 'cap-switch', 'cap-logo', 'cap-btn', 'cap-model', 'cap-duration', 'cap-speed'];
     const controls = controlIds.map(shadow.getElementById);
     for (const elapsed of ['2.2s', '2.4s']) {
       now += 200;
       tick(200);
       controlIds.forEach((id, index) => assert.equal(shadow.getElementById(id), controls[index]));
-      assert.equal(shadow.getElementById('cap-label').textContent, `Codex · auto · ${elapsed}`);
+      assert.equal(shadow.getElementById('cap-duration').textContent, elapsed);
       assertButton(true);
     }
 
@@ -3397,7 +3391,7 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
     const effectiveDefaults = { model: 'scoped-model', reasoningEffort: 'max' };
     const codexAccess = { conversationId: 'current', enabled: true };
     await respond({ quota, models, configDefaults, effectiveDefaults, codexAccess });
-    assert.match(markup(), /class="pill-quota">5h 64%<\/span>/);
+    assert.equal(button().textContent, '5h 64%');
     for (const [key, value] of Object.entries({ quota, models, configDefaults, effectiveDefaults, codexAccess })) {
       assert.deepEqual(overlay.getState()[key], value);
     }
@@ -3406,7 +3400,7 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
     click();
     await respond({ error: 'app-server disconnected' }, 500);
     assertButton(false, '额度刷新失败，点击重试');
-    assert.match(markup(), /class="pill-quota">5h 64%<\/span>/);
+    assert.equal(button().textContent, '5h 64%');
     assert.equal(requests.length, 2);
     assert.equal(config.rpcQueue.length, 0);
 
@@ -3429,7 +3423,7 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
     }]);
     await settle();
     assertButton(false);
-    assert.match(markup(), /class="pill-quota">周 48%<\/span>/);
+    assert.equal(button().textContent, '周 48%');
     assert.equal(overlay.getState().codexAccess, otherAccess);
     assert.equal(overlay.getState().effectiveDefaults, otherEffective);
     assert.equal(requests.length, 3);
@@ -3467,53 +3461,56 @@ test('capsule without the Navigation API observes route events and the docking t
   let now = 1_800_000_000_000;
   context.Date = class extends Date { static now() { return now; } };
   const overlay = load();
-  overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'conv-b', durationMs: 7000 }],
+  overlay.updateState({ ...overlay.getState(), activeJobs: [{ conversationId: 'conv-b', durationMs: 7000, speed: { avgTps: 12 } }],
     conversationStates: { 'conv-c': { capsuleVisible: false } } });
-  const label = () => byId('agy-codex-bridge-capsule').shadowRoot.getElementById('cap-label').textContent;
-  assert.equal(label(), 'Codex · auto');
+  const duration = () => byId('agy-codex-bridge-capsule').shadowRoot.getElementById('cap-duration').textContent;
+  assert.equal(duration(), '');
   context.window.location.pathname = '/c/conv-b';
   now += 400;
   assert.equal(frames.size, 0);
   context.window.dispatchEvent(new Event('popstate'));
-  assert.equal(label(), 'Codex · auto · 7.4s');
+  assert.equal(duration(), '7.4s');
+  const speed = byId('agy-codex-bridge-capsule').shadowRoot.getElementById('cap-speed');
+  assert.equal(speed.textContent, '12.0 tok/s');
+  context.window.location.pathname = '/c/idle';
+  tick(200);
+  assert.equal(duration(), '');
+  assert.equal(speed.textContent, '');
   context.window.location.pathname = '/c/conv-c';
   context.window.dispatchEvent(new Event('hashchange'));
   assert.equal(byId('agy-codex-bridge-capsule'), null);
   context.window.location.pathname = '/c/current';
   tick(1500);
-  assert.equal(label(), 'Codex · auto');
+  assert.equal(duration(), '');
   overlay.dispose();
   assert.equal(timers.size, 0);
   assert.equal(frames.size, 0);
 });
 
 test('capsule model, effort, timer and optimistic switch follow SPA navigation before the next state push', async () => {
-  const root = { innerHTML: '', get firstChild() { return Boolean(this.innerHTML); } };
-  let clickSwitch, reply;
-  const button = { addEventListener: (name, fn) => { clickSwitch = fn; } };
-  const shadow = { getElementById: (id) => id === 'root' ? root : id === 'cap-switch' ? button : null };
-  const host = {
-    getAttribute: () => host.css, setAttribute: (_, value) => { host.css = value; },
-    attachShadow: () => shadow, remove() {},
-  };
-  const document = {
-    body: { appendChild(node) { node.parentElement = this; } },
-    querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: () => host,
-  };
-  const window = Object.assign(new EventTarget(), {
-    __AGYCodexBridgeWindowId: 'fixture-window',
-    location: new URL('https://localhost/c/conv-a'), navigation: new EventTarget(),
-  });
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'overlay-client.js'), 'utf8');
+  const { context, byId, load } = createCapsuleWindow();
+  const { window } = context;
+  window.location.pathname = '/c/conv-a';
   const requests = [];
-  const fetch = async (url, options) => {
+  let reply;
+  context.fetch = async (url, options) => {
     requests.push({ url, body: JSON.parse(options.body) });
     return new Promise((r) => { reply = (data) => r({ ok: true, json: async () => data }); });
   };
   const now = Date.now();
-  const clock = class extends Date { static now() { return now; } };
-  runInNewContext(source, { document, window, fetch, URLSearchParams, Date: clock, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0 });
-  const capsule = window.__AGYCodexBridgeOverlay;
+  context.Date = class extends Date { static now() { return now; } };
+  const capsule = load();
+  const node = byId('agy-codex-bridge-capsule').shadowRoot.getElementById;
+  const wrap = node('root').querySelector('.pill-wrap');
+  const tag = node('root').querySelector('.pill-tag');
+  const clickSwitch = () => node('cap-switch').dispatchEvent(new Event('click'));
+  const assertTask = (on, model, effort, duration = '') => {
+    assert.equal(node('cap-switch').textContent, on ? '开' : '关');
+    assert.equal(node('cap-model').textContent, model);
+    assert.equal(tag.textContent, effort);
+    assert.equal(node('cap-duration').textContent, duration);
+    assert.equal(wrap.classList.contains('running'), Boolean(duration));
+  };
   const navigate = (pathname) => {
     window.location.pathname = pathname;
     window.navigation.dispatchEvent(new Event('currententrychange'));
@@ -3531,16 +3528,15 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
       history: [{ conversationId: 'conv-failed', status: 'failed', finishedAt: new Date(now).toISOString() }],
     };
     capsule.updateState(structuredClone(snapshot));
-    assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
-    assert.match(root.innerHTML, />开<[\s\S]*6\.2-astra[\s\S]*>max</);
+    assertTask(true, '6.2-astra', 'max', '2.0s');
+
     navigate('/c/conv-b');
-    assert.match(root.innerHTML, />关<[\s\S]*Codex · 6\.2-sol[\s\S]*>low</);
-    assert.doesNotMatch(root.innerHTML, /class="brand-icon running"/);
-    clickSwitch({ stopPropagation() {} });
-    assert.match(root.innerHTML, />开</);
+    assertTask(false, '6.2-sol', 'low');
+    clickSwitch();
+    assert.equal(node('cap-switch').textContent, '开');
     assert.deepEqual(requests[0].body, { conversationId: 'conv-b', enabled: true });
     capsule.updateState(structuredClone(snapshot));
-    assert.match(root.innerHTML, />开</);
+    assert.equal(node('cap-switch').textContent, '开');
     reply({
       codexAccess: { conversationId: 'conv-b', enabled: true },
       conversationStates: { 'conv-b': { ...snapshot.conversationStates['conv-b'], updatedAt: 2, enabled: true } },
@@ -3548,27 +3544,26 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     await new Promise((r) => setImmediate(r));
     assert.equal(capsule.getState().conversationStates['conv-b'].enabled, true);
     capsule.updateState(structuredClone(snapshot));
-    assert.match(root.innerHTML, />开</);
+    assert.equal(node('cap-switch').textContent, '开');
     snapshot.activeJobs.push({ conversationId: 'conv-b', durationMs: 7000 });
     snapshot.conversationStates['conv-b'].updatedAt = 3;
     capsule.updateState(snapshot);
-    assert.match(root.innerHTML, />关</);
-    assert.match(root.innerHTML, /Codex · 6\.2-sol · 7\.0s/);
+    assertTask(false, '6.2-sol', 'low', '7.0s');
     navigate('/c/conv-a');
-    assert.match(root.innerHTML, /Codex · 6\.2-astra · 2\.0s/);
+    assertTask(true, '6.2-astra', 'max', '2.0s');
     navigate('/c/idle');
-    assert.doesNotMatch(root.innerHTML, /class="pill-wrap (failed|running)"/);
-    assert.match(root.innerHTML, /fallback[\s\S]*>medium</);
+    assert.equal(wrap.classList.contains('failed'), false);
+    assertTask(true, 'fallback', 'medium');
     navigate('/c/conv-failed');
-    assert.match(root.innerHTML, /class="pill-wrap failed"/);
+    assert.ok(wrap.classList.contains('failed'));
     navigate('/');
-    assert.doesNotMatch(root.innerHTML, /class="pill-wrap (failed|running)"/);
-    clickSwitch({ stopPropagation() {} });
+    assert.equal(wrap.classList.contains('failed'), false);
+    clickSwitch();
     assert.equal(requests.length, 2);
     assert.deepEqual(requests[1].body, { pendingNewConversation: true, enabled: false, windowId: 'fixture-window' });
     reply({ pendingNewAccess: { 'fixture-window': { enabled: false } } });
     await new Promise((r) => setImmediate(r));
-    assert.match(root.innerHTML, />关</);
+    assert.equal(node('cap-switch').textContent, '关');
   } finally {
     capsule.dispose();
   }
@@ -3849,11 +3844,12 @@ test('two welcome windows share identity only with their own Sidecar, including 
         assert.equal(pill(v).shadowRoot.getElementById('cap-switch').getAttribute('aria-checked'), String(i === 0));
       }
       assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), [ids[0]]);
-      pill(a).shadowRoot.getElementById('cap-hide').dispatchEvent(new Event('click'));
+      click(a, 'btn-toggle-capsule');
       await a.panel.flush();
       await sync();
       assert.equal(pill(a), null);
       assert.ok(pill(b));
+      assert.deepEqual(a.panel.requests.at(-1), { path: '/api/capsule/visibility', body: { windowId: ids[0], capsuleVisible: false } });
       assert.equal(a.panel.node('capsule-toggle-label').textContent, '显示胶囊');
       assert.equal(b.panel.node('capsule-toggle-label').textContent, '隐藏胶囊');
       click(a, 'btn-toggle-capsule');
@@ -5795,36 +5791,100 @@ test('Sidecar retries initial connection and detail errors, marks offline snapsh
   });
 });
 
-test('capsule measures shared topbar space, retains quota alerts and only animates the running conversation', () => {
-  const { menuBar, byId, add, load, tick } = createCapsuleWindow();
-  menuBar.clientWidth = 420;
+test('a shared narrow topbar keeps all applicable items and only the current window reports speed', () => {
+  const { context, menuBar, byId, add, load, tick } = createCapsuleWindow();
   const overlay = load();
+  const host = byId('agy-codex-bridge-capsule');
   const peer = add('agy-another-plugin', byId('agy-bridge-topbar-slot'));
-  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
-  const root = shadow.getElementById('root');
-  const state = overlay.getState();
-  const own = { ...state, conversationStates: { current: { enabled: true } }, quota: {
-    primary: { remainingPercent: 90 }, secondary: { remainingPercent: 4 } },
-    activeJobs: [{ conversationId: 'other', phase: 'running_command' }, { conversationId: 'current', windowId: 'another-window', phase: 'running_command' }] };
+  const node = host.shadowRoot.getElementById;
+  const root = node('root');
+  const wrap = root.querySelector('.pill-wrap');
+  const state = { ...overlay.getState(), conversationStates: { current: { enabled: true } }, quota: {
+    primary: { remainingPercent: 90 }, secondary: { remainingPercent: 4 } } };
+  const active = { conversationId: 'current', windowId: 'fixture-window', durationMs: 72_000,
+    phase: 'running_command', lastStep: '检查结果' };
   try {
-    overlay.updateState(own);
-    for (const [width, expected] of [[0, 'full'], [100, 'compact'], [160, 'small'], [250, 'minimal']]) {
-      peer.getBoundingClientRect = () => ({ width });
-      tick(1500);
-      assert.equal(root.getAttribute('data-fit'), expected);
-      assert.match(root.innerHTML, /pill-quota is-warning">[^<]*4%!/);
-      assert.match(root.innerHTML, /<button[^>]*role="switch"[^>]*aria-checked="true"/);
-      assert.doesNotMatch(root.innerHTML, /class="pill-wrap[^"]*\brunning/);
-      assert.ok(shadow.getElementById('cap-btn'));
+    overlay.updateState({ ...state, activeJobs: [{ ...active, conversationId: 'other' }, { ...active, windowId: 'other-window' }] });
+    assert.equal(wrap.classList.contains('running'), false);
+    assert.equal(node('cap-duration').textContent, '');
+    assert.equal(node('cap-speed').textContent, '');
+
+    for (const [speed, text] of [
+      [{ streamTps: 42.3, currentTps: 30, avgTps: 20 }, '42.3 tok/s'],
+      [{ streamTps: 0, currentTps: 30, avgTps: 20 }, '30.0 tok/s'],
+      [{ streamTps: -2, currentTps: Infinity, avgTps: 20 }, '20.0 tok/s'],
+      [{ streamTps: 0, currentTps: NaN, avgTps: -1 }, ''], [undefined, ''],
+    ]) {
+      overlay.updateState({ ...state, activeJobs: [{ ...active, speed }] });
+      assert.equal(wrap.classList.contains('running'), true);
+      assert.equal(node('cap-duration').textContent, '1m12s');
+      assert.equal(node('cap-speed').textContent, text);
+      assert.match(node('cap-btn').getAttribute('title'), /当前阶段：执行命令[\s\S]*最近步骤：检查结果/);
     }
-    overlay.updateState({ ...own, activeJobs: [{ conversationId: 'current', phase: 'running_command' }] });
-    assert.match(root.innerHTML, /class="pill-wrap[^"]*\brunning/);
-    assert.equal(shadow.getElementById('cap-activity').textContent, '执行命令');
-    const css = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'), 'utf8');
-    assert.match(css, /data-fit="compact"[\s\S]*?\.pill-quota:not\(\.is-warning\)/);
-    assert.match(css, /\.pill-wrap\.running \.pill-switch::before[^}]*animation: cap-breathe/);
-    assert.doesNotMatch(css, /right:\s*108px|\.pill-switch\.is-on::before[^}]*animation:/);
+    menuBar.clientWidth = 420;
+    for (const width of [0, 100, 160, 250]) {
+      peer.getBoundingClientRect = () => ({ width });
+      context.window.dispatchEvent(new Event('resize'));
+      tick(1500);
+      assert.equal(root.getAttribute('data-fit'), null);
+      assert.equal(node('cap-refresh').textContent, '周 4%!');
+      assert.ok(node('cap-refresh').classList.contains('is-warning'));
+      assert.equal(root.querySelector('.pill-tag').textContent, 'auto');
+      assert.equal(node('cap-switch').getAttribute('aria-checked'), 'true');
+    }
+    const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'), 'utf8');
+    assert.doesNotMatch(source, /data-fit|fitCapsule|cap-hide|Codex ·/);
+    assert.match(source, /#cap-duration:empty, #cap-speed:empty\s*\{\s*display: none/);
+    assert.match(source, /\.pill-wrap\.running \.pill-switch::before[^}]*animation: cap-breathe/);
   } finally { overlay.dispose(); }
+});
+
+test('headless Chrome measures the capsule in shared topbars and opens the Bridge from both panel buttons', async (t) => {
+  const chrome = process.env.CHROME_BIN || [
+    ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean)
+      .map((dir) => join(dir, 'Google/Chrome/Application/chrome.exe')),
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+  ].find(existsSync);
+  if (!chrome) return t.skip('Set CHROME_BIN to run the browser layout test');
+  const page = readFileSync(join(PLUGIN_ROOT, 'tests/fixtures/capsule-layout.html'));
+  const overlay = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'));
+  const server = createServer((req, res) => {
+    if (req.url === '/c/current') res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page);
+    else if (req.url === '/overlay-client.js') res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(overlay);
+    else res.writeHead(404).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    await withTempDir(async (profile) => {
+      const { stdout } = await promisify(execFile)(chrome, [
+        '--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check',
+        ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []),
+        '--window-size=1024,600', '--virtual-time-budget=4000', '--dump-dom', '--user-data-dir=' + profile,
+        'http://127.0.0.1:' + server.address().port + '/c/current',
+      ], { windowsHide: true, timeout: 30_000 });
+      const json = stdout.match(/<pre id="metrics">([^<]*)<\/pre>/)?.[1];
+      assert.ok(json, 'Chrome did not produce layout metrics');
+      const result = JSON.parse(json);
+      assert.ifError(result.error);
+      assert.deepEqual(result.opened, [true, true]);
+      assert.deepEqual([result.requests, result.busy, result.ticked, result.focused, result.redocked, result.quota], [1, true, true, true, true, '周 96%']);
+      const rows = result.rows;
+      assert.equal(rows.length, 20);
+      for (const { theme, width, peerCount, running, floating, x, y, w, h, clipping, peersExposed, text, inOrder, exposed } of rows) {
+        const name = `${theme} ${width}px, ${peerCount} peers, ${running ? 'running' : 'idle'}`;
+        assert.deepEqual(text, ['关', '', '5h 80%', '6.2-astra', 'max', ...(running ? ['1m12s', '42.3 tok/s'] : [])], name);
+        assert.equal(h, 24, name);
+        assert.equal(w, rows.find((r) => r.running === running).w, name);
+        assert.equal(inOrder, true, name);
+        assert.equal(clipping, 0, name);
+        assert.equal(exposed, true, name);
+        assert.equal(peersExposed, true, name);
+        assert.equal(floating, w + peerCount * (30 + 6) > width - 32, name);
+        if (theme === 'light') t.diagnostic(`${name}: (${x.toFixed(2)}, ${y}) ${w.toFixed(2)} × ${h}px, clipping=${clipping}px`);
+      }
+    });
+  } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
 test('history cursors are integral and equal-time rows keep their pages when conversation metadata changes', async (t) => {
@@ -6339,6 +6399,8 @@ test('capsule pushes, reads and click receipts use only the target window withou
     hub.store.createJob({ jobId: 'finished', windowId: win.windowId, conversationId: 'current' });
     hub.store.finishJob('finished', { status: 'failed', error: 'private detail' });
     hub.store.createJob({ jobId: 'live', windowId: win.windowId, conversationId: 'current', prompt: 'private detail' });
+    hub.store.appendAction('live', 'command', 'read', 'README.md', 'private detail');
+    hub.store.updateActiveJob('live', { speed: { avgTps: 12.3, samples: 2 } });
     hub.store.createJob({ jobId: 'unclaimed', cwd: dir });
     const spies = ['listConversationGroups', 'listConversationHistory', 'getAllConversationStates', 'listActiveJobs', '_readHistory', '_loadConversationRegistry']
       .map((name) => t.mock.method(hub.store, name));
@@ -6352,6 +6414,8 @@ test('capsule pushes, reads and click receipts use only the target window withou
     try {
       await injector.syncNow();
       assert.equal(pushed.length, 1);
+      assert.equal(pushed[0].activeJobs[0].lastStep, '读取文件 · README.md');
+      assert.equal(pushed[0].activeJobs[0].speed.avgTps, 12.3);
       const token = injector._sessions.get('cdp').capsuleToken;
       for (const [method, path, body] of [
         ['GET', '/api/state', {}], ['POST', '/api/access', { ...scope, enabled: true }],
@@ -6360,6 +6424,8 @@ test('capsule pushes, reads and click receipts use only the target window withou
         const state = await srv.dispatchCapsuleApi(token, method, path, {}, body);
         assert.deepEqual(Object.keys(state.conversationStates), ['current']);
         assert.equal(state.activeJobs.length, 1);
+        assert.deepEqual(state.activeJobs[0].speed, { avgTps: 12.3 });
+        assert.equal(state.activeJobs[0].lastStep, '读取文件 · README.md');
         assert.equal(state.history[0].status, 'failed');
         assert.doesNotMatch(JSON.stringify(state), /private detail|hidden-other|private-other/);
       }

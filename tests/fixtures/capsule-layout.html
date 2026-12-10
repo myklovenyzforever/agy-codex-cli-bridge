@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<style>
+  body { margin: 0; }
+  header, [data-testid="title-menu-bar"] { display: flex; align-items: center; height: 32px; overflow: hidden; }
+  header { background: var(--background); }
+  [data-testid="title-menu-bar"] { flex: 1; min-width: 0; }
+  #menu { flex: 1 1 200px; min-width: 0; overflow: hidden; white-space: nowrap; }
+  .peer { flex: 0 0 30px; height: 16px; background: #888; }
+  #controls { flex: 0 0 32px; }
+  aside { position: absolute; right: 8px; top: 36px; }
+</style>
+<header>
+  <div data-testid="title-menu-bar">
+    <div id="menu">Antigravity</div>
+    <div id="agy-bridge-topbar-slot"><span class="peer"></span><span class="peer"></span></div>
+  </div>
+  <div id="controls"></div>
+</header>
+<button data-testid="toggle-aux-sidebar" aria-expanded="false">侧栏</button>
+<aside hidden>
+  <div data-testid="side-panel-sash"></div>
+  <button role="tab" title="Codex Bridge">Codex Bridge</button>
+  <div data-testid="sidecar-iframe-slot" hidden><iframe src="about:blank#agy-codex-bridge"></iframe></div>
+</aside>
+<pre id="metrics"></pre>
+<script src="/overlay-client.js"></script>
+<script>
+  async function inspectCapsule() {
+    const overlay = window.__AGYCodexBridgeOverlay;
+    const host = document.getElementById('agy-codex-bridge-capsule');
+    const shadow = host.shadowRoot;
+    const header = document.querySelector('header');
+    const menuBar = document.querySelector('[data-testid="title-menu-bar"]');
+    const peers = Array.from(menuBar.querySelectorAll('.peer'));
+    const wrap = shadow.querySelector('.pill-wrap');
+    const refresh = shadow.getElementById('cap-refresh');
+    const duration = shadow.getElementById('cap-duration');
+    const fields = ['#cap-switch', '#cap-logo .brand-icon', '#cap-refresh', '#cap-model', '.pill-tag', '#cap-duration', '#cap-speed']
+      .map((selector) => shadow.querySelector(selector));
+    const state = { ...overlay.getState(), settings: { defaultModel: 'gpt-6.2-astra', defaultReasoningEffort: 'max' },
+      quota: { primary: { remainingPercent: 80, windowHours: 5 } } };
+    const job = { conversationId: 'current', durationMs: 72_000, phase: 'running_command', speed: { streamTps: 42.3 } };
+    const rows = [];
+    for (const theme of ['light', 'dark']) {
+      document.documentElement.style.setProperty('--background', theme === 'light' ? '#ffffff' : '#181818');
+      for (const [width, peerCount] of [[960, 2], [420, 2], [320, 0], [320, 2], [240, 2]]) {
+        header.style.width = width + 'px';
+        peers.forEach((peer, i) => { peer.hidden = i >= peerCount; });
+        for (const running of [false, true]) {
+          overlay.updateState({ ...state, activeJobs: running ? [job] : [] });
+          const pill = wrap.getBoundingClientRect();
+          const bar = menuBar.getBoundingClientRect();
+          const floating = host.parentElement === document.body;
+          const bounds = floating ? { left: 0, right: innerWidth, top: bar.bottom, bottom: innerHeight } : bar;
+          const visible = fields.filter((el) => getComputedStyle(el).display !== 'none');
+          const rects = visible.map((el) => el.getBoundingClientRect());
+          const clipping = Math.max(0, bounds.left - pill.left, pill.right - bounds.right, bounds.top - pill.top, pill.bottom - bounds.bottom,
+            ...[wrap, ...shadow.querySelectorAll('button')].map((el) => el.scrollWidth - el.clientWidth),
+            ...rects.flatMap((r) => [pill.left - r.left, r.right - pill.right, pill.top - r.top, r.bottom - pill.bottom]));
+          const peersExposed = peers.slice(0, peerCount).every((peer) => {
+            const r = peer.getBoundingClientRect();
+            return r.left >= bar.left && r.right <= bar.right && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === peer;
+          });
+          rows.push({ theme, width, peerCount, running, floating, x: pill.x, y: pill.y, w: pill.width, h: pill.height, clipping, peersExposed,
+            text: visible.map((el) => el.textContent.trim()),
+            inOrder: rects.every((r, i) => !i || r.left >= rects[i - 1].right),
+            exposed: rects.every((r) => r.width > 0 && r.height > 0 && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === host) });
+        }
+      }
+    }
+
+    const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const sidebar = document.querySelector('aside');
+    const toggle = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+    const slot = sidebar.querySelector('[data-testid="sidecar-iframe-slot"]');
+    toggle.onclick = () => { sidebar.hidden = false; toggle.setAttribute('aria-expanded', 'true'); };
+    sidebar.querySelector('[role="tab"]').onclick = () => { slot.hidden = false; };
+    const opened = [];
+    for (const id of ['cap-logo', 'cap-btn']) {
+      sidebar.hidden = slot.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      shadow.getElementById(id).click();
+      await nextTask();
+      opened.push(slot.querySelector('iframe').getBoundingClientRect().width > 0);
+    }
+
+    let requests = 0, reply;
+    window.fetch = () => { requests++; return new Promise((resolve) => { reply = resolve; }); };
+    overlay.updateState({ ...state, activeJobs: [{ ...job, durationMs: 2400 }] });
+    refresh.focus();
+    refresh.click();
+    refresh.click();
+    const before = duration.textContent;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const ticked = duration.textContent !== before && duration === shadow.getElementById('cap-duration');
+    const busy = refresh.getAttribute('aria-busy') === 'true' && shadow.activeElement === refresh;
+    const completed = new Promise((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (refresh.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
+      });
+      observer.observe(refresh, { attributes: true, attributeFilter: ['aria-busy'] });
+    });
+    reply(Response.json({ quota: { secondary: { windowHours: 168, remainingPercent: 96 } } }));
+    await completed;
+    const focused = shadow.activeElement === refresh && refresh === shadow.getElementById('cap-refresh');
+    const redocked = new Promise((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (host.parentElement.id === 'agy-bridge-topbar-slot') {
+          observer.disconnect();
+          resolve(shadow.activeElement === refresh);
+        }
+      });
+      observer.observe(menuBar, { childList: true, subtree: true });
+    });
+    header.style.width = '960px';
+    const result = { rows, opened, requests, busy, ticked, focused, redocked: await redocked, quota: refresh.textContent };
+    overlay.dispose();
+    return result;
+  }
+  inspectCapsule().then((result) => { document.getElementById('metrics').textContent = JSON.stringify(result); })
+    .catch((error) => { document.getElementById('metrics').textContent = JSON.stringify({ error: String(error) }); });
+</script>
+</html>

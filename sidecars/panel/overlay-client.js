@@ -11,8 +11,9 @@
   const AGENT_AUTO = 'agent';
 
   const TOPBAR_SLOT_ID = 'agy-bridge-topbar-slot';
-  const TOPBAR_SLOT_STYLE = 'margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding-right:8px;height:100%;flex-shrink:1;min-width:0;-webkit-app-region:no-drag;';
-  const DOCK_STYLE = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:1;min-width:0;-webkit-app-region:no-drag;';
+  const TOPBAR_SLOT_STYLE = 'margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding-right:4px;height:100%;flex:none;white-space:nowrap;-webkit-app-region:no-drag;';
+  const HOST_STYLE = 'display:inline-flex;align-items:center;z-index:2147482000;flex:none;width:max-content;-webkit-app-region:no-drag;';
+  const DOCK_STYLE = 'position:relative;' + HOST_STYLE;
   const PANE_STYLE = DOCK_STYLE + 'margin-right:6px;';
 
   function removeEmptyTopbarSlot() {
@@ -64,11 +65,7 @@
   let disposed = false;
   let dockTimer = null;
   let liveTickTimer = null;
-  let lastRenderSig = '';
   let openingSidebar = false;
-  const pendingCapsule = new Map();
-  const acknowledgedCapsule = new Map();
-  const failedCapsuleHide = new Map();
   let refreshingQuota = false;
   let failedQuotaRefreshFor;
   const pendingAccess = new Map();
@@ -84,14 +81,6 @@
     editing_files: '修改文件', responding: '生成回复',
   };
   const quotaDateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', hour12: false });
-
-  function esc(str) {
-    return String(str ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
 
   function getCurrentConversationId() {
     let pathname;
@@ -142,10 +131,10 @@
     state.conversationStates = { ...state.conversationStates, [cid]: summary };
   }
 
-  function acknowledgeConversation(cid, summary, acknowledgements) {
+  function acknowledgeAccess(cid, summary) {
     if (!summary || getConvSummary(cid)?.updatedAt > summary.updatedAt) return;
     setConvSummary(cid, summary);
-    if (Number.isFinite(summary.updatedAt)) acknowledgements.set(cid, summary);
+    if (Number.isFinite(summary.updatedAt)) acknowledgedAccess.set(cid, summary);
   }
 
   function isConversationEnabled(cid) {
@@ -288,7 +277,7 @@
     const sec = Math.max(0, Number(ms || 0) / 1000);
     if (sec < 60) return `${sec.toFixed(1)}s`;
     const totalMin = Math.floor(sec / 60);
-    if (totalMin < 60) return `${totalMin}m${Math.round(sec % 60)}s`;
+    if (totalMin < 60) return `${totalMin}m${Math.floor(sec % 60)}s`;
     const h = Math.floor(totalMin / 60);
     return `${h}h${totalMin % 60}m`;
   }
@@ -309,7 +298,11 @@
   function syncLiveTick() {
     const cid = getCurrentConversationId();
     if (!disposed && isCurrentCapsuleVisible(cid) && currentWindowJob(cid)) {
-      liveTickTimer ??= setInterval(renderCapsule, 200);
+      liveTickTimer ??= setInterval(() => {
+        const current = getCurrentConversationId();
+        if (current !== lastObservedCid) handleRouteChange();
+        else updateDuration(currentWindowJob(current));
+      }, 200);
     } else if (liveTickTimer !== null) {
       clearInterval(liveTickTimer);
       liveTickTimer = null;
@@ -367,6 +360,9 @@
 
   // Create capsule host
   const capsuleHost = document.createElement('div');
+  const dockProbe = document.createElement('div');
+  let observedSlot = null;
+  const dockObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(ensureMounted) : null;
   capsuleHost.id = CAPSULE_ID;
   const capsuleShadow = capsuleHost.attachShadow({ mode: 'open' });
 
@@ -380,7 +376,7 @@
     .theme-light { color-scheme: light; }
     .theme-dark { color-scheme: dark; }
     .theme-light, .theme-dark {
-      display: flex; border-radius: 99px;
+      display: flex; width: max-content; border-radius: 99px; white-space: nowrap;
       --cap-text: light-dark(#18181b, #fafafa);
       --cap-muted: light-dark(#52525b, #a1a1aa);
       --cap-fill: light-dark(rgba(10, 10, 12, .04), rgba(255, 255, 255, .055));
@@ -398,22 +394,21 @@
     }
     .local-palette { background: light-dark(#fff, #0a0a0c); }
     .pill-wrap {
-      height: 24px; display: inline-flex; align-items: center; overflow: hidden; border-radius: inherit;
+      height: 24px; display: inline-flex; align-items: center; flex: none; border-radius: inherit;
       border: 1px solid var(--cap-edge); background: var(--cap-fill); -webkit-app-region: no-drag;
     }
-    .pill-wrap:hover { background: var(--cap-hover); }
     .pill-wrap.failed, .pill-wrap.access-error { border-color: var(--cap-error); }
     button {
-      display: inline-flex; align-items: center; justify-content: center; height: 100%;
-      padding: 0 5px; border: 0; background: transparent; color: var(--cap-muted);
-      font-weight: 500; font-family: inherit; font-size: 12px; line-height: 1;
+      display: inline-flex; align-items: center; justify-content: center; height: 100%; flex: none;
+      padding: 0 4px; border: 0; background: transparent; color: var(--cap-muted);
+      font-weight: 500; font-family: inherit; font-size: 11.5px; line-height: 1;
       font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
       transition: background .15s, color .15s, opacity .15s;
     }
     button:hover { background: var(--cap-hover); color: var(--cap-text); }
     button:focus-visible { outline: 2px solid var(--cap-focus); outline-offset: -2px; }
-    button:disabled { cursor: progress; }
-    .pill-switch { gap: 4px; padding-inline: 8px 6px; }
+    button:disabled, button[aria-busy="true"] { cursor: progress; }
+    .pill-switch { gap: 3px; padding-inline: 6px 4px; border-radius: 99px 0 0 99px; }
     .pill-switch::before { content: ""; width: 6px; height: 6px; border-radius: 50%; border: 1px solid currentColor; box-sizing: border-box; }
     .pill-switch.is-on {
       color: light-dark(#065f46, #86efc7);
@@ -421,30 +416,24 @@
     }
     .pill-switch.is-on::before { background: currentColor; }
     .pill-wrap.running .pill-switch::before { background: #10b981; border-color: #10b981; animation: cap-breathe 2s ease-in-out infinite; }
-    .pill { gap: 5px; padding-inline: 7px; }
-    .pill-switch.is-on + .pill { color: var(--cap-text); }
+    .pill { gap: 3px; padding-inline: 3px 5px; border-radius: 0 99px 99px 0; }
+    #cap-logo, #cap-model { color: var(--cap-text); }
     .brand-icon { width: 12.5px; height: 12.5px; flex: none; }
-    .pill-tag { padding: 2px 4px; font-size: 11.5px; border-radius: 4px; background: var(--cap-hover); }
-    .pill-quota, .pill-activity { font-size: 11.5px; color: var(--cap-muted); }
-    .pill-quota.is-warning { color: var(--cap-error); }
-    .pill-activity { max-width: 78px; overflow: hidden; text-overflow: ellipsis; }
-    .pill-quota:empty, .pill-activity:empty { display: none; }
-    .pill-refresh, .pill-hide {
-      padding-inline: 5px; border-left: 1px solid rgba(128, 128, 128, .16); opacity: .7;
+    .pill-tag { padding: 2px 3px; font-size: 11px; border-radius: 4px; background: var(--cap-hover); }
+    .pill-quota, #cap-duration, #cap-speed { font-size: 11px; color: var(--cap-muted); }
+    .pill-quota { position: relative; border-inline: 1px solid var(--cap-edge); }
+    .pill-quota.is-warning { --cap-muted: var(--cap-error); color: var(--cap-error); }
+    .pill-quota[aria-busy="true"] { color: transparent; }
+    .pill-quota[aria-busy="true"]::after {
+      content: ""; position: absolute; width: 10px; height: 10px;
+      border: 1.5px solid var(--cap-muted); border-inline-end-color: transparent; border-radius: 50%;
+      animation: cap-spin .75s linear infinite;
     }
-    .pill-hide { padding-inline-end: 7px; }
-    .pill-wrap:is(:hover, :focus-within) :is(.pill-refresh, .pill-hide) { opacity: 1; }
-    .pill-refresh.is-spinning svg { animation: cap-spin .75s linear infinite; }
-    #root:is([data-fit="compact"], [data-fit="small"], [data-fit="minimal"]) .pill-quota:not(.is-warning),
-    #root:is([data-fit="small"], [data-fit="minimal"]) .pill-tag,
-    #root[data-fit="minimal"] :is(#cap-label, .pill-hide, .pill-refresh) { display: none; }
-    #root[data-fit="minimal"] .pill { gap: 3px; padding-inline: 4px; }
-    #root[data-fit="minimal"] .pill-activity { max-width: 5em; }
-    .pill-quota.is-warning, .pill-switch { flex: none; }
+    #cap-duration:empty, #cap-speed:empty { display: none; }
     @keyframes cap-spin { to { transform: rotate(360deg); } }
     @keyframes cap-breathe { 50% { opacity: .5; } }
     @media (prefers-reduced-motion: reduce) {
-      *, *::before { animation: none !important; transition: none !important; }
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
     @media (forced-colors: active) {
       .pill-switch[aria-checked="true"]::before { background: Highlight; forced-color-adjust: none; }
@@ -453,6 +442,53 @@
 
   capsuleShadow.innerHTML = `<style>${CAPSULE_CSS}</style><div id="root"></div>`;
   const capsuleRoot = capsuleShadow.getElementById('root');
+  capsuleRoot.innerHTML = `
+    <div class="pill-wrap">
+      <button type="button" id="cap-switch" class="pill-switch" role="switch" aria-label="当前对话的 Codex 开关"></button>
+      <button type="button" id="cap-logo" aria-label="打开右侧 Codex Bridge 面板" title="打开右侧 Codex Bridge 面板">
+        <svg class="brand-icon" width="12.5" height="12.5" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
+        </svg>
+      </button>
+      <button type="button" id="cap-refresh" class="pill-quota"></button>
+      <button type="button" id="cap-btn" class="pill">
+        <span id="cap-model"></span>
+        <span class="pill-tag"></span>
+        <span id="cap-duration"></span>
+        <span id="cap-speed"></span>
+      </button>
+    </div>
+  `;
+  const wrap = capsuleRoot.querySelector('.pill-wrap');
+  const switchButton = capsuleShadow.getElementById('cap-switch');
+  const refreshButton = capsuleShadow.getElementById('cap-refresh');
+  const panelButton = capsuleShadow.getElementById('cap-btn');
+  const modelLabel = capsuleShadow.getElementById('cap-model');
+  const effortLabel = capsuleRoot.querySelector('.pill-tag');
+  const durationLabel = capsuleShadow.getElementById('cap-duration');
+  const speedLabel = capsuleShadow.getElementById('cap-speed');
+
+  for (const [button, action] of [
+    [switchButton, toggleCodexAccess], [capsuleShadow.getElementById('cap-logo'), openRightSidebar],
+    [refreshButton, refreshCodexQuota], [panelButton, openRightSidebar],
+  ]) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void action();
+    });
+  }
+
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  function setAttribute(node, name, value) {
+    if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+
+  function updateDuration(job) {
+    setText(durationLabel, job ? fmtDur(getLiveElapsedMs(job)) : '');
+  }
 
   function findComposerToolbar() {
     try {
@@ -478,7 +514,17 @@
     return null;
   }
 
+  function observeDock(slot) {
+    if (!dockObserver || slot === observedSlot) return;
+    dockObserver.disconnect();
+    observedSlot = slot;
+    if (slot) {
+      for (const node of [slot.parentElement, slot, capsuleHost]) dockObserver.observe(node);
+    }
+  }
+
   function dockInMenuBar(menuBar) {
+    const focus = capsuleShadow.activeElement;
     let slot = menuBar.querySelector(`#${TOPBAR_SLOT_ID}`) || document.getElementById(TOPBAR_SLOT_ID);
     if (!slot) {
       slot = document.createElement('div');
@@ -486,10 +532,28 @@
     }
     if (slot.parentElement !== menuBar || menuBar.lastElementChild !== slot) menuBar.appendChild(slot);
     setDockStyle(slot, TOPBAR_SLOT_STYLE);
-    setDockStyle(capsuleHost, DOCK_STYLE);
-    if (capsuleHost.parentElement !== slot || slot.lastElementChild !== capsuleHost) {
-      slot.appendChild(capsuleHost);
+    // Measure the in-flow position without moving a focused floating capsule.
+    const floating = capsuleHost.parentElement === document.body;
+    const anchor = floating ? dockProbe : capsuleHost;
+    if (floating) setDockStyle(dockProbe, `flex:none;width:${capsuleHost.getBoundingClientRect().width}px;`);
+    else setDockStyle(capsuleHost, DOCK_STYLE);
+    if (slot.lastElementChild !== anchor) slot.appendChild(anchor);
+    const bar = menuBar.getBoundingClientRect?.();
+    const box = anchor.getBoundingClientRect?.();
+    if (floating) dockProbe.remove();
+    const row = menuBar.parentElement?.getBoundingClientRect?.();
+    const right = bar && Math.min(bar.right, row?.right ?? Infinity, window.innerWidth);
+    const clipped = box?.width && bar?.width && (box.left < Math.max(0, bar.left, row?.left ?? 0) || box.right > right);
+    if (clipped) {
+      const left = Math.max(0, right - box.width - 4);
+      setDockStyle(capsuleHost, `position:fixed;top:${Math.ceil(bar.bottom) + 4}px;left:${left}px;${HOST_STYLE}`);
+    } else if (floating) {
+      setDockStyle(capsuleHost, DOCK_STYLE);
     }
+    const parent = clipped ? document.body : slot;
+    if (capsuleHost.parentElement !== parent) parent.appendChild(capsuleHost);
+    if (focus && capsuleShadow.activeElement !== focus) focus.focus({ preventScroll: true });
+    observeDock(slot);
   }
 
   function isDefaultCapsuleVisible(settings) {
@@ -498,7 +562,6 @@
 
   function isCurrentCapsuleVisible(cid) {
     const defaultVisible = isDefaultCapsuleVisible(state.settings);
-    if (pendingCapsule.has(cid)) return pendingCapsule.get(cid);
     if (!cid) return state.windowCapsuleVisible ?? defaultVisible;
     const conv = getConvSummary(cid);
     if (typeof conv?.capsuleVisible === 'boolean') return conv.capsuleVisible;
@@ -506,6 +569,7 @@
   }
 
   function unmountCapsule() {
+    observeDock(null);
     capsuleHost.remove();
     removeEmptyTopbarSlot();
   }
@@ -516,6 +580,14 @@
       unmountCapsule();
       return;
     }
+    if (state.settings?.capsuleDockMode !== 'composer') {
+      const menuBar = document.querySelector('[data-testid="title-menu-bar"]');
+      if (menuBar) {
+        dockInMenuBar(menuBar);
+        return;
+      }
+    }
+    observeDock(null);
     if (state.settings?.capsuleDockMode === 'composer') {
       const comp = findComposerToolbar();
       if (comp?.container && comp.refNode) {
@@ -525,12 +597,6 @@
           comp.container.insertBefore(capsuleHost, refNode);
         }
         removeEmptyTopbarSlot();
-        return;
-      }
-    } else {
-      const menuBar = document.querySelector('[data-testid="title-menu-bar"]');
-      if (menuBar) {
-        dockInMenuBar(menuBar);
         return;
       }
     }
@@ -556,82 +622,10 @@
           top = Math.max(top, Math.ceil(rect.bottom) + 4);
         }
       }
-      setDockStyle(capsuleHost, `position:fixed;top:${top}px;inset-inline-end:max(8px,env(safe-area-inset-right));z-index:2147482000;display:inline-flex;align-items:center;-webkit-app-region:no-drag;`);
+      setDockStyle(capsuleHost, `position:fixed;top:${top}px;inset-inline-end:max(8px,env(safe-area-inset-right));${HOST_STYLE}`);
       if (capsuleHost.parentElement !== document.body) document.body.appendChild(capsuleHost);
     }
     removeEmptyTopbarSlot();
-  }
-
-  function fitCapsule() {
-    const parent = capsuleHost.parentElement;
-    if (!parent) return;
-    const dock = parent.id === TOPBAR_SLOT_ID ? parent.parentElement : parent;
-    // Take the row's budget before subtracting peer plugins, never the pill's
-    // rendered width. Hiding a label must not immediately change the breakpoint.
-    const row = dock.parentElement && dock.parentElement !== document.body ? dock.parentElement : dock;
-    let space = row.clientWidth || window.innerWidth || Infinity;
-    if (parent === document.body) space /= 2;
-    else {
-      for (let node = capsuleHost; node && node !== row; node = node.parentElement) {
-        const container = node.parentElement;
-        if (!container) break;
-        const style = window.getComputedStyle?.(container);
-        space -= (parseFloat(style?.paddingLeft) || 0) + (parseFloat(style?.paddingRight) || 0);
-        for (const peer of container.children) {
-          if (peer === node) continue;
-          const width = peer.getBoundingClientRect?.().width || 0;
-          if (width) space -= width + (parseFloat(style?.columnGap) || 0);
-        }
-      }
-    }
-    const fit = space < 210 ? 'minimal' : space < 285 ? 'small' : space < 355 ? 'compact' : 'full';
-    if (capsuleRoot.getAttribute?.('data-fit') !== fit) capsuleRoot.setAttribute?.('data-fit', fit);
-  }
-
-  async function hideCapsule() {
-    const cid = getCurrentConversationId();
-    if (!isCurrentCapsuleVisible(cid)) return;
-    const previousState = state;
-    const previous = getConvSummary(cid);
-    pendingCapsule.set(cid, false);
-    failedCapsuleHide.delete(cid);
-    const hidden = { capsuleVisible: false, effectiveCapsuleVisible: false };
-    if (cid) setConvSummary(cid, { ...previous, conversationId: cid, ...hidden });
-    unmountCapsule();
-    syncLiveTick();
-    try {
-      const res = await apiCall('/api/capsule/visibility', {
-        method: 'POST', body: cid ? { conversationId: cid, capsuleVisible: false } : { windowId: cfg.windowId, capsuleVisible: false },
-      });
-      if (disposed) return;
-      if (!cid) {
-        if (res.windowVisibilityRevision >= (state.windowVisibilityRevision || 0)) {
-          state.windowCapsuleVisible = res.windowCapsuleVisible;
-          state.windowVisibilityRevision = res.windowVisibilityRevision;
-        }
-        notifySidecarAccessChanged();
-        return;
-      }
-      const summary = res?.conversationStates?.[cid];
-      if (summary) acknowledgeConversation(cid, summary, acknowledgedCapsule);
-      else setConvSummary(cid, { ...getConvSummary(cid), conversationId: cid, ...hidden });
-    } catch (err) {
-      if (disposed) return;
-      const current = getConvSummary(cid);
-      // A replaced snapshot already contains the server's visibility for this conversation.
-      if (cid && state === previousState && current?.updatedAt === previous?.updatedAt) {
-        setConvSummary(cid, {
-          ...current,
-          capsuleVisible: previous?.capsuleVisible ?? null,
-          effectiveCapsuleVisible: previous?.effectiveCapsuleVisible,
-        });
-      }
-      const message = String(err?.message || '连接异常').replace(/\s+/g, ' ').slice(0, 160);
-      failedCapsuleHide.set(cid, { message, expiresAt: Date.now() + 4000 });
-    } finally {
-      pendingCapsule.delete(cid);
-      handleRouteChange();
-    }
   }
 
   async function toggleCodexAccess() {
@@ -687,7 +681,7 @@
       if (res?.settings) state.settings = res.settings;
       applyPendingNewAccess(res);
       const summary = res?.conversationStates?.[cid];
-      acknowledgeConversation(cid, summary, acknowledgedAccess);
+      acknowledgeAccess(cid, summary);
       displayAccess(cid, res?.codexAccess?.enabled ?? nextEnabled);
       if (state.codexAccess?.conversationId === cid && res?.codexAccess) {
         state.codexAccess = res.codexAccess;
@@ -789,26 +783,27 @@
     const quotaWarning = quotaBlocked || qBadgeWin?.remainingPercent <= 15;
     const qText = qBadgeWin
       ? `${quotaWinLabel(qBadgeWin, true, showSecondary ? '周' : '5h')} ${qBadgeWin.remainingPercent}%${quotaWarning ? '!' : ''}`
-      : (quotaBlocked ? '额度受限!' : '');
+      : (quotaBlocked ? '额度受限!' : '--%');
 
-    const label = active ? `Codex · ${mName} · ${fmtDur(getLiveElapsedMs(active))}` : `Codex · ${mName}`;
     const now = Date.now();
     const failureAge = now - Date.parse(latestHist?.finishedAt);
     const recentFailure = latestHist?.status === 'failed' && failureAge >= 0 && failureAge < 30_000;
-    const statusClass = active ? ' running' : recentFailure ? ' failed' : '';
     const failure = cid ? failedAccess.get(cid) : failedDraftAccess.get(draftKey);
     const accessError = failure?.expiresAt > now ? `开关切换失败：${failure.message}` : '';
-    const hideFailure = failedCapsuleHide.get(cid);
-    const hideError = hideFailure?.expiresAt > now ? `隐藏悬浮胶囊失败：${hideFailure.message}` : '';
     const phase = active?.phase ? (PHASE_LABELS[active.phase] || active.phase) : '';
-    const streamTps = active?.speed?.streamTps;
-    const tps = streamTps || active?.speed?.currentTps;
-    const speedText = Number.isFinite(tps) && tps > 0 ? `${tps.toFixed(1)} tok/s` : '';
-    const speedKind = streamTps ? (active.speed.estimated ? '流式估算' : '实时') : '上轮实测';
-    const runningTool = ['running_command', 'running_tool', 'editing_files'].includes(active?.phase);
-    const activity = runningTool ? phase : (speedText || phase || (active ? '运行中' : ''));
+    const speed = active?.speed;
+    const tps = [speed?.streamTps, speed?.currentTps, speed?.avgTps].find((n) => Number.isFinite(n) && n > 0);
+    const speedText = tps ? `${tps.toFixed(1)} tok/s` : '';
+    const speedKind = tps === speed?.streamTps ? (speed?.estimated ? '流式估算' : '实时')
+      : tps === speed?.currentTps ? '上轮实测' : '平均';
     const lastStep = (active || latestHist)?.lastStep;
     const recentError = recentFailure && (latestHist.errorPreview || latestHist.error);
+    const quotaDetails = [
+      describeQuotaWindow(qPri, '5h 窗口'),
+      describeQuotaWindow(qSec, '7 天周额度'),
+      `配额更新：${formatQuotaTime(state.quota?.fetchedAt) || '暂无时间'}`,
+      quotaBlocked && '当前额度已受限',
+    ].filter(Boolean).join('\n');
     const title = [
       '点击直接打开右侧 Codex Bridge 面板',
       `模型：${modelTitle} · 思考档位：${effortTitle}`,
@@ -816,12 +811,8 @@
       speedText && `输出速度：${speedText}（${speedKind}）`,
       lastStep && `最近步骤：${lastStep}`,
       recentError && `最近错误：${String(recentError).slice(0, 160)}`,
-      describeQuotaWindow(qPri, '5h 窗口'),
-      describeQuotaWindow(qSec, '7 天周额度'),
-      `配额更新：${formatQuotaTime(state.quota?.fetchedAt) || '暂无时间'}`,
-      quotaBlocked && '当前额度已受限',
+      quotaDetails,
       accessError,
-      hideError,
     ].filter(Boolean).join('\n');
 
     const pending = cid ? pendingAccess.has(cid) : pendingNewAccessOptimistic.has(draftKey);
@@ -831,67 +822,31 @@
     const switchTitle = accessError || (cid
       ? (isOn ? '关闭当前对话的 Codex 调用' : '开启当前对话的 Codex 调用')
       : draftTitle);
-    const refreshTitle = failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
-    const hideTitle = hideError || (cid
-      ? '隐藏悬浮胶囊（可在右侧 Codex Bridge 面板一键恢复）'
-      : '隐藏此欢迎窗口的悬浮胶囊');
-    const sig = JSON.stringify([cid, themeCls, isOn, pending, switchTitle, statusClass, mName, effortTag, qText, refreshingQuota, refreshTitle, hideError]);
-    if (sig === lastRenderSig && capsuleRoot.firstChild) {
-      const labelEl = capsuleShadow.getElementById('cap-label');
-      if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
-      const activityEl = capsuleShadow.getElementById('cap-activity');
-      if (activityEl && activityEl.textContent !== activity) activityEl.textContent = activity;
-      const button = capsuleShadow.getElementById('cap-btn');
-      if (button?.getAttribute('title') !== title) button?.setAttribute('title', title);
-      return;
-    }
-    lastRenderSig = sig;
+    const refreshHint = refreshingQuota ? '正在刷新 Codex 剩余额度'
+      : failedQuotaRefreshFor === cid ? '额度刷新失败，点击重试' : '立即刷新 Codex 剩余额度';
 
-    capsuleRoot.innerHTML = `
-      <div class="${themeCls}">
-        <div class="pill-wrap${statusClass}${accessError || hideError ? ' access-error' : ''}">
-          <button type="button" role="switch" aria-checked="${isOn}" aria-label="当前对话的 Codex 开关" class="pill-switch ${isOn ? 'is-on' : ''}" id="cap-switch" ${pending ? 'disabled' : ''} title="${esc(switchTitle)}">
-            <span>${isOn ? '开' : '关'}${accessError ? ' !' : ''}</span>
-          </button>
-          <button type="button" class="pill" id="cap-btn" title="${esc(title)}">
-            <svg class="brand-icon${active ? ' running' : ''}" width="12.5" height="12.5" viewBox="0 0 24 24" aria-hidden="true">
-              <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
-            </svg>
-            <span id="cap-label">${esc(label)}</span>
-            <span class="pill-tag">${esc(effortTag)}</span>
-            <span class="pill-quota${quotaWarning ? ' is-warning' : ''}">${esc(qText)}</span>
-            <span class="pill-activity" id="cap-activity">${esc(activity)}</span>
-          </button>
-          <button type="button" class="pill-refresh ${refreshingQuota ? 'is-spinning' : ''}" id="cap-refresh" ${refreshingQuota ? 'disabled' : ''} title="${refreshTitle}" aria-label="刷新额度" aria-busy="${refreshingQuota}">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67"/>
-              <path d="M13.5 2.5v2.6h-2.6"/>
-            </svg>
-          </button>
-          <button type="button" class="pill-hide" id="cap-hide" title="${esc(hideTitle)}" aria-label="隐藏悬浮胶囊">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M4 4l8 8m0-8-8 8"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-    `;
-    capsuleShadow.getElementById('cap-switch')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void toggleCodexAccess();
-    });
-    capsuleShadow.getElementById('cap-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void openRightSidebar();
-    });
-    capsuleShadow.getElementById('cap-refresh')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void refreshCodexQuota();
-    });
-    capsuleShadow.getElementById('cap-hide')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void hideCapsule();
-    });
+    setAttribute(capsuleRoot, 'class', themeCls);
+    wrap.classList.toggle('running', Boolean(active));
+    wrap.classList.toggle('failed', !active && recentFailure);
+    wrap.classList.toggle('access-error', Boolean(accessError));
+    switchButton.classList.toggle('is-on', isOn);
+    switchButton.disabled = pending;
+    setAttribute(switchButton, 'aria-checked', String(isOn));
+    setAttribute(switchButton, 'title', switchTitle);
+    setText(switchButton, isOn ? '开' : '关');
+
+    refreshButton.classList.toggle('is-warning', quotaWarning);
+    setAttribute(refreshButton, 'title', refreshHint + '\n' + quotaDetails);
+    setAttribute(refreshButton, 'aria-label', `${refreshHint}，${qText}`);
+    setAttribute(refreshButton, 'aria-busy', String(refreshingQuota));
+    // Native disabled would drop keyboard focus while the refresh request is in flight.
+    setAttribute(refreshButton, 'aria-disabled', String(refreshingQuota));
+    setText(refreshButton, qText);
+    setAttribute(panelButton, 'title', title);
+    setText(modelLabel, mName);
+    setText(effortLabel, effortTag);
+    setText(speedLabel, speedText);
+    updateDuration(active);
   }
 
   function handleRouteChange() {
@@ -912,21 +867,19 @@
         }
       }).catch(() => {}); // The periodic CDP snapshot also follows navigation.
     }
-    ensureMounted();
-    fitCapsule();
     renderCapsule();
+    ensureMounted();
     syncLiveTick();
   }
 
   handleRouteChange();
-  window.addEventListener('resize', fitCapsule);
   window.addEventListener('popstate', handleRouteChange);
   window.addEventListener('hashchange', handleRouteChange);
   window.navigation?.addEventListener('currententrychange', handleRouteChange);
   // pushState and replaceState on older hosts are also observed by the existing docking timer.
   dockTimer = setInterval(() => {
     const now = Date.now();
-    for (const failures of [failedAccess, failedDraftAccess, failedCapsuleHide]) {
+    for (const failures of [failedAccess, failedDraftAccess]) {
       for (const [cid, failure] of failures) {
         if (failure.expiresAt <= now) failures.delete(cid);
       }
@@ -955,13 +908,11 @@
       applyPendingNewAccess({ pendingNewAccess, pendingNewAccessRevision });
       stateReceivedAt = Date.now();
       // HTTP acknowledgements can arrive ahead of an older CDP snapshot already in flight.
-      for (const acknowledgements of [acknowledgedAccess, acknowledgedCapsule]) {
-        for (const [cid, summary] of acknowledgements) {
-          if (incomingSummaries?.[cid]?.updatedAt >= summary.updatedAt) acknowledgements.delete(cid);
-          else if ((getConvSummary(cid)?.updatedAt ?? -Infinity) < summary.updatedAt) {
-            setConvSummary(cid, summary);
-            displayAccess(cid, summary.enabled);
-          }
+      for (const [cid, summary] of acknowledgedAccess) {
+        if (incomingSummaries?.[cid]?.updatedAt >= summary.updatedAt) acknowledgedAccess.delete(cid);
+        else if ((getConvSummary(cid)?.updatedAt ?? -Infinity) < summary.updatedAt) {
+          setConvSummary(cid, summary);
+          displayAccess(cid, summary.enabled);
         }
       }
       for (const [cid, enabled] of pendingAccess) displayAccess(cid, enabled);
@@ -972,7 +923,6 @@
       disposed = true;
       clearInterval(dockTimer);
       syncLiveTick();
-      window.removeEventListener('resize', fitCapsule);
       window.removeEventListener('popstate', handleRouteChange);
       window.removeEventListener('hashchange', handleRouteChange);
       window.navigation?.removeEventListener('currententrychange', handleRouteChange);
