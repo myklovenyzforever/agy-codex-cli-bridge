@@ -1960,7 +1960,10 @@ function renderLiveControls(job) {
   if (!id) return;
   document.getElementById('live-phase').textContent = phaseZh(job.phase);
   const lastAction = job.lastAction || job.steps?.findLast((step) => step.label && !['message', 'reasoning'].includes(step.kind))?.label;
-  document.getElementById('live-action').textContent = lastAction || '等待执行动作';
+  const text = lastAction || '等待执行动作';
+  const actionEl = document.getElementById('live-action');
+  actionEl.textContent = text;
+  actionEl.title = text;
 }
 
 async function loadInspectorDetail(jobId, key) {

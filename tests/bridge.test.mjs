@@ -5849,6 +5849,107 @@ test('a shared narrow topbar keeps all applicable items and only the current win
   } finally { overlay.dispose(); }
 });
 
+test('Chrome keeps long Sidecar commands and unwrapped diffs inside a narrow Monitor', async (t) => {
+  const chrome = chromeExecutable();
+  if (!chrome) return t.skip('Set CHROME_BIN to run the browser panel test');
+  await withTempDir(async (dir) => {
+    const { script, css } = loadPanelBundle();
+    writeFileSync(join(dir, 'panel.js'), script);
+    writeFileSync(join(dir, 'styles.css'), css);
+    const token = 'abcdefgh'.repeat(80);
+    const job = {
+      jobId: 'layout', conversationId: 'narrow', status: 'running', phase: 'running',
+      lastAction: String.raw`"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -Command '$OutputEncoding = [Text.UTF8Encoding]::new($false); Write-Output ${token}'`,
+      liveText: ['https://example.test/' + token, '', '```text', token, '```'].join('\n'),
+      steps: [{ kind: 'command', label: token, command: 'echo ' + token }],
+      diffText: 'diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+' + token,
+    };
+    const frameHtml = `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css"><div id="app"></div>
+      <script>
+        window.job = ${JSON.stringify(job)};
+        window.sidecar = { conversationId: job.conversationId, async fetch(path) {
+          if (path.startsWith('/api/job?')) return Response.json({ job });
+          const running = job.status === 'running';
+          const active = running ? [job] : [];
+          return Response.json({ settings: {}, conversationId: job.conversationId, activeJobs: active,
+            conversationActiveJobs: active, conversationHistory: running ? [] : [job] });
+        } };
+      </script><script src="panel.js"></script>`;
+    async function measure(frame) {
+      const doc = frame.contentDocument;
+      const win = frame.contentWindow;
+      const find = (selector) => {
+        const el = doc.querySelector(selector);
+        if (!el) throw Error('Missing ' + selector);
+        return el;
+      };
+      const waitFor = async (selector) => {
+        for (let i = 0; i < 100 && !doc.querySelector(selector); i++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return find(selector);
+      };
+      const results = [];
+      function checkWidths(selectors) {
+        const tab = find('#tab-content');
+        for (const width of [320, 380, 440]) {
+          frame.style.width = width + 'px';
+          const frameWidth = frame.getBoundingClientRect().width;
+          const bounds = tab.getBoundingClientRect();
+          function check(ok, message) {
+            if (!ok) throw Error(width + 'px ' + win.job.status + ': ' + message);
+          }
+          const root = doc.documentElement;
+          check(frameWidth === width && win.innerWidth === width, 'incorrect viewport ' + win.innerWidth);
+          for (const el of [root, tab]) check(el.scrollWidth <= el.clientWidth, el.tagName + ' overflows');
+          for (const selector of selectors) {
+            find(selector);
+            for (const el of doc.querySelectorAll(selector)) {
+              const rect = el.getBoundingClientRect();
+              check(rect.width > 0 && rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1, selector + ' outside tab');
+            }
+          }
+          if (win.job.status === 'running') {
+            const action = find('#live-action');
+            check(action.title === win.job.lastAction && action.textContent === action.title, 'incomplete command');
+            check(action.scrollWidth > action.clientWidth && win.getComputedStyle(action).textOverflow === 'ellipsis', 'missing ellipsis');
+          } else {
+            const diff = find('.diff-body.no-wrap');
+            check(diff.scrollWidth > diff.clientWidth, 'diff should scroll internally');
+          }
+          results.push([win.job.status, width]);
+        }
+      }
+      await waitFor('.md-code');
+      checkWidths(['.card', '.md-code', '.live-controls', '#live-action', '#live-phase', '.steer-row', '#wb-steer-input', '#wb-steer-send', '#btn-job-cancel']);
+      // Monitor exposes the timeline and changes once this job finishes.
+      win.job.status = 'completed';
+      find('#btn-refresh-top').click();
+      (await waitFor('#diff-preview-toggle')).click();
+      find('[data-diff-file]').click();
+      find('#diff-wrap').click();
+      find('[data-detail-key="timeline:layout"]').open = true;
+      checkWidths(['.card', '.md-code', '.tl-title-prose', '.diff-body.no-wrap']);
+      return results;
+    }
+    const html = `<!doctype html><meta charset="utf-8"><iframe style="height:550px;border:0"></iframe><pre id="result"></pre>
+      <script>
+        const frame = document.querySelector('iframe');
+        frame.onload = async () => {
+          const result = document.querySelector('#result');
+          try { result.textContent = JSON.stringify(await (${measure})(frame)); }
+          catch (error) { result.textContent = String(error); }
+        };
+        frame.srcdoc = ${JSON.stringify(frameHtml).replaceAll('<', '\\u003c')};
+      </script>`;
+    const page = join(dir, 'layout.html');
+    writeFileSync(page, html);
+    const dom = await readChromeDom(chrome, pathToFileURL(page).href);
+    const result = dom.match(/<pre id="result">([^<]*)<\/pre>/)?.[1];
+    assert.equal(result, JSON.stringify(['running', 'completed'].flatMap(status => [320, 380, 440].map(width => [status, width]))));
+  });
+});
+
 function chromeExecutable() {
   return process.env.CHROME_BIN || [
     ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean)
