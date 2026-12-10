@@ -11,18 +11,27 @@ Use the `agy-codex-bridge_codex` MCP server tools to collaborate with the local 
 
 1. `codex_models`: Inspect available models, supported reasoning efforts, current-conversation Codex ON/OFF switch (`codexAccess`), the user's currently selected defaults, `~/.codex/config.toml` defaults, and live 5h/7d quotas.
 2. `codex_run`: Start a Codex task (`code`, `ask`, or `review`).
-   - **Current-conversation switch**: Once switched ON for a conversation, it remains enabled for every turn in that conversation until switched OFF. Whenever `codexAccess.enabled === true`, proactively prefer delegating substantive coding, debugging, review, and refactoring tasks to `codex_run` (if `AGY-StepCode-Bridge` is also enabled in the same conversation, route by user naming between Codex and StepCode / Step 5, or call both in parallel when cross-model comparison/review is requested), while keeping text-writing/documentation/copywriting/translation/summarization tasks with Antigravity directly; when OFF (`CODEX_DISABLED`), do NOT bypass or retry Codex, and follow any other enabled CLI bridge plugin or complete with Antigravity directly. (Pass `conversationId` only if declared in the active tool schema; otherwise the Hub auto-tracks the active window conversation.)
-   - **Respect UI selection or Smart Auto mode**: Check `effectiveDefaults.agentAutoModel` and `effectiveDefaults.agentAutoReasoningEffort` from `codex_models`. Omit `model`, `reasoningEffort`, and `sandbox` when locked in UI (unless the user explicitly requested a single-call override in chat with `forceModel: true`). When `agentAutoModel === true`, actively pass a suitable `model` from `models` for the task; when `agentAutoReasoningEffort === true`, actively pass `reasoningEffort` matched to task difficulty (`low`/`medium` for simple tweaks, `high` for standard coding/tests, `xhigh`/`max` for complex refactoring or hard bugs — **capped at `max`; never auto-select `ultra`**).
+   - **Current-conversation switch**: Once switched ON for a conversation, it remains enabled for every turn in that conversation until switched OFF. Whenever `codexAccess.enabled === true`, proactively prefer delegating substantive coding, debugging, review, and refactoring tasks to `codex_run` (if `AGY-StepCode-Bridge` is also enabled in the same conversation, route by user naming between Codex and StepCode / Step 5, or call both in parallel when cross-model comparison/review is requested), while keeping text-writing/documentation/copywriting/translation/summarization tasks with Antigravity directly; when OFF (`CODEX_DISABLED`), do NOT bypass or retry Codex, and follow any other enabled CLI bridge plugin or complete with Antigravity directly.
+   - **Model, effort and sandbox selection.** Check `effectiveDefaults.agentAutoModel` and `effectiveDefaults.agentAutoReasoningEffort` from `codex_models`. Follow fixed UI selections. When the user explicitly requests a model or effort for one call, pass it with `forceModel: true`. The sandbox follows its own UI lock. Both `ask` and `review` always run read-only. When `agentAutoModel === true`, choose a suitable model from `models`. When `agentAutoReasoningEffort === true`, choose `low` or `medium` for small changes, `high` for standard coding and tests, or `xhigh` or `max` for complex debugging and refactoring.
    - **Large files**: Pass paths (and optional `startLine` / `endLine` / `focus`) via the `files` array instead of pasting huge file contents into `prompt`.
    - **Timeouts**: `waitSec` is capped at `120` seconds (default `90`). If Codex needs more time, `codex_run` returns `status: "running"` with a `jobId`.
 3. `codex_wait`: Continue waiting for an active `jobId`, inject a mid-turn `steer` instruction, or pass `cancel: true` to interrupt.
-4. `codex_read_slice`: Safely read any local file by UTF-8/UTF-16 line range (`startLine`, `endLine`) without truncation on Windows.
+4. `codex_read_slice`: Safely read any local file by UTF-8/UTF-16 line range (`startLine`, `endLine`), with bounded previews for long lines. For ambiguous BOM-less text, pass the known `encoding` (`utf-8`, `utf-16le`, or `utf-16be`).
 5. `codex_sessions`: List active jobs/threads, or `read` / `compact` / `fork` / `close` a persistent thread.
 6. `codex_ui`: Retrieve the Right Sidecar Panel link (`sidecar://agy-codex-bridge/panel/`), per-conversation switch status, and live capsule status.
 
 ## Best Practices
 
-- Always pass `conversationId` and an accurate `cwd` (workspace directory).
+- Pass the current `conversationId`, task `cwd`, and host-provided `windowId` when available. Reuse the same conversation and task directory to resume a `sessionKey`.
 - For tasks over ~2 minutes or high reasoning effort (`xhigh` / `max` / `ultra`), loop cleanly with `codex_wait({ jobId })` whenever `status === "running"`.
 - If a huge response is saved to `fullResponseFile`, inspect relevant sections with `read_file` or `codex_read_slice`.
 - When sharing the panel with the user, provide `[Codex Bridge](sidecar://agy-codex-bridge/panel/)`.
+
+## 调度决策表
+
+| 条件 | 执行动作 |
+| --- | --- |
+| 宿主提供 `conversationId` 或 `windowId` | 调用 `codex_models`、`codex_run` 时传入所有已知标识和任务 `cwd`。 |
+| 欢迎页草稿的窗口或工作区归属有歧义 | 保留草稿待领，直到新对话能唯一匹配。 |
+| 使用智能思考档位 | 从所选模型支持集与自动上限 `max` 的交集中选择。交集为空时，智能选模可改选兼容模型，否则提示手动选择。 |
+| 用户显式指定 `forceModel` | 仅覆盖本次模型或思考档位。沙盒遵循独立的界面锁定，`ask` 和 `review` 始终只读。 |

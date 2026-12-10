@@ -39,6 +39,16 @@ app.page('/app.js', () => new Response(readWebAsset('app.js'), {
   headers: { 'Cache-Control': 'no-store' },
 }));
 
+for (const [route, file] of [
+  ['/unified-diff.mjs', join(WEB_DIR, 'unified-diff.mjs')],
+  ['/render-helpers.mjs', join(WEB_DIR, 'render-helpers.mjs')],
+  ['/step-format.mjs', join(HERE, '..', '..', 'lib', 'step-format.mjs')],
+]) {
+  app.page(route, () => new Response(readFileSync(file, 'utf8'), {
+    contentType: 'application/javascript; charset=utf-8', headers: { 'Cache-Control': 'no-store' },
+  }));
+}
+
 app.page('/styles.css', () => new Response(readWebAsset('styles.css'), {
   contentType: 'text/css; charset=utf-8',
   headers: { 'Cache-Control': 'no-store' },
@@ -53,20 +63,21 @@ app.page('/logo.svg', () => {
   });
 });
 
-const GET_ROUTES = ['/api/ping', '/api/state', '/api/models', '/api/job'];
+const GET_ROUTES = ['/api/state', '/api/job', '/api/history', '/api/storage/retention'];
 const POST_ROUTES = [
   '/api/settings',
   '/api/access',
+  '/api/window/bind',
+  '/api/capsule/visibility',
   '/api/sync-config',
   '/api/refresh',
   '/api/test-connection',
-  '/api/run',
-  '/api/wait',
   '/api/steer',
   '/api/cancel',
   '/api/thread',
-  '/api/read-slice',
   '/api/history/clear',
+  '/api/history/pin',
+  '/api/storage/retention',
 ];
 
 for (const route of GET_ROUTES) {
@@ -82,10 +93,16 @@ for (const route of GET_ROUTES) {
 
 for (const route of POST_ROUTES) {
   app.api(route, async (data) => {
+    if (route === '/api/thread') {
+      if (!['compact', 'close', 'read', 'fork'].includes(data?.action) || typeof data.threadId !== 'string' || !data.threadId.trim()) {
+        throw new Error('Unsupported panel thread action');
+      }
+      data = { action: data.action, threadId: data.threadId };
+    }
     return hubClient.callApi(route, {
       method: 'POST',
-      body: data || {},
-      timeoutMs: route === '/api/run' || route === '/api/wait' ? 145_000 : 30_000,
+      body: data,
+      timeoutMs: 30_000,
     });
   }, 'POST');
 }

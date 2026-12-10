@@ -10,6 +10,7 @@ import { HttpBridgeServer } from './lib/http-bridge.mjs';
 import { CodexBridgeHub } from './lib/hub-service.mjs';
 import {
   ensureDirSync,
+  ensurePrivateDataDir,
   getBridgePaths,
   isProcessAlive,
   readJsonSafeSync,
@@ -19,14 +20,14 @@ import {
 
 const DATA_DIR = resolveBridgeDataDir();
 const paths = getBridgePaths(DATA_DIR);
-ensureDirSync(paths.dataDir);
+ensurePrivateDataDir(paths.dataDir);
 ensureDirSync(paths.clientsDir);
 
 function acquireLeaderLockSync() {
   const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now() });
   for (let attempt = 0; attempt < 25; attempt++) {
     try {
-      const fd = openSync(paths.lockFile, 'wx');
+      const fd = openSync(paths.lockFile, 'wx', 0o600);
       try {
         writeFileSync(fd, payload, 'utf8');
       } finally {
@@ -81,6 +82,9 @@ if (!acquireLeaderLockSync()) {
 const hub = new CodexBridgeHub({ dataDir: DATA_DIR });
 let sawClientRegistration = false;
 const bootTime = Date.now();
+const configuredGrace = Number(process.env.AGY_CODEX_RECONNECT_GRACE_MS ?? 20_000);
+const graceMs = Number.isFinite(configuredGrace) && configuredGrace >= 0 ? configuredGrace : 20_000;
+let idleSince = null;
 
 // Keep CDP detached from temporary data directories and honor explicit opt-out.
 const tmpRoot = resolve(tmpdir()).toLowerCase();
@@ -92,6 +96,7 @@ const httpBridge = new HttpBridgeServer({
   onClientHeartbeat: (info) => {
     if (info?.pid) {
       sawClientRegistration = true;
+      idleSince = null;
     }
   },
   onSettingsUpdated: () => {
@@ -100,6 +105,11 @@ const httpBridge = new HttpBridgeServer({
 });
 
 const cdpInjector = new CdpCapsuleInjector({ hub, httpBridge });
+hub.capsuleHealth = (windowId) => disableCdp
+  ? { injectable: null, reason: 'CDP 探测已停用' }
+  : windowId && cdpInjector.windowHealth.size
+    ? cdpInjector.windowHealth.get(windowId) || { injectable: null, reason: '等待验证此窗口' }
+    : cdpInjector.health;
 
 let shuttingDown = false;
 async function shutdown(code = 0) {
@@ -191,14 +201,18 @@ const clientWatchTimer = setInterval(() => {
       updatedAt: Date.now(),
     });
 
-    const uptimeMs = Date.now() - bootTime;
-    if ((sawClientRegistration && liveClients === 0) || (!sawClientRegistration && uptimeMs > 25_000 && liveClients === 0)) {
-      void shutdown(0);
+    if (liveClients || hub.store.activeJobCount) {
+      idleSince = null;
+    } else {
+      const now = Date.now();
+      idleSince ??= now;
+      const idleMs = now - Math.max(idleSince, hub.lastJobEndedAt || 0);
+      if (idleMs >= graceMs && (sawClientRegistration || now - bootTime >= 25_000)) void shutdown(0);
     }
   } catch {
     // ignore transient watch error
   }
-}, 3000);
+}, Math.min(3000, Math.max(50, graceMs / 4)));
 clientWatchTimer.unref?.();
 
 console.error(`[agy-codex-bridge] Hub listening at ${httpBridge.baseUrl}`);

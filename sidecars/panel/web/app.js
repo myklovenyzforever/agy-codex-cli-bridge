@@ -1,3 +1,7 @@
+import { esc, fmtDur, phaseZh, formatClock, formatRelativeTime, formatTps, deriveJobSpeed, looksLikeMarkdown, renderMarkdown, renderUsage, statusClass, renderJobPlanHtml } from './render-helpers.mjs';
+import { formatStepLabel } from './step-format.mjs';
+import { splitUnifiedDiff } from './unified-diff.mjs';
+
 /**
  * @fileoverview AGY-Codex-Bridge Right Sidecar Panel frontend inside Antigravity.
  */
@@ -13,10 +17,27 @@ function getCurrentConvId() {
     || String(window.sidecar?.conversationId || '').trim();
 }
 
-function getCurrentDraftKey() {
-  const project = new URLSearchParams(window.location.search).get('project')?.trim();
-  return project ? `project:${project}` : 'default';
+function initialWindowId() {
+  const key = 'agy-codex-bridge:panel-window';
+  const create = () => 'panel-' + (globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+  try {
+    if (window.parent) {
+      if (window.parent.__AGYCodexBridgeWindowId) return window.parent.__AGYCodexBridgeWindowId;
+      return window.parent.__AGYCodexBridgePanelId ||= create();
+    }
+  } catch {} // Cross-origin panels receive the parent identity by postMessage.
+  try {
+    // A newly opened tab can start with a copy of its opener's sessionStorage.
+    const reload = window.performance?.getEntriesByType('navigation')[0]?.type === 'reload';
+    const id = (reload && window.sessionStorage?.getItem(key)) || create();
+    window.sessionStorage?.setItem(key, id);
+    return id;
+  } catch { return create(); }
 }
+
+let windowId = initialWindowId();
+let bindingWindowId = null;
+const currentProject = () => new URLSearchParams(window.location.search).get('project') || undefined;
 
 let cachedWorkspacePath = '';
 function decodeFileUriToPath(rawUri) {
@@ -82,14 +103,30 @@ let state = {
 let manualSelectedJobId = null;
 let inspectorDetail = null;
 let detailRequestKey = '';
+let activeDetailKey = null;
+let queuedDetail = null;
+let detailError = '';
 let historySearch = '';
+let searchTimer = null;
+let pollSequence = 0;
+let historyRevision = 0;
+const historyPages = new Map();
+const loadingPages = new Map();
+const threadResults = new Map();
+const threadActions = new Set();
+let draftConfigWrite = Promise.resolve();
 let historyModel = '';
 let historyScope = 'grouped';
 const steerDrafts = new Map();
+const steerDraftVersion = new Map();
 const steerPending = new Set();
 const cancelPending = new Set();
 const threadPending = new Set();
 const replyViewPrefs = new Map();
+const selectedDiffFiles = new Map();
+const expandedDiffJobs = new Set();
+let diffCache = null;
+const unwrappedDiffJobs = new Set();
 const timeoutDrafts = new Map();
 let pendingTheme = null;
 let savingCapsuleSettings = false;
@@ -99,7 +136,6 @@ const pendingAccessWrites = new Set();
 let pendingDraftWrite = null;
 let newAccessClaim = null;
 let lastObservedCid = getCurrentConvId();
-let lastObservedDraftKey = getCurrentDraftKey();
 let lastControlSig = '';
 let lastActiveListSig = '';
 let lastInspectorSig = '';
@@ -108,10 +144,13 @@ let pollTimer = null;
 let liveTickTimer = null;
 let currentPoll = null;
 let refreshingQuota = false;
+let retentionDraft = null;
+let retentionPreview = null;
+let retentionBusy = false;
 let clearingHistory = false;
 let savingTimeouts = false;
 let pollFailureCount = 0;
-let stateReceivedAt = Date.now();
+let stateReceivedAt = 0;
 let inlineConfirmCleanup = null;
 let lastHealthSig = '';
 
@@ -130,6 +169,9 @@ rootEl.addEventListener?.('toggle', (e) => {
   if (det?.tagName !== 'DETAILS') return;
   const key = det.getAttribute('data-detail-key');
   if (!key) return;
+  if (key.startsWith('timeline:')) {
+    try { window.sessionStorage?.setItem('agy-codex-bridge:' + key, String(det.open)); } catch {}
+  }
   touchedDetailKeys.add(key);
   if (det.open) openDetailKeys.add(key);
   else openDetailKeys.delete(key);
@@ -173,11 +215,18 @@ function isSelectBusyInside(el) {
 function isDetailOpen(key, defaultOpen = false) {
   if (!key) return defaultOpen;
   if (touchedDetailKeys.has(key)) return openDetailKeys.has(key);
+  if (key.startsWith('timeline:')) {
+    try {
+      const saved = window.sessionStorage?.getItem('agy-codex-bridge:' + key);
+      if (saved != null) return saved === 'true';
+    } catch {}
+  }
   return defaultOpen;
 }
 
 function pageScroller() {
-  return document.scrollingElement || document.documentElement || document.body;
+  const content = document.getElementById('tab-content');
+  return content?.clientHeight ? content : document.scrollingElement || document.documentElement || document.body;
 }
 
 function isNearBottom(el, threshold = 36) {
@@ -332,83 +381,23 @@ function patchSlotHtml(slotEl, html, onBound) {
   return true;
 }
 
-function esc(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function fmtDur(ms) {
-  const s = Math.max(0, Number(ms || 0) / 1000);
-  if (s < 60) return `${s.toFixed(1)}s`;
-  const totalMin = Math.floor(s / 60);
-  if (totalMin < 60) return `${totalMin}m ${Math.round(s % 60)}s`;
-  const h = Math.floor(totalMin / 60);
-  return `${h}h ${totalMin % 60}m`;
-}
-
 function updateLiveDurations() {
+  if (document.visibilityState === 'hidden') return;
+  const durations = new Map((state.activeJobs || []).map((job) => [job.jobId, job.durationMs]));
   const now = Date.now();
   for (const el of document.querySelectorAll?.('[data-live-dur]') || []) {
-    const base = Number(el.getAttribute('data-base-dur')) || 0;
-    el.textContent = fmtDur(base + Math.max(0, now - stateReceivedAt));
+    const base = durations.get(el.getAttribute('data-live-dur')) ?? (Number(el.getAttribute('data-base-dur')) || 0);
+    const text = fmtDur(base + (pollFailureCount ? 0 : Math.max(0, now - stateReceivedAt)));
+    if (el.textContent !== text) el.textContent = text;
   }
   for (const el of document.querySelectorAll?.('[data-relative-time]') || []) {
     const raw = el.getAttribute('data-relative-time');
     const ms = Number(raw);
     if (!Number.isFinite(ms) || ms <= 0) continue;
     const prefix = el.getAttribute('data-relative-prefix') || '';
-    el.textContent = `${prefix}${formatRelativeTime(ms)}`;
+    const text = `${prefix}${formatRelativeTime(ms)}`;
+    if (el.textContent !== text) el.textContent = text;
   }
-}
-
-const PHASE_ZH = {
-  starting: '准备中',
-  connecting: '连接服务中',
-  starting_thread: '创建会话中',
-  resuming_thread: '恢复会话中',
-  running_turn: '启动任务中',
-  thinking: '思考推理中',
-  running_command: '运行命令中',
-  running_tool: '调用工具中',
-  editing_files: '修改文件中',
-  responding: '生成回复中',
-  completed: '已完成',
-  cancelled: '已中止',
-  failed: '已失败',
-  interrupted: '已中断',
-};
-
-function phaseZh(phase) {
-  return PHASE_ZH[phase] || phase || '准备中';
-}
-
-function formatClock(value) {
-  const ms = typeof value === 'number' ? value : Date.parse(value);
-  if (!Number.isFinite(ms)) return '';
-  const d = new Date(ms);
-  const now = new Date();
-  const sameDay = d.getFullYear() === now.getFullYear()
-    && d.getMonth() === now.getMonth()
-    && d.getDate() === now.getDate();
-  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  return sameDay ? time : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${time}`;
-}
-
-function formatRelativeTime(value) {
-  const ms = typeof value === 'number' ? value : Date.parse(value);
-  if (!Number.isFinite(ms) || ms <= 0) return '';
-  const diff = Math.max(0, Date.now() - ms);
-  const sec = Math.floor(diff / 1000);
-  if (sec < 10) return '刚刚';
-  if (sec < 60) return `${sec} 秒前`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分钟前`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} 小时前`;
-  return `${Math.floor(hr / 24)} 天前`;
 }
 
 function getHealthState() {
@@ -594,10 +583,10 @@ async function updateAccessApi(accessPayload) {
   }
 }
 
-async function copyText(text) {
+async function copyText(text, message = '已复制到剪贴板') {
   try {
     await navigator.clipboard.writeText(String(text || ''));
-    showToast('已复制到剪贴板');
+    showToast(message);
   } catch {
     showToast('复制失败，请手动选中复制');
   }
@@ -678,8 +667,6 @@ function mountShell() {
           <path fill="currentColor" fill-rule="evenodd" d="M4.3667 4.8666A5.9379 5.9379 0 0 1 14.357 1.8265A5.9379 5.9379 0 0 1 21.985 8.9582A5.9379 5.9379 0 0 1 19.6228 19.1301A5.9379 5.9379 0 0 1 9.6325 22.1703A5.9379 5.9379 0 0 1 2.0045 15.0385A5.9379 5.9379 0 0 1 4.3667 4.8666ZM11.9958 15.1527L14.727 13.5746L14.7259 10.4203L11.9937 8.844L9.2625 10.4221L9.2635 13.5764ZM7.7541 12.672L7.7579 5.975A0.9833 0.9833 0 0 1 8.2512 5.1231L12.7874 2.5161C11.7756 1.7898 10.8131 1.6687 10.1347 1.6687C7.5388 1.6687 5.6987 3.9874 5.699 6.1213L5.6998 11.2316A0.4277 0.4277 0 0 0 5.9125 11.6013ZM9.291 8.6627L15.0927 5.3175A0.9833 0.9833 0 0 1 16.0771 5.3187L20.603 7.9437C20.726 6.7043 20.3496 5.8102 20.0104 5.2227C18.7125 2.9746 15.7844 2.5403 13.9366 3.6076L9.5113 6.1634A0.4277 0.4277 0 0 0 9.2976 6.5325ZM13.5317 7.989L19.3295 11.3408A0.9833 0.9833 0 0 1 19.8207 12.194L19.8103 17.426C20.9452 16.9128 21.5313 16.1399 21.8705 15.5523C23.1684 13.3042 22.0805 10.5513 20.2323 9.4846L15.8062 6.9302A0.4277 0.4277 0 0 0 15.3798 6.9296ZM16.2354 11.3247L16.2316 18.0217A0.9833 0.9833 0 0 1 15.7383 18.8736L11.202 21.4806C12.2139 22.2069 13.1764 22.328 13.8548 22.328C16.4507 22.328 18.2908 20.0093 18.2905 17.8754L18.2896 12.7651A0.4277 0.4277 0 0 0 18.0769 12.3955ZM14.6984 15.3341L8.8968 18.6792A0.9833 0.9833 0 0 1 7.9124 18.678L3.3865 16.053C3.2635 17.2924 3.6398 18.1865 3.9791 18.7741C5.277 21.0221 8.2051 21.4564 10.0529 20.3892L14.4782 17.8333A0.4277 0.4277 0 0 0 14.6919 17.4643ZM10.4578 16.0077L4.66 12.6559A0.9833 0.9833 0 0 1 4.1688 11.8027L4.1792 6.5707C3.0443 7.0839 2.4582 7.8569 2.119 8.4444C0.8211 10.6925 1.909 13.4455 3.7572 14.5121L8.1833 17.0665A0.4277 0.4277 0 0 0 8.6097 17.0672Z"/>
         </svg>
         <h1>Codex</h1>
-        <button type="button" class="connection" id="top-sub" title="重试后台连接">连接中</button>
-        <button type="button" class="icon-btn" id="btn-test-conn" title="测试连接" aria-label="测试连接" aria-busy="false">${lineIcon('bolt')}</button>
       </div>
       <div class="top-actions">
         <nav class="tabs" id="tab-nav" role="tablist" aria-label="Codex Bridge 面板">
@@ -691,6 +678,13 @@ function mountShell() {
         <button type="button" class="icon-btn" id="btn-refresh-top" aria-label="刷新状态与配额" title="刷新状态与配额" aria-busy="false">${lineIcon('refresh')}</button>
       </div>
     </header>
+    <div class="connection-strip">
+      <button type="button" class="connection" id="top-sub" aria-expanded="false" aria-controls="connection-diagnostics" aria-live="polite">正在连接</button>
+      <div id="connection-diagnostics" hidden>
+        <span id="connection-checks"></span>
+        <button type="button" class="btn ghost" id="btn-test-conn" aria-label="测试连接" aria-busy="false">测试连接</button>
+      </div>
+    </div>
     <section class="health-banner" id="health-banner" hidden aria-live="polite"></section>
     <div id="confirm-slot"></div>
     <main id="tab-content" role="tabpanel" aria-labelledby="tab-monitor"></main>
@@ -728,12 +722,12 @@ function mountShell() {
     document.getElementById(`tab-${tabs[next]}`)?.focus?.();
   });
 
-  const retryPoll = () => {
-    pollFailureCount = 0;
-    updateTopSub();
-    void pollState(true);
-  };
-  document.getElementById('top-sub')?.addEventListener('click', retryPoll);
+  document.getElementById('top-sub')?.addEventListener('click', () => {
+    if (pollFailureCount || !stateReceivedAt) void pollState(true);
+    const details = document.getElementById('connection-diagnostics');
+    details.hidden = !details.hidden;
+    document.getElementById('top-sub').setAttribute('aria-expanded', String(!details.hidden));
+  });
   document.getElementById('btn-test-conn')?.addEventListener('click', testPanelConnection);
 
   document.getElementById('btn-toggle-capsule')?.addEventListener('click', toggleCapsule);
@@ -745,6 +739,7 @@ function isDefaultCapsuleVisible(settings) {
 }
 
 function isCurrentConvCapsuleVisible(cid) {
+  if (!cid && typeof state.windowCapsuleVisible === 'boolean') return state.windowCapsuleVisible;
   if (cid) {
     const override = panelConfig(cid)?.capsuleVisible;
     if (typeof override === 'boolean') return override;
@@ -771,7 +766,7 @@ function updateCapsuleToggleButton() {
   button.setAttribute('aria-pressed', String(hidden));
   button.setAttribute('title', cid
     ? (hidden ? '当前对话窗口已隐藏悬浮胶囊，点击恢复显示' : '隐藏当前对话窗口的悬浮胶囊（不影响其他对话窗口）')
-    : (hidden ? '将新对话和新窗口的悬浮胶囊设为默认显示' : '将新对话和新窗口的悬浮胶囊设为默认隐藏'));
+    : (hidden ? '显示本窗口的欢迎页悬浮胶囊' : '隐藏本窗口的欢迎页悬浮胶囊'));
   toggleClass(button, 'is-capsule-hidden', hidden);
   button.disabled = savingCapsuleSettings;
 }
@@ -783,13 +778,7 @@ function toggleCapsule() {
     return saveCapsuleSettings({ conversationId: cid, conversationState: { capsuleVisible } }, capsuleVisible
       ? '当前对话窗口已显示悬浮胶囊' : '当前对话窗口已隐藏悬浮胶囊（不影响其他窗口）');
   }
-  return saveDefaultCapsuleVisibility(capsuleVisible);
-}
-
-function saveDefaultCapsuleVisibility(enableWindowOverlay) {
-  const settings = { enableWindowOverlay };
-  if (enableWindowOverlay && state.settings?.capsuleDockMode === 'sidebar') settings.capsuleDockMode = 'dual';
-  return saveCapsuleSettings({ settings }, enableWindowOverlay ? '新对话的悬浮胶囊已设为默认显示' : '新对话的悬浮胶囊已设为默认隐藏');
+  return saveCapsuleSettings({ windowId, capsuleVisible }, capsuleVisible ? '本窗口的欢迎页胶囊已显示' : '本窗口的欢迎页胶囊已隐藏');
 }
 
 async function saveCapsuleSettings(body, message) {
@@ -799,8 +788,14 @@ async function saveCapsuleSettings(body, message) {
   const dock = document.getElementById('set-dock');
   if (dock) dock.disabled = true;
   try {
-    const result = await api('/api/settings', { method: 'POST', body });
-    if (body.conversationId) {
+    const result = await api(body.windowId ? '/api/capsule/visibility' : '/api/settings', { method: 'POST', body });
+    if (body.windowId) {
+      currentPoll = null;
+      if (result.windowVisibilityRevision >= (state.windowVisibilityRevision || 0)) {
+        state.windowCapsuleVisible = result.windowCapsuleVisible;
+        state.windowVisibilityRevision = result.windowVisibilityRevision;
+      }
+    } else if (body.conversationId) {
       if (!applyConfigResponse(result, body.conversationId)) return;
     } else {
       currentPoll = null;
@@ -837,7 +832,7 @@ async function testPanelConnection(event) {
   try {
     let result;
     try {
-      result = await api('/api/test-connection', request);
+      result = await api('/api/test-connection', { ...request, body: { ...request.body, windowId } });
     } catch (err) {
       const status = err?.statusCode ?? err?.status;
       if (status !== 404 && (status != null || !/\b404\b/.test(err?.message || ''))) throw err;
@@ -850,6 +845,10 @@ async function testPanelConnection(event) {
         ...refreshed,
         message: `连接正常 · ${model || 'auto'} / ${reasoningEffort || 'auto'} · ${apiLatencyMs}ms`,
       };
+    }
+    if (cid === getCurrentConvId() && result.health) {
+      state.health = result.health;
+      updateTopSub();
     }
     if (result.ok !== true) throw new Error(result.error || '连接测试未返回结果。');
     if (cid === getCurrentConvId()) {
@@ -885,12 +884,18 @@ function toggleClass(el, name, enabled) {
 }
 
 function switchTab(tab) {
+  const changed = tab !== activeTab;
   const refreshHistory = tab === 'history' || activeTab === 'history';
   if (tab !== activeTab) {
     followBottom = false;
     lastScrollTops.delete(pageScroller());
   }
+  if (tab !== activeTab && refreshHistory) resetHistoryPages();
   activeTab = tab;
+  if (tab === 'settings') {
+    detailRequestKey = '';
+    queuedDetail = null;
+  }
   closeInlineConfirm();
   for (const btn of document.querySelectorAll?.('.tab-btn') || []) {
     const selected = btn.getAttribute('data-tab') === tab;
@@ -903,18 +908,19 @@ function switchTab(tab) {
   lastDynamicSig = '';
   renderActiveTab(true);
   updateScrollButtons();
-  if (refreshHistory) void pollState(true);
+  if (changed || refreshHistory) void pollState(true);
 }
 
 function currentAccess(cid) {
-  if (!cid) return getDraftAccessOverride(getCurrentDraftKey()) ?? Boolean(state.settings?.defaultCodexEnabled);
+  if (!cid) return getDraftAccessOverride(windowId) ?? Boolean(state.settings?.defaultCodexEnabled);
   if (newAccessClaim?.cid === cid) return newAccessClaim.enabled;
   if (state.codexAccess?.conversationId === cid) return state.codexAccess.enabled;
   return state.conversationStates?.[cid]?.enabled ?? state.settings?.defaultCodexEnabled;
 }
 
 function getDraftAccessOverride(draftKey) {
-  return state.pendingNewAccess?.[draftKey]?.enabled ?? state.pendingNewAccess?.default?.enabled;
+  const draft = state.pendingNewAccess?.[draftKey];
+  return currentProject() && draft?.project && currentProject() !== draft.project ? undefined : draft?.enabled;
 }
 
 function applyPendingNewAccess(res) {
@@ -979,14 +985,13 @@ async function toggleConversationAccess() {
   const key = cid || PENDING_NEW_KEY;
   if (pendingAccessWrites.has(key) || newAccessClaim?.cid === cid) return;
   const enabled = !currentAccess(cid);
-  const draftKey = getCurrentDraftKey();
   pendingAccessWrites.add(key);
   updateAccessBanner();
   try {
     const write = updateAccessApi(cid ? { conversationId: cid, enabled } : {
-      pendingNewConversation: true, enabled, draftKey, workspacePath: cachedWorkspacePath || undefined,
+      pendingNewConversation: true, enabled, windowId, project: currentProject(), workspacePath: cachedWorkspacePath || undefined,
     });
-    if (!cid) pendingDraftWrite = { draftKey, enabled, write };
+    if (!cid) pendingDraftWrite = { enabled, write };
     const res = await write;
     if (!cid) {
       applyPendingNewAccess(res);
@@ -1019,11 +1024,23 @@ function agentAutoModes(conv, effective = conv?.effectiveDefaults) {
 function updateTopSub() {
   const el = document.getElementById('top-sub');
   if (!el) return;
-  const interrupted = pollFailureCount >= 2;
-  const connected = Boolean(getHealthState().connected);
-  el.textContent = interrupted ? '轮询中断 · 重试' : connected ? '已连接' : '按需连接';
-  toggleClass(el, 'is-disconnected', interrupted);
-  toggleClass(el, 'is-connected', connected && !interrupted);
+  const offline = pollFailureCount > 0;
+  const sameConversation = (state.conversationId || '') === getCurrentConvId();
+  const clock = stateReceivedAt && sameConversation ? formatClock(stateReceivedAt, true) : '';
+  el.textContent = offline
+    ? (clock ? `离线旧快照 · 上次更新于 ${clock} · 点击重试` : '连接失败 · 点击重试')
+    : (clock ? `上次更新于 ${clock}` : '正在连接');
+  el.title = '连接状态与自检';
+  toggleClass(el, 'is-disconnected', offline);
+  toggleClass(el, 'is-connected', Boolean(clock) && !offline);
+  const health = getHealthState();
+  const check = document.getElementById('connection-checks');
+  const result = (v) => v === true ? '是' : v === false ? '否' : '未验证';
+  if (check) check.textContent = [
+    `Codex CLI 可执行 · ${result(health.cliFound)}`,
+    `Hub 可达 · ${result(offline ? false : stateReceivedAt ? true : null)}`,
+    `胶囊可注入（WebSocket/CDP） · ${offline ? '未验证' : result(health.capsule?.injectable)}${health.capsule?.reason && !offline ? ' · ' + health.capsule.reason : ''}`,
+  ].join('\n');
 }
 
 const sandboxChoices = [
@@ -1046,6 +1063,33 @@ function effortOptions(model, selected) {
   if (selected && selected !== AGENT_AUTO) efforts.add(selected);
   const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>由 Gemini 智能选择（按难度调档 · 最高 max）</option>`;
   return auto + [...efforts].map((ef) => `<option value="${esc(ef)}" ${ef === selected ? 'selected' : ''}>${esc(ef)}${meta?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}</option>`).join('');
+}
+
+function welcomeConfigHtml() {
+  const draft = state.pendingNewAccess?.[windowId]?.config || {};
+  const key = 'welcome-config:' + windowId;
+  return `<details class="draft-config" data-detail-key="${esc(key)}" ${isDetailOpen(key) ? 'open' : ''}>
+    <summary>本次配置</summary><div class="grid-2">
+      <label>模型<select id="draft-model"><option value="">跟随默认</option>${modelOptions(draft.model)}</select></label>
+      <label>思考档位<select id="draft-effort"><option value="">跟随默认</option>${effortOptions(draft.model || state.settings?.defaultModel, draft.reasoningEffort)}</select></label>
+      <label>沙盒<select id="draft-sandbox"><option value="">跟随默认</option>${sandboxChoices.map(([value, label]) =>
+        `<option value="${value}" ${draft.sandbox === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+    </div></details>`;
+}
+
+function bindWelcomeConfig() {
+  for (const [key, id] of [['model', 'draft-model'], ['reasoningEffort', 'draft-effort'], ['sandbox', 'draft-sandbox']]) {
+    document.getElementById(id)?.addEventListener('change', (event) => {
+      if (getCurrentConvId()) return;
+      const body = { windowId, project: currentProject(), workspacePath: cachedWorkspacePath || undefined,
+        draftConfig: { [key]: event.target.value || null } };
+      draftConfigWrite = draftConfigWrite.then(async () => {
+        const res = await api('/api/settings', { method: 'POST', body });
+        applyPendingNewAccess(res);
+        if (!getCurrentConvId()) renderActiveTab(true);
+      }).catch((err) => { showToast(`保存本次配置失败 · ${err.message}`); void pollState(true); });
+    });
+  }
 }
 
 function panelConfig(cid) {
@@ -1093,6 +1137,7 @@ function renderControlBarHtml(cid) {
           <button type="button" class="btn ghost" id="wb-sync-toml" title="同步到 config.toml">同步 TOML</button>
         </div>
       </div>
+      ${eff.effortIncompatibleReason || eff.modelFallbackReason ? `<div class="dirty-hint">${esc(eff.effortIncompatibleReason || eff.modelFallbackReason)}</div>` : ''}
       <div class="config-source">当前生效：<strong>${esc(effectiveModel)} / ${esc(effectiveEffort)}</strong> · ${modelSource === effortSource ? esc(modelSource) : `模型：${esc(modelSource)} · 档位：${esc(effortSource)}`}</div>
     </section>
   `;
@@ -1211,140 +1256,6 @@ function renderQuotaCardHtml() {
   `;
 }
 
-function formatTps(tps) {
-  return `${tps.toFixed(1)} tok/s`;
-}
-
-function deriveJobSpeed(job) {
-  const speed = job.speed;
-  const firstResponse = speed?.ttftMs != null ? `首响 ${fmtDur(speed.ttftMs)}` : '';
-  const title = [
-    speed?.outputTokens > 0 ? `输出 ${speed.outputTokens} tok` : '',
-    speed?.llmDurationMs > 0 ? `推理耗时 ${fmtDur(speed.llmDurationMs)}` : '',
-    firstResponse,
-  ].filter(Boolean).join(' · ');
-
-  if (job.status === 'running') {
-    const lastTps = speed?.currentTps || speed?.avgTps;
-    if (job.phase === 'running_command' || job.phase === 'running_tool') {
-      const waiting = job.phase === 'running_command' ? '命令执行中' : '工具执行中';
-      return lastTps > 0
-        ? { tps: lastTps, sub: `上轮实测 · ${waiting}`, title }
-        : { text: waiting, title };
-    }
-
-    const streaming = speed?.streamTps > 0;
-    const tps = streaming ? speed.streamTps : lastTps;
-    if (!(tps > 0)) return { text: '测速中…', sub: '等待首轮推理返回', title };
-    const stats = speed.samples > 1
-      ? `均速 ${speed.avgTps.toFixed(1)} · 峰值 ${speed.peakTps.toFixed(1)}`
-      : firstResponse;
-    const label = streaming ? (speed.estimated ? '实时估算' : '实时') : '上轮实测';
-    return { tps, sub: [label, stats].filter(Boolean).join(' · '), title };
-  }
-
-  if (speed?.avgTps > 0) {
-    return { tps: speed.avgTps, sub: `均速 · 峰值 ${formatTps(speed.peakTps || speed.avgTps)}`, title };
-  }
-
-  const outputTokens = Number(job.tokenUsage?.outputTokens);
-  if (speed || !Number.isFinite(outputTokens) || outputTokens <= 0) return null;
-  const finishedMs = Date.parse(job.finishedAt);
-  let lastToolMs = -Infinity;
-  if (Number.isFinite(finishedMs) && Array.isArray(job.steps)) {
-    const toolKinds = new Set(['command', 'file', 'tool', 'commandExecution', 'fileChange', 'mcpToolCall', 'webSearch']);
-    for (const step of job.steps) {
-      if (step?.status === 'running' || !toolKinds.has(step?.kind)) continue;
-      const ms = Date.parse(step.ts);
-      if (ms <= finishedMs && ms > lastToolMs) lastToolMs = ms;
-    }
-  }
-  const tailMs = finishedMs - lastToolMs;
-  if (Number.isFinite(tailMs) && tailMs >= 500) {
-    return {
-      tps: outputTokens * 1000 / tailMs,
-      sub: `末轮实测 · ${outputTokens} tok`,
-      title: '按最后一个工具步骤至任务完成的耗时估算',
-    };
-  }
-  if (job.durationMs >= 500) {
-    return { tps: outputTokens * 1000 / job.durationMs, sub: `平均产出 · ${outputTokens} tok` };
-  }
-  return null;
-}
-
-function renderInlineMarkdown(text) {
-  const codeSpans = [];
-  let html = esc(text).replace(/`([^`\n]+)`/g, (_match, code) => {
-    codeSpans.push(`<code>${code}</code>`);
-    return `\u0000MDCODE${codeSpans.length - 1}\u0000`;
-  });
-  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  return html.replace(/\u0000MDCODE(\d+)\u0000/g, (_match, index) => codeSpans[Number(index)] || '');
-}
-
-function looksLikeMarkdown(text) {
-  return /(^|\n)\s{0,3}(#{1,4}\s+|[-*+]\s+|\d+\.\s+|```)/
-    .test(text) || /\*\*[^*\n]+\*\*/.test(text) || /`[^`\n]+`/.test(text);
-}
-
-function renderMarkdown(text) {
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
-  const out = [];
-  const isBlockStart = (line) => /^\s{0,3}(#{1,4}\s+|[-*+]\s+|\d+\.\s+|```)/.test(line);
-  for (let i = 0; i < lines.length;) {
-    const line = lines[i];
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-    const fence = line.match(/^\s*```([\w+-]*)\s*$/);
-    if (fence) {
-      const language = fence[1] || 'code';
-      const code = [];
-      i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i++]);
-      if (i < lines.length) i++;
-      const raw = code.join('\n');
-      out.push(`
-        <div class="md-code-block">
-          <div class="md-code-head">
-            <span>${esc(language)}</span>
-            <button type="button" class="btn md-copy-code" data-copy-code="${esc(JSON.stringify(raw))}">复制代码</button>
-          </div>
-          <pre class="md-code"><code>${esc(raw)}</code></pre>
-        </div>`);
-      continue;
-    }
-    const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+)$/);
-    if (heading) {
-      const level = heading[1].length;
-      out.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
-      i++;
-      continue;
-    }
-    const listItem = line.match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
-    if (listItem) {
-      const ordered = /^\d+\./.test(listItem[1]);
-      const tag = ordered ? 'ol' : 'ul';
-      const items = [];
-      while (i < lines.length) {
-        const match = lines[i].match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
-        if (!match || /^\d+\./.test(match[1]) !== ordered) break;
-        items.push(`<li>${renderInlineMarkdown(match[2])}</li>`);
-        i++;
-      }
-      out.push(`<${tag}>${items.join('')}</${tag}>`);
-      continue;
-    }
-    const paragraph = [line];
-    i++;
-    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) paragraph.push(lines[i++]);
-    out.push(`<p>${paragraph.map(renderInlineMarkdown).join('<br>')}</p>`);
-  }
-  return out.join('\n');
-}
-
 function renderReplyViewHtml(job, replyText) {
   const mode = replyViewPrefs.get(job.jobId) || 'rendered';
   const rendered = mode !== 'raw' && looksLikeMarkdown(replyText);
@@ -1352,76 +1263,82 @@ function renderReplyViewHtml(job, replyText) {
   return `<div class="pre-box ${rendered ? 'reply-markdown' : ''}" data-scroll-key="reply-pre:${esc(job.jobId)}">${content}</div>`;
 }
 
-function splitUnifiedDiff(diffText) {
-  const lines = String(diffText || '').replace(/\r\n?/g, '\n').split('\n');
-  const files = [];
-  let current = null;
-  for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
-      const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      current = { name: match?.[2] || match?.[1] || '变更文件', header: line, lines: [], firstHunk: -1 };
-      files.push(current);
-      continue;
-    }
-    if (!current) {
-      current = { name: '变更详情', header: '', lines: [], firstHunk: -1 };
-      files.push(current);
-    }
-    if (current.firstHunk < 0) {
-      const plus = line.match(/^\+\+\+ b\/(.+)$/);
-      if (plus) current.name = plus[1];
-      if (line.startsWith('@@')) current.firstHunk = current.lines.length;
-    }
-    current.lines.push(line);
-  }
-  return files.filter((file) => file.lines.length || file.header);
+function diffCut(job) {
+  return job.diffTruncated ?? (job.diffText?.length === 64000 ? 'unknown' : false);
 }
 
-function renderDiffHtml(job) {
-  const diffText = String(job.diffText || '');
-  if (!diffText) {
-    const summary = (job.changedFiles || []).map((f) => `${f.status || 'M'} ${f.path}`).join('\n');
-    return `<div class="diff-source">工作区变更摘要${job.diffSource === 'git' ? ' · Git' : ''}</div>
-      <pre class="pre-box" style="max-height:180px;margin:0;" data-scroll-key="diff-pre:${esc(job.jobId)}">${esc(summary + (job.diffStat ? `\n\n${job.diffStat}` : ''))}</pre>`;
-  }
-  const files = splitUnifiedDiff(diffText);
-  const sourceLabel = job.diffSource === 'git' ? 'Git 工作区' : job.diffSource === 'turn' ? '本轮执行' : '变更';
+function changeList(files) {
+  return `<ul class="change-list">${files.map((f) =>
+    `<li><code>${esc(f.status || 'M')}</code> ${f.from ? esc(f.from) + ' → ' : ''}${esc(f.path)}${Number.isFinite(f.added) ? ` · +${f.added} / −${f.removed}` : ''}</li>`).join('')}</ul>`;
+}
+
+function renderDiffHtml(job, files) {
+  if (!files.length) return '';
+  const cut = diffCut(job);
+  const wrapped = !unwrappedDiffJobs.has(job.jobId);
+  const selected = selectedDiffFiles.get(job.jobId);
   return `
     <div class="diff-toolbar">
-      <span class="diff-source">${esc(sourceLabel)} Diff · ${files.length} 个文件</span>
-      <button type="button" class="btn" data-copy-diff-all="1">复制整段 Diff</button>
+      <span class="diff-source">Diff · ${files.length} 个文件</span>
+      <button type="button" class="btn" id="diff-wrap" aria-pressed="${wrapped}">自动换行</button>
+      <button type="button" class="btn" data-copy-diff-all="1">复制 Diff 预览</button>
     </div>
-    ${diffText.length >= 64000 ? '<div class="diff-truncated">Diff 已按 64KB 上限截断，后续内容可能未显示。</div>' : ''}
-    <div class="diff-files">
-      ${files.map((file, index) => `
-        <div class="diff-file">
-          <div class="diff-file-head">
-            <strong title="${esc(file.name)}">${esc(file.name)}</strong>
-            <button type="button" class="btn" data-copy-diff-index="${index}">复制文件 Diff</button>
-          </div>
-          <div class="diff-body">
-            ${file.lines.map((line, index) => {
+    ${cut ? `<div class="diff-truncated">${cut === true ? 'Diff 预览已截断' : '旧记录可能已截断'} · 仅显示已保存的内容</div>` : ''}
+    <div class="diff-files" style="--file-count:${files.length}">
+      ${files.map((file, i) => {
+        const { added, removed, status, from } = file;
+        const previewOnly = cut && i === files.length - 1 && !file.fullCounts;
+        const open = selected === file.name;
+        return `<button type="button" class="diff-file" data-diff-file="${i}" aria-expanded="${open}" style="--file-row:${i + 1}">
+          <code>${esc(status)}</code><strong title="${esc(file.name)}">${status === 'R' && from ? esc(from) + ' → ' : ''}${esc(file.name)}</strong>
+          <span>+${added} / −${removed}${previewOnly ? ' · 预览' : ''}</span></button>
+          ${open ? `<div class="diff-reading">
+            <button type="button" class="btn" data-copy-diff-index="${i}">复制文件 Diff</button>
+            <div class="diff-body${wrapped ? '' : ' no-wrap'}">${file.lines.map((line, index) => {
               const inHunk = file.firstHunk >= 0 && index > file.firstHunk;
-              const cls = line.startsWith('@@') ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add' : inHunk && line.startsWith('-') ? 'diff-del' : line.startsWith('\\') ? 'diff-meta' : '';
+              const cls = line.startsWith('@@') ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add' : inHunk && line.startsWith('-') ? 'diff-del' : '';
               return `<div class="diff-line ${cls}">${esc(line || ' ')}</div>`;
-            }).join('')}
-          </div>
-        </div>`).join('')}
+            }).join('')}</div></div>` : ''}`;
+      }).join('')}
     </div>`;
 }
 
-function renderJobPlanHtml(job) {
-  const raw = job?.plan;
-  const steps = Array.isArray(raw) ? raw : Array.isArray(raw?.steps) ? raw.steps : Array.isArray(raw?.items) ? raw.items : [];
-  if (!steps.length) return '';
-  const items = steps.map((step, index) => {
-    const text = typeof step === 'string' ? step : step?.text || step?.label || step?.title || step?.step || `步骤 ${index + 1}`;
-    const status = String(typeof step === 'object' ? step?.status || step?.state || '' : '').toLowerCase();
-    const done = ['done', 'completed', 'complete', 'finished', 'success'].includes(status);
-    const current = ['in_progress', 'in-progress', 'running', 'active', 'current'].includes(status);
-    return `<li class="plan-step ${done ? 'is-done' : current ? 'is-current' : ''}"><span class="plan-mark" role="img" aria-label="${done ? '已完成' : current ? '进行中' : '待执行'}">${done ? '✓' : current ? '●' : '○'}</span><span>${esc(text)}</span></li>`;
-  }).join('');
-  return `<div class="job-plan"><div class="job-plan-title">执行计划</div><ol class="plan-list">${items}</ol></div>`;
+function parsedDiff(job) {
+  if (diffCache?.jobId !== job.jobId || diffCache.text !== job.diffText) {
+    diffCache = { jobId: job.jobId, text: job.diffText, files: splitUnifiedDiff(job.diffText) };
+  }
+  return diffCache.files;
+}
+
+function renderChanges(job) {
+  const legacy = (!Array.isArray(job.turnChanges) && !Array.isArray(job.workspaceChanges))
+    || (!job.turnChanges?.length && !job.workspaceChanges?.length && job.changedFiles?.length > 0);
+  const legacyFiles = legacy ? job.changedFiles || [] : [];
+  const turn = job.turnChanges || [];
+  const workspace = job.workspaceChanges || [];
+  const open = job.diffText && expandedDiffJobs.has(job.jobId);
+  const files = open ? parsedDiff(job).map((file) => ({ ...file })) : [];
+  const reported = new Map(turn.map((f) => [f.path.replaceAll('\\', '/'), f]));
+  for (const file of files) {
+    const path = file.name.replaceAll('\\', '/');
+    const absolute = String(job.cwd || '').replaceAll('\\', '/').replace(/\/$/, '') + '/' + path;
+    const key = reported.has(path) ? path : absolute;
+    const metadata = reported.get(key);
+    if (!metadata) continue;
+    reported.delete(key);
+    file.status = metadata.status || file.status;
+    file.from = metadata.from || file.from;
+    if (Number.isFinite(metadata.added) && Number.isFinite(metadata.removed)) {
+      Object.assign(file, { added: metadata.added, removed: metadata.removed, fullCounts: true });
+    }
+  }
+  const diff = job.diffText ? `<button type="button" class="btn" id="diff-preview-toggle" aria-expanded="${Boolean(open)}">${open ? '收起 Diff' : '查看 Diff'}</button>${renderDiffHtml(job, files)}` : '';
+  if (!turn.length && !workspace.length && !legacyFiles.length && !job.diffStat && !diff) return '';
+  return `<div class="change-summary">
+    ${turn.length || diff ? `<h3>本轮报告的改动</h3>${diff}${reported.size ? changeList([...reported.values()]) : ''}` : ''}
+    ${workspace.length ? `<h3>运行期间工作区变化</h3>${changeList(workspace)}` : ''}
+    ${legacyFiles.length || (legacy && job.diffStat) ? `<h3>历史变更摘要</h3>${changeList(legacyFiles)}${job.diffStat ? `<pre>${esc(job.diffStat)}</pre>` : ''}` : ''}
+  </div>`;
 }
 
 function renderJobInspectorHtml(job, emptyMessage) {
@@ -1429,89 +1346,17 @@ function renderJobInspectorHtml(job, emptyMessage) {
     return `<section class="empty-state">${lineIcon('message')}<span>${esc(emptyMessage)}</span></section>`;
   }
 
-  const badgeCls = job.status === 'running' ? 'run' : job.status === 'completed' ? 'ok' : 'fail';
-  const statusZh = job.status === 'running' ? '执行中' : job.status === 'completed' ? '已完成' : job.status === 'cancelled' ? '已中止' : '失败';
-  const phaseZh = PHASE_ZH[job.phase] || job.phase || statusZh;
-  const replyText = job.responseText || job.liveText || (job.error ? '（任务异常中断，未产生完整回复）' : '等待 Codex 响应...');
-  const tu = job.tokenUsage;
-  const inputTokens = tu?.inputTokens ?? 0;
-  const cachedInputTokens = tu?.cachedInputTokens ?? 0;
-  const cachePercent = inputTokens > 0 ? Math.min(100, Math.max(0, (cachedInputTokens / inputTokens) * 100)) : 0;
-  const cachePercentText = cachePercent.toFixed(1).replace(/\.0$/, '');
+  const running = job.status === 'running';
+  const badgeCls = statusClass(job.status);
+  const statusZh = phaseZh(job.status);
+  const phase = job.phase ? phaseZh(job.phase) : statusZh;
+  const replyText = job.responseText || job.liveText || job.responsePreview || '';
   const promptText = job.prompt || job.promptPreview || '';
   const promptOneLine = promptText.replace(/\s+/g, ' ').trim();
   const promptPreview = promptOneLine.length > 72 ? `${promptOneLine.slice(0, 69)}...` : promptOneLine;
 
-  const unwrapCmd = (raw) => {
-    let s = String(raw || '').trim();
-    const psMatch = s.match(/^(?:"[^"]*?(?:powershell|pwsh)(?:\.exe)?"|(?:powershell|pwsh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-(?:Command|c)\s+([\s\S]+)$/i);
-    if (psMatch) {
-      s = psMatch[1].trim();
-      if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
-        s = s.slice(1, -1).trim();
-      }
-    }
-    return s;
-  };
-
-  const describeCommandZh = (rawCmd, output = '', origLabel = '') => {
-    const clean = unwrapCmd(rawCmd);
-    const out = String(output || '');
-    const combined = `${clean}\n${out}`;
-    if (/node\s+--test/i.test(clean)) {
-      const f = clean.match(/([A-Za-z0-9_.-]+\.test\.m?js)/i)?.[1];
-      const passM = out.match(/pass\s+(\d+)/i);
-      const failM = out.match(/fail\s+(\d+)/i);
-      const resTxt = passM ? `（通过 ${passM[1]} 项${failM && Number(failM[1]) > 0 ? `，失败 ${failM[1]} 项` : ''}）` : '';
-      return `运行自动化单元测试${f ? `：${f}` : ''}${resTxt}`;
-    }
-    if (/node\s+--check/i.test(clean)) {
-      const files = Array.from(clean.matchAll(/([A-Za-z0-9_.-]+\.(?:m?js|cjs))/gi)).map((m) => m[1]);
-      return `检查脚本语法是否有错${files.length ? `（${files.slice(0, 2).join('、')}）` : ''}`;
-    }
-    if (/\brg\b|Select-String|grep\b/i.test(clean)) {
-      const pat = clean.match(/(?:-n\s+|rg\s+)(?:-e\s+)?['"]([^'"]{1,36})['"]/)?.[1];
-      return `在项目代码里搜索定位${pat ? `：${pat}` : '关键函数/位置'}`;
-    }
-    if (/Get-Content/i.test(clean)) {
-      const p = clean.match(/-?(?:Literal)?Path\s+['"]?([^'"\s]+)/i)?.[1];
-      const fname = p ? p.split(/[\\/]/).pop() : '';
-      return `读取代码文件详情${fname ? `：${fname}` : ''}`;
-    }
-    if (/git\s+(status|diff|log|show)/i.test(clean)) {
-      return '检查仓库当前的改动文件清单';
-    }
-    if (/model-sel|effort-sel|native Windows dropdown|showPicker/i.test(combined)) {
-      return '在主窗口实机测试「悬浮胶囊下拉菜单」是否会自己关闭';
-    }
-    if (/toggle-aux-sidebar|side-panel-new-tab|plugins-submenu-item|Sidebar fixture|Menu click opened/i.test(combined)) {
-      return '在主窗口实机测试点击「打开右侧栏」能否直接进 Codex Bridge';
-    }
-    if (/Popover regression|renderPopover|detailPreservesSteer/i.test(combined)) {
-      return '回归测试悬浮胶囊小窗防重绘与输入保护逻辑';
-    }
-    if (/pending:.*\/api\/job|detailRendered/i.test(combined)) {
-      return '测试延迟加载任务详情时的界面稳定性';
-    }
-    if (/Sidecar/i.test(combined)) {
-      return '检测右侧栏页面连接与显示状态';
-    }
-    if (/DevToolsActivePort|Runtime\.evaluate/i.test(combined)) {
-      return '连接调试端口检查 Antigravity 主窗口实时状态';
-    }
-    if (/Get-Process\s+Antigravity/i.test(clean)) {
-      return '检查运行中的 Antigravity 主进程与窗口句柄';
-    }
-    if (origLabel && !/^(Run cmd|Done cmd|正在运行|运行命令)/i.test(origLabel)) {
-      return origLabel;
-    }
-    const cleanLines = clean.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const first = cleanLines.find((l) => !/^["']?@['"]?$/.test(l)) || cleanLines[0] || clean;
-    return `执行本地命令 · ${first.length > 72 ? `${first.slice(0, 69)}...` : first}`;
-  };
-
   // Deduplicate legacy Run/Done and Editing/Edited pairs while keeping order intact
-  const rawInputSteps = Array.isArray(job.steps) ? job.steps : [];
+  const rawInputSteps = !running && Array.isArray(job.steps) ? job.steps : [];
   const rawSteps = [];
   for (let i = 0; i < rawInputSteps.length; i++) {
     const cur = rawInputSteps[i];
@@ -1553,8 +1398,8 @@ function renderJobInspectorHtml(job, emptyMessage) {
   rawSteps.forEach((s, idx) => {
     const kind = s.kind || 'info';
     const stepKey = s.key || `${idx}_${s.ts || ''}`;
-    const timeStr = esc((s.ts || '').slice(11, 19));
-    let label = String(s.label || '');
+    const timeStr = esc(formatClock(s.ts));
+    let label = formatStepLabel(s);
     let cmd = String(s.command || '');
     const detail = String(s.detail || '');
 
@@ -1562,13 +1407,14 @@ function renderJobInspectorHtml(job, emptyMessage) {
       if (!cmd && /^(Run cmd|Done cmd):\s*/i.test(label)) {
         cmd = label.replace(/^(Run cmd|Done cmd):\s*/i, '');
       }
-      const zhSummary = describeCommandZh(cmd, detail, label);
-      label = s.status === 'running' ? `正在${zhSummary}` : zhSummary;
+      if (!s.action && (!label || /^(Run cmd|Done cmd):/i.test(label))) {
+        label = formatStepLabel({ action: 'execute', target: cmd.slice(0, 180) });
+      }
       cmdCount++;
       flushEmptyReason();
       const detKey = `step:${job.jobId}:${stepKey}`;
       const statusBadge = s.status === 'failed'
-        ? `<span class="badge fail">${s.exitCode !== null && s.exitCode !== undefined ? `exit ${s.exitCode}` : '失败'}</span>`
+        ? `<span class="badge fail">${s.exitCode !== null && s.exitCode !== undefined ? `失败 · 退出码 ${esc(s.exitCode)}` : '失败'}</span>`
         : s.status === 'running'
           ? '<span class="badge run">进行中</span>'
           : '<span class="badge ok">已完成</span>';
@@ -1642,7 +1488,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
       let textBody = detail || label;
       const legacyDraftM = !detail && label.match(/^Drafted message\s*\((\d+)\s*chars\)$/i);
       if (legacyDraftM) {
-        textBody = `Codex 输出了一段阶段性进展汇报（共 ${legacyDraftM[1]} 字符；旧版任务未分步记录这段文字，完整过程实况与最终总结请直接看最下方的「Codex 最终回复」）`;
+        textBody = `Codex 输出了一段阶段性进展汇报（共 ${legacyDraftM[1]} 字符；旧版任务仅记录了这段说明的字数）`;
       }
       const isLong = textBody.length > 260;
       const detKey = `step:${job.jobId}:${stepKey}`;
@@ -1680,7 +1526,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
     }
 
     if (kind === 'reasoning') {
-      if (!detail.trim() && /Completed reasoning step|完成一轮推理思考/.test(label)) {
+      if (!detail.trim() && (s.action === 'reason' || /Completed reasoning step|完成一轮推理思考/.test(label))) {
         emptyReasonBatch++;
         return;
       }
@@ -1739,21 +1585,29 @@ function renderJobInspectorHtml(job, emptyMessage) {
   const promptKey = `prompt:${job.jobId}`;
   const timelineKey = `timeline:${job.jobId}`;
   const reasoningKey = `reasoning:${job.jobId}`;
-  const diffKey = `diff:${job.jobId}`;
   const summaryStats = [
     cmdCount > 0 ? `命令 ${cmdCount} 次` : '',
     fileCount > 0 ? `改文件 ${fileCount} 次` : '',
     msgCount > 0 ? `过程说明 ${msgCount} 条` : '',
   ].filter(Boolean).join(' · ') || `${rawSteps.length} 条记录`;
 
-  const badgeText = statusZh === phaseZh ? statusZh : `${statusZh} · ${phaseZh}`;
+  const badgeText = statusZh === phase ? statusZh : `${statusZh} · ${phase}`;
   const speed = deriveJobSpeed(job);
   const elapsed = fmtDur(job.durationMs);
   const elapsedHtml = job.status === 'running'
     ? `<span data-live-dur="${esc(job.jobId)}" data-base-dur="${Number(job.durationMs) || 0}">${elapsed}</span>`
     : elapsed;
   return `
-    <section class="card">
+    <section class="card inspector">
+      <div>
+        <div class="row reply-head">
+          <div class="card-title">${running ? '实时回复' : 'Codex 最终回复'} (${replyText.length} 字)</div>
+          <button type="button" class="btn reply-view-toggle" id="btn-reply-view" aria-pressed="${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw'}">${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw' ? '渲染视图' : '原始文本'}</button>
+        </div>
+        ${replyText ? renderReplyViewHtml(job, replyText) : `<span class="muted">${running ? '等待 Codex 响应…' : '本次任务没有回复正文'}</span>`}
+      </div>
+      ${!running ? renderChanges(job) : ''}
+      ${running ? `<details class="tl-acc" data-detail-key="metrics:${esc(job.jobId)}" ${isDetailOpen('metrics:' + job.jobId) ? 'open' : ''}><summary>运行信息</summary>` : ''}
       <div class="card-head inspector-head">
         <div class="inspector-head-main">
           <div class="row">
@@ -1764,8 +1618,6 @@ function renderJobInspectorHtml(job, emptyMessage) {
           <div class="row">
             <button type="button" class="btn" id="btn-copy-prompt">复制 Prompt</button>
             <button type="button" class="btn" id="btn-copy-reply">复制回复</button>
-            <button type="button" class="btn ghost" id="btn-inspector-bottom" title="一键下滑到最新执行步骤与最终回复">↓ 到底部</button>
-            ${job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btn-job-cancel" data-id="${esc(job.jobId)}" ${cancelPending.has(job.jobId) ? 'disabled' : ''}>${cancelPending.has(job.jobId) ? '中止中…' : '中止任务'}</button>` : ''}
           </div>
         </div>
         ${speed ? `
@@ -1775,7 +1627,7 @@ function renderJobInspectorHtml(job, emptyMessage) {
           </div>` : ''}
       </div>
 
-      ${job.error ? `
+      ${job.error && job.status === 'failed' ? `
         <div class="job-error-banner" role="alert">
           <div>
             <strong>任务异常中断</strong>
@@ -1787,19 +1639,9 @@ function renderJobInspectorHtml(job, emptyMessage) {
 
       <div class="muted">
         工作目录：<code>${esc(job.cwd || '-')}</code> · 会话线程：<code>${esc(job.threadId || '生成中')}</code>
-        ${tu ? `
-          · Tokens: 输入 ${esc(inputTokens)}
-          <span title="缓存命中 ${esc(cachedInputTokens)} / ${esc(inputTokens)}">(缓存 ${cachePercentText}%)</span>
-          / 输出 ${esc(tu.outputTokens)} (思考 ${esc(tu.reasoningOutputTokens)})
-        ` : ''}
+        ${renderUsage(job)}
+        ${job.modelFallbackReason ? `<div>${esc(job.modelFallbackReason)}</div>` : ''}
       </div>
-
-      ${job.status === 'running' ? `
-        <div class="row steer-row">
-          <textarea id="wb-steer-input" rows="1" aria-label="追加纠偏指令" placeholder="追加纠偏指令…" title="Enter 发送，Shift+Enter 换行">${esc(steerDrafts.get(job.jobId) || '')}</textarea>
-          <button type="button" class="btn btn-primary" id="wb-steer-send" data-id="${esc(job.jobId)}" ${steerPending.has(job.jobId) ? 'disabled' : ''} aria-busy="${steerPending.has(job.jobId)}">${steerPending.has(job.jobId) ? '发送中…' : '发送纠偏'}</button>
-        </div>
-      ` : ''}
 
       <details class="tl-acc" data-detail-key="${esc(promptKey)}" ${isDetailOpen(promptKey, false) ? 'open' : ''}>
         <summary>
@@ -1812,34 +1654,28 @@ function renderJobInspectorHtml(job, emptyMessage) {
           <pre class="pre-box" style="max-height:240px;margin:0;" data-scroll-key="prompt-pre:${esc(job.jobId)}">${esc(promptText)}</pre>
         </div>
       </details>
-
-      ${renderJobPlanHtml(job)}
+      ${running ? '</details>' : ''}
 
       ${timelineBlocks.length > 0 ? `
-        <details class="tl-acc" data-detail-key="${esc(timelineKey)}" ${isDetailOpen(timelineKey, true) ? 'open' : ''}>
+        <details class="tl-acc" data-detail-key="${esc(timelineKey)}" ${isDetailOpen(timelineKey) ? 'open' : ''}>
           <summary>
             <div class="row">
-              <span class="tl-dot ${job.status === 'running' ? 'running' : job.status === 'completed' ? '' : 'failed'}"></span>
-              <span>${job.status === 'running' ? `正在执行 · ${esc(phaseZh)} ${elapsedHtml}` : `执行过程与命令摘要 · ${elapsed}`}</span>
+              <span class="tl-dot ${job.status === 'failed' ? 'failed' : ''}"></span>
+              <span>执行时间线 · ${elapsed}</span>
               <span class="muted">${esc(summaryStats)}</span>
             </div>
             <span class="tl-chevron">›</span>
           </summary>
           <div class="tl-acc-body">
             <div class="tl-list">
+              ${renderJobPlanHtml(job)}
               ${timelineBlocks.join('')}
-              ${job.status === 'running' && job.liveText ? `
-                <div class="tl-msg">
-                  <div class="tl-msg-head"><span>${lineIcon('message')} Codex 实时输出中...</span></div>
-                  <div class="tl-msg-body">${esc(job.liveText)}</div>
-                </div>
-              ` : ''}
             </div>
           </div>
         </details>
       ` : ''}
 
-      ${job.reasoningBuffer ? `
+      ${!running && job.reasoningBuffer ? `
         <details class="tl-acc" data-detail-key="${esc(reasoningKey)}" ${isDetailOpen(reasoningKey, false) ? 'open' : ''}>
           <summary>
             <span>${lineIcon('reasoning')} 完整推理思考原文 (${job.reasoningBuffer.length} 字)</span>
@@ -1851,28 +1687,6 @@ function renderJobInspectorHtml(job, emptyMessage) {
         </details>
       ` : ''}
 
-      ${(job.diffText || (job.changedFiles && job.changedFiles.length) || job.diffStat) ? `
-        <details class="tl-acc" data-detail-key="${esc(diffKey)}" ${isDetailOpen(diffKey, true) ? 'open' : ''}>
-          <summary>
-            <span>${lineIcon('folder')} ${job.diffText ? `文件改动 Diff (${splitUnifiedDiff(job.diffText).length} 个文件)` : `工作区变更摘要 (${(job.changedFiles || []).length} 个文件)`}</span>
-            <span class="tl-chevron">›</span>
-          </summary>
-          <div class="tl-acc-body">
-            ${renderDiffHtml(job)}
-          </div>
-        </details>
-      ` : ''}
-
-      <div>
-        <div class="row reply-head">
-          <div class="card-title">Codex 最终回复 (${replyText.length} 字)</div>
-          <button type="button" class="btn reply-view-toggle" id="btn-reply-view" aria-pressed="${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw'}">${(replyViewPrefs.get(job.jobId) || 'rendered') === 'raw' ? '渲染视图' : '原始文本'}</button>
-        </div>
-        ${renderReplyViewHtml(job, replyText)}
-      </div>
-      <div class="inspector-foot">
-        <button type="button" class="btn ghost" id="btn-inspector-top" title="一键回到当前任务卡片与面板顶部">↑ 到顶部</button>
-      </div>
     </section>
   `;
 }
@@ -1930,8 +1744,6 @@ function bindControlBarEvents(cid) {
 }
 
 function bindInspectorEvents(job) {
-  document.getElementById('btn-inspector-bottom')?.addEventListener?.('click', scrollToBottom);
-  document.getElementById('btn-inspector-top')?.addEventListener?.('click', scrollToTop);
   document.getElementById('btn-copy-prompt')?.addEventListener('click', () => {
     void copyText(job?.prompt || job?.promptPreview || '');
   });
@@ -1957,18 +1769,42 @@ function bindInspectorEvents(job) {
       }
     });
   }
-  for (const button of document.querySelectorAll?.('[data-copy-diff-all]') || []) {
-    button.addEventListener?.('click', () => void copyText(job?.diffText || ''));
+  document.getElementById('diff-preview-toggle')?.addEventListener('click', () => {
+    if (expandedDiffJobs.has(job.jobId)) expandedDiffJobs.delete(job.jobId);
+    else expandedDiffJobs.add(job.jobId);
+    renderActiveTab(true);
+  });
+  for (const button of document.querySelectorAll?.('[data-diff-file]') || []) {
+    button.addEventListener('click', () => {
+      const file = parsedDiff(job)[Number(button.getAttribute('data-diff-file'))];
+      if (selectedDiffFiles.get(job.jobId) === file.name) selectedDiffFiles.delete(job.jobId);
+      else selectedDiffFiles.set(job.jobId, file.name);
+      renderActiveTab(true);
+    });
   }
-  const diffFiles = splitUnifiedDiff(job?.diffText || '');
+  document.getElementById('diff-wrap')?.addEventListener('click', () => {
+    if (unwrappedDiffJobs.has(job.jobId)) unwrappedDiffJobs.delete(job.jobId);
+    else unwrappedDiffJobs.add(job.jobId);
+    renderActiveTab(true);
+  });
+  const copyDiff = (text, cut) => copyText(text, cut === 'unknown' ? '已复制 Diff 预览 · 完整性未知'
+    : cut ? '已复制 Diff 预览 · 已截断' : '已复制完整 Diff');
+  for (const button of document.querySelectorAll?.('[data-copy-diff-all]') || []) {
+    button.addEventListener?.('click', () => void copyDiff(job.diffText || '', diffCut(job)));
+  }
   for (const button of document.querySelectorAll?.('[data-copy-diff-index]') || []) {
     button.addEventListener?.('click', () => {
+      const diffFiles = parsedDiff(job);
       const file = diffFiles[Number(button.getAttribute('data-copy-diff-index'))];
       if (!file) return;
       const diff = (file.header ? [file.header, ...file.lines] : file.lines).join('\n');
-      void copyText(diff.endsWith('\n') ? diff : `${diff}\n`);
+      const lastFile = file === diffFiles.at(-1);
+      void copyDiff(lastFile || diff.endsWith('\n') ? diff : `${diff}\n`, lastFile && diffCut(job));
     });
   }
+}
+
+function bindLiveControls(job) {
   document.getElementById('btn-job-cancel')?.addEventListener('click', async (e) => {
     const id = e.currentTarget?.getAttribute('data-id') || e.target?.getAttribute('data-id');
     if (!id || cancelPending.has(id)) return;
@@ -1983,17 +1819,25 @@ function bindInspectorEvents(job) {
       showToast(`中止失败: ${err.message}`);
     } finally {
       cancelPending.delete(id);
+      const current = document.getElementById('btn-job-cancel');
+      if (current?.getAttribute('data-id') === id) {
+        current.disabled = false;
+        current.textContent = '中止任务';
+      }
       await pollState(true);
     }
   });
   const steerInp = document.getElementById('wb-steer-input');
   steerInp?.addEventListener('input', (e) => {
-    if (job?.jobId) steerDrafts.set(job.jobId, e.target.value);
+    if (!job?.jobId) return;
+    steerDrafts.set(job.jobId, e.target.value);
+    steerDraftVersion.set(job.jobId, (steerDraftVersion.get(job.jobId) || 0) + 1);
   });
   const sendSteer = async () => {
     const id = job?.jobId;
     const txt = String(steerDrafts.get(id) || '').trim();
     if (!id || !txt || steerPending.has(id)) return;
+    const submittedVersion = steerDraftVersion.get(id);
     steerPending.add(id);
     const button = document.getElementById('wb-steer-send');
     if (button) {
@@ -2004,14 +1848,21 @@ function bindInspectorEvents(job) {
     try {
       const res = await api('/api/steer', { method: 'POST', body: { jobId: id, steer: txt } });
       if (res?.steerDelivered === false) throw new Error(res?.error || '任务已结束，纠偏未注入');
-      steerDrafts.delete(id);
+      if (steerDraftVersion.get(id) === submittedVersion) {
+        steerDrafts.delete(id);
+        steerDraftVersion.delete(id);
+        if (document.getElementById('wb-steer-send')?.getAttribute('data-id') === id) {
+          const input = document.getElementById('wb-steer-input');
+          if (input) input.value = '';
+        }
+      }
       showToast('纠偏指令已注入当前轮次');
     } catch (err) {
       showToast(`纠偏失败: ${err.message}`);
     } finally {
       steerPending.delete(id);
       const current = document.getElementById('wb-steer-send');
-      if (current) {
+      if (current?.getAttribute('data-id') === id) {
         current.disabled = false;
         current.textContent = '发送纠偏';
         current.setAttribute('aria-busy', 'false');
@@ -2030,36 +1881,83 @@ function bindInspectorEvents(job) {
   });
 }
 
+function renderLiveControls(job) {
+  const slot = document.getElementById('live-control-slot');
+  if (!slot) return;
+  const id = job?.status === 'running' ? job.jobId : '';
+  if (slot.getAttribute('data-job') !== id) {
+    slot.setAttribute('data-job', id);
+    slot.innerHTML = id ? `<section class="live-controls">
+      <div class="row"><strong id="live-phase"></strong><span class="muted" id="live-action"></span></div>
+      <div class="row steer-row">
+        <textarea id="wb-steer-input" rows="1" aria-label="追加纠偏指令" placeholder="追加纠偏指令…" title="Enter 发送，Shift+Enter 换行">${esc(steerDrafts.get(id) || '')}</textarea>
+        <button type="button" class="btn" id="wb-steer-send" data-id="${esc(id)}" aria-busy="${steerPending.has(id)}" ${steerPending.has(id) ? 'disabled' : ''}>${steerPending.has(id) ? '发送中…' : '发送纠偏'}</button>
+        <button type="button" class="btn" id="btn-job-cancel" data-id="${esc(id)}" ${cancelPending.has(id) ? 'disabled' : ''}>${cancelPending.has(id) ? '中止中…' : '中止任务'}</button>
+      </div></section>` : '';
+    if (id) bindLiveControls(job);
+  }
+  if (!id) return;
+  document.getElementById('live-phase').textContent = phaseZh(job.phase);
+  const lastAction = job.lastAction || job.steps?.findLast((step) => step.label && !['message', 'reasoning'].includes(step.kind))?.label;
+  document.getElementById('live-action').textContent = lastAction || '等待执行动作';
+}
+
 async function loadInspectorDetail(jobId, key) {
+  if (activeDetailKey !== null) {
+    queuedDetail = activeDetailKey === key ? null : { jobId, key };
+    return;
+  }
+  activeDetailKey = key;
   try {
     const { job } = await api(`/api/job?id=${encodeURIComponent(jobId)}`);
     if (detailRequestKey !== key) return;
     inspectorDetail = job;
+    detailError = '';
     lastInspectorSig = '';
     if (activeTab === 'monitor' || activeTab === 'history') renderActiveTab();
-  } catch {
-    if (detailRequestKey === key) detailRequestKey = null;
+  } catch (err) {
+    if (detailRequestKey !== key) return;
+    detailError = err.message || '请求失败';
+    renderActiveTab();
+  } finally {
+    activeDetailKey = null;
+    const next = queuedDetail;
+    queuedDetail = null;
+    if (next && next.key === detailRequestKey) void loadInspectorDetail(next.jobId, next.key);
   }
 }
 
 function renderInspector(slotId, record, force, emptyMessage) {
-  const key = record ? JSON.stringify([record.jobId, record.conversationId, record.status, record.updatedAt]) : '';
+  const key = record ? JSON.stringify([record.jobId, record.conversationId, record.status, record.updatedAt, record.revision, record.detailAvailable]) : '';
   if (key !== detailRequestKey) {
     detailRequestKey = key;
-    if (inspectorDetail?.jobId !== record?.jobId) inspectorDetail = null;
-    if (record) void loadInspectorDetail(record.jobId, key);
+    detailError = '';
+    queuedDetail = null;
+    if (inspectorDetail?.jobId !== record?.jobId || record?.detailAvailable === false) inspectorDetail = null;
+    if (record && record.detailAvailable !== false) void loadInspectorDetail(record.jobId, key);
   }
-  const sig = JSON.stringify([key, record?.durationMs, record?.phase, record?.speed, record?.tokenUsage]);
+  const sig = JSON.stringify([key, detailError, emptyMessage, record?.phase, record?.lastAction, record?.speed, record?.tokenUsage, record?.tokenUsageScopes]);
   if (!force && sig === lastInspectorSig) return;
   const hasDetail = record && inspectorDetail?.jobId === record.jobId
     && inspectorDetail.conversationId === record.conversationId && inspectorDetail.status === record.status;
   const job = hasDetail ? { ...record, ...inspectorDetail, durationMs: record.durationMs } : record;
   if (hasDetail && record.status === 'running') {
     job.phase = record.phase;
+    job.lastAction = record.lastAction ?? job.lastAction;
     job.speed = record.speed;
     job.tokenUsage = record.tokenUsage;
+    job.tokenUsageScopes = record.tokenUsageScopes;
   }
-  if (patchSlotHtml(document.getElementById(slotId), renderJobInspectorHtml(job, emptyMessage), () => bindInspectorEvents(job))) {
+  renderLiveControls(job);
+  const error = record?.detailAvailable === false ? '<div class="muted">仅存历史摘要</div>' : detailError ? `<div class="detail-error" role="alert">任务详情加载失败 · ${esc(detailError)}
+    <button type="button" class="btn" id="retry-detail">重试</button></div>` : '';
+  if (patchSlotHtml(document.getElementById(slotId), error + renderJobInspectorHtml(job, emptyMessage), () => {
+    bindInspectorEvents(job);
+    document.getElementById('retry-detail')?.addEventListener('click', () => {
+      detailRequestKey = '';
+      renderActiveTab(true);
+    });
+  })) {
     lastInspectorSig = sig;
   }
 }
@@ -2074,48 +1972,146 @@ function formatConvGroupLabel(cid, meta, fallbackTitle = '') {
   return `对话 ${shortId}`;
 }
 
+async function setHistoryPin(button) {
+  const jobId = button.getAttribute('data-pin-job');
+  const pinned = button.getAttribute('aria-pressed') !== 'true';
+  button.disabled = true;
+  try {
+    await api('/api/history/pin', { method: 'POST', body: { jobId, pinned, conversationId: button.getAttribute('data-owner') } });
+    retentionPreview = null;
+    // Keep the currently loaded pages, including the row just pinned.
+    for (const page of historyPages.values()) {
+      const row = page.rows.find((entry) => entry.jobId === jobId);
+      if (row) row.pinned = pinned;
+    }
+    await pollState(true);
+  } catch (err) { showToast(err.message); }
+  finally { button.disabled = false; }
+}
+
 function historyClearMeta(currentOnly) {
   const cid = getCurrentConvId();
   const groups = (state.conversationGroups || []).filter((g) => !currentOnly || g.conversationId === cid);
-  const archivedCount = groups.reduce((total, g) => total + (Number(g.historyCount) || 0), 0);
   const filtered = Boolean(historySearch || historyModel);
+  const archivedCount = groups.reduce((total, g) => total + (Number(g.historyCount) || 0) - (filtered ? 0 : g.pinnedCount || 0), 0);
   const target = currentOnly ? currentConversationLabel() : '全部对话';
   const countText = archivedCount > 0
     ? `${filtered ? '当前筛选显示' : '预计清理'} ${archivedCount} 条归档记录`
-    : '当前范围暂无归档记录';
-  const filterNotice = filtered ? '。当前搜索/模型筛选只影响显示；确认后将清空该作用范围内的全部归档记录，不仅是筛选结果' : '';
+    : '当前范围暂无可清理的归档记录';
+  const filterNotice = filtered ? '。当前搜索/模型筛选只影响显示；确认后将清理该范围内所有未固定的归档记录' : '';
   return {
     title: currentOnly ? '清空当前对话历史？' : '清空全部对话历史？',
-    message: `作用对象：${target}。${countText}${filterNotice}。运行中的任务不会受影响。`,
+    message: `作用对象：${target}。${countText}${filterNotice}。固定记录和运行中的任务将保留。`,
   };
 }
 
+function groupAnchor(group) {
+  return JSON.stringify([group.historyCount, group.history[0]?.jobId, group.history.at(-1)?.jobId]);
+}
+
+function visibleGroups() {
+  return (state.conversationGroups || []).map((g) => {
+    const page = historyPages.get(g.conversationId);
+    if (!page || page.anchor !== groupAnchor(g)) return g;
+    return { ...g, history: [...g.history, ...page.rows], nextOffset: page.nextOffset, hasMore: page.hasMore };
+  });
+}
+
+function resetHistoryPages() {
+  historyRevision++;
+  historyPages.clear();
+  loadingPages.clear();
+}
+
+async function loadHistoryPage(cid) {
+  const group = visibleGroups().find((g) => g.conversationId === cid);
+  if (!group?.hasMore || loadingPages.has(cid)) return;
+  const revision = historyRevision;
+  const base = state.conversationGroups.find((g) => g.conversationId === cid);
+  const anchor = groupAnchor(base);
+  loadingPages.set(cid, revision);
+  renderActiveTab(true);
+  try {
+    const query = new URLSearchParams({ conversationId: cid, offset: group.nextOffset, limit: 50, search: historySearch, model: historyModel });
+    const page = await api(`/api/history?${query}`);
+    if (revision !== historyRevision) return;
+    const current = state.conversationGroups?.find((g) => g.conversationId === cid);
+    if (!current || groupAnchor(current) !== anchor || page.totalCount !== group.historyCount) {
+      historyPages.delete(cid);
+      await pollState(true);
+      return;
+    }
+    const seen = new Set(group.history.map((row) => row.jobId));
+    const rows = [...group.history.slice(base.history.length), ...page.history.filter((row) => !seen.has(row.jobId))];
+    historyPages.set(cid, { anchor, rows, nextOffset: page.nextOffset, hasMore: page.hasMore });
+  } catch (err) {
+    if (revision === historyRevision) showToast(`加载历史失败 · ${err.message}`);
+  } finally {
+    if (loadingPages.get(cid) === revision) loadingPages.delete(cid);
+    if (activeTab === 'history') renderActiveTab(true);
+  }
+}
+
+async function historyThreadAction(action, jobId) {
+  const row = visibleGroups().flatMap((g) => g.history).find((j) => j.jobId === jobId);
+  if (row?.status !== 'completed' || !row.threadId) return;
+  const prior = threadResults.get(jobId);
+  if (action === 'copy' && prior) return copyText(prior.guide);
+  if (!['read', 'fork'].includes(action) || threadActions.has(jobId)) return;
+  threadActions.add(jobId);
+  renderActiveTab(true);
+  try {
+    const result = await api('/api/thread', { method: 'POST', body: { action, threadId: row.threadId } });
+    const id = result.thread?.id || (action === 'read' ? row.threadId : null);
+    if (!id || (action === 'fork' && id === row.threadId)) throw new Error('未收到新线程 ID');
+    const cwd = result.thread?.cwd || result.cwd || row.cwd;
+    const guide = `在 AGY 对话中继续以下 Codex 线程。\n工作区 ${cwd || '未知'}\nthreadId ${id}`;
+    threadResults.set(jobId, { guide, fork: action === 'fork' });
+  } catch (err) {
+    showToast(`线程操作失败 · ${err.message}`);
+  } finally {
+    threadActions.delete(jobId);
+    if (activeTab === 'history') renderActiveTab(true);
+  }
+}
+
 function renderHistoryCard(row) {
-  const badge = row.status === 'running' ? 'run' : row.status === 'completed' ? 'ok' : 'fail';
+  const badge = statusClass(row.status);
   const time = formatClock(row.finishedAt || row.updatedAt || row.createdAt);
   const changed = Number(row.changedFileCount ?? row.changedFiles?.length ?? 0);
   const tps = Number(row.speed?.avgTps || 0);
   const error = String(row.errorPreview || '').replace(/\s+/g, ' ').trim();
   const clues = [
     changed > 0 ? `改 ${changed} 文件` : '',
-    tps > 0 ? `${tps.toFixed(1)} tok/s` : '',
-    error ? `错误：${error.length > 48 ? `${error.slice(0, 45)}...` : error}` : '',
+    tps > 0 ? `${tps.toFixed(1)} tok/s${row.speed?.samples > 0 ? '' : '（估算）'}` : '',
+    error && row.status === 'failed' ? `错误：${error.length > 48 ? `${error.slice(0, 45)}...` : error}` : '',
   ].filter(Boolean).join(' · ');
+  const result = threadResults.get(row.jobId);
+  const key = 'thread-menu:' + row.jobId;
+  const pin = row.status !== 'running'
+    ? `<button type="button" class="btn ghost" data-pin-job="${esc(row.jobId)}" aria-pressed="${Boolean(row.pinned)}" data-owner="${esc(row.conversationId || '__unassigned__')}">${row.pinned ? '取消固定' : '固定记录'}</button>` : '';
+  const actionButton = (action, label) => `<button type="button" class="btn ghost" data-thread-action="${action}" data-job="${esc(row.jobId)}" ${threadActions.has(row.jobId) ? 'disabled' : ''}>${label}</button>`;
   return `
     <button type="button" class="list-item ${row.jobId === manualSelectedJobId ? 'selected' : ''}" data-hist-id="${esc(row.jobId)}">
       <span class="row row-between">
         <span><strong>${esc(row.model || 'default')}</strong> · <span class="muted">${esc(row.reasoningEffort || '')}</span></span>
-        <span class="badge ${badge}">${esc(row.status)} · ${fmtDur(row.durationMs)}</span>
+        <span class="badge ${badge}">${esc(phaseZh(row.status))} · ${row.status === 'running' ? `<span data-live-dur="${esc(row.jobId)}" data-base-dur="${Number(row.durationMs) || 0}">${fmtDur(row.durationMs)}</span>` : fmtDur(row.durationMs)}</span>
       </span>
       <span class="muted truncate">${esc(row.promptPreview || '')}</span>
       <span class="history-meta">${time ? `<span>${esc(time)}</span>` : ''}${clues ? `<span>${esc(clues)}</span>` : ''}</span>
-    </button>`;
+    </button>
+    ${pin}
+    ${row.status === 'completed' && row.threadId ? `<details class="history-actions" data-detail-key="${esc(key)}" ${isDetailOpen(key) ? 'open' : ''}>
+      <summary>线程操作</summary><div class="muted">工作区 ${esc(row.cwd || '未知')}</div>
+      ${actionButton('read', '继续此线程')} ${actionButton('fork', '从此分支')}
+      ${result ? `<div class="thread-guide">${result.fork ? '已创建分支 · ' : ''}${esc(result.guide)}</div>${actionButton('copy', '复制接回指引')}` : ''}
+    </details>` : ''}`;
 }
 
 function renderHistoryGroups(groups, currentCid) {
   const priority = (cid) => cid === currentCid ? 0 : cid === '__unassigned__' ? 2 : 1;
   return [...groups].sort((a, b) => priority(a.conversationId) - priority(b.conversationId) || b.updatedAt - a.updatedAt)
-    .map(({ conversationId: cid, state: conv, activeJobs, history, historyCount }, idx) => {
+    .map(({ conversationId: cid, state: conv, activeJobs, history, historyCount, hasMore }, idx) => {
       const key = `conv_grp_${cid}`;
       const calls = [...activeJobs, ...history];
       const label = formatConvGroupLabel(cid, conv, calls.find((r) => r.conversationTitle)?.conversationTitle);
@@ -2132,9 +2128,68 @@ function renderHistoryGroups(groups, currentCid) {
             ${activeJobs.length ? `<span class="badge run">运行中 ${activeJobs.length}</span>` : ''}
             <span class="muted">${activeJobs.length + historyCount} 次调用</span>
           </summary>
-          <div class="conv-group-body">${calls.map(renderHistoryCard).join('') || '<span class="muted">暂无调用记录</span>'}</div>
+          <div class="conv-group-body">${calls.map(renderHistoryCard).join('') || '<span class="muted">暂无调用记录</span>'}
+            ${historyCount ? `<div class="history-page"><span>已载入 ${history.length} / ${historyCount}</span> ${hasMore ? `<button type="button" class="btn" data-history-more="${esc(cid)}" ${loadingPages.has(cid) ? 'disabled' : ''}>加载更多</button>` : ''}</div>` : ''}
+          </div>
         </details>`;
     }).join('');
+}
+
+function retentionText(preview) {
+  return `可回收 ${preview.fileCount} 个文件，共 ${preview.totalBytes.toLocaleString()} 字节`;
+}
+
+function bindRetentionSettings() {
+  const input = document.getElementById('retention-limit');
+  input?.addEventListener('input', () => {
+    retentionDraft = input.value;
+    retentionPreview = null;
+    document.getElementById('retention-size').textContent = '';
+    document.getElementById('retention-apply').disabled = true;
+  });
+  document.getElementById('retention-preview')?.addEventListener('click', async () => {
+    if (retentionBusy) return;
+    const value = input.value.trim();
+    const maxDetails = value === '' ? null : Number(value);
+    if (input.validity?.badInput || (maxDetails !== null && (!Number.isSafeInteger(maxDetails) || maxDetails < 0))) {
+      return showToast('请填写非负整数，留空表示不限');
+    }
+    retentionBusy = true;
+    const draft = retentionDraft;
+    try {
+      const result = draft === null && maxDetails === (state.settings?.maxJobDetails ?? null)
+        ? await api('/api/storage/retention')
+        : await api('/api/storage/retention', { method: 'POST', body: { action: 'preview', maxDetails } });
+      state.settings.maxJobDetails = result.maxDetails;
+      if (retentionDraft === draft) {
+        retentionDraft = null;
+        retentionPreview = result;
+      }
+    } catch (err) { showToast(err.message); }
+    finally {
+      retentionBusy = false;
+      if (activeTab === 'settings') renderActiveTab(true);
+    }
+  });
+  document.getElementById('retention-apply')?.addEventListener('click', async () => {
+    const preview = retentionPreview;
+    if (!preview?.fileCount || retentionBusy) return;
+    const confirmed = await confirmDestructive({ title: '清理归档详情？',
+      message: retentionText(preview) + '。历史摘要和固定记录将保留。', confirmText: '确认清理详情' });
+    if (!confirmed || retentionBusy || retentionPreview !== preview) return;
+    retentionBusy = true;
+    try {
+      const res = await api('/api/storage/retention', { method: 'POST',
+        body: { action: 'apply', maxDetails: preview.maxDetails, previewToken: preview.previewToken } });
+      showToast(`已清理 ${res.clearedCount} 个文件，回收 ${res.freedBytes.toLocaleString()} 字节`
+        + (res.failedCount ? `。${res.failedCount} 个文件未清理，可重新预览` : ''));
+    } catch (err) { showToast(err.message); }
+    finally {
+      retentionPreview = null;
+      retentionBusy = false;
+      if (activeTab === 'settings') renderActiveTab(true);
+    }
+  });
 }
 
 function updateTimeoutDirtyHint() {
@@ -2149,6 +2204,13 @@ function renderActiveTab(force = false) {
   const container = document.getElementById('tab-content');
   if (!container) return;
   const cid = getCurrentConvId();
+  if (pollFailureCount && (!stateReceivedAt || (state.conversationId || '') !== cid)) {
+    if (container.getAttribute('data-layout') !== 'offline') {
+      container.setAttribute('data-layout', 'offline');
+      container.innerHTML = '<div class="empty-state">此窗口的任务记录尚未载入。</div>';
+    }
+    return;
+  }
 
   if (activeTab === 'monitor') {
     if (container.getAttribute('data-layout') !== 'monitor') {
@@ -2164,9 +2226,10 @@ function renderActiveTab(force = false) {
             <span id="access-quota"></span>
             <button type="button" class="switch" id="btn-toggle-codex" role="switch" aria-label="当前对话调用 Codex" aria-checked="false"><span></span></button>
           </section>
-          <div id="mon-control-slot"></div>
-          <div id="mon-active-slot"></div>
+          <div id="live-control-slot"></div>
           <div id="mon-inspector-slot"></div>
+          <div id="mon-active-slot"></div>
+          <div id="mon-control-slot"></div>
         </div>
       `;
       document.getElementById('btn-toggle-codex')?.addEventListener('click', toggleConversationAccess);
@@ -2182,7 +2245,7 @@ function renderActiveTab(force = false) {
 
     updateAccessBanner();
     const ctrlSig = JSON.stringify({
-      cid, conv: state.conversationState, effective: state.effectiveDefaults,
+      cid, draft: !cid && state.pendingNewAccess?.[windowId], conv: state.conversationState, effective: state.effectiveDefaults,
       settings: state.settings,
       models: state.models,
       configDefaults: state.configDefaults,
@@ -2191,7 +2254,7 @@ function renderActiveTab(force = false) {
       const ctrlSlot = document.getElementById('mon-control-slot');
       if (!isSelectBusyInside(ctrlSlot)) {
         lastControlSig = ctrlSig;
-        patchSlotHtml(ctrlSlot, cid ? renderControlBarHtml(cid) : '', cid ? () => bindControlBarEvents(cid) : undefined);
+        patchSlotHtml(ctrlSlot, cid ? renderControlBarHtml(cid) : welcomeConfigHtml(), cid ? () => bindControlBarEvents(cid) : bindWelcomeConfig);
       }
     }
 
@@ -2202,20 +2265,20 @@ function renderActiveTab(force = false) {
     const manualSelectedJob = myActiveList.find((j) => j.jobId === manualSelectedJobId)
       || myHistory.find((j) => j.jobId === manualSelectedJobId);
     const targetJob = manualSelectedJob || myActiveList[0] || myHistory[0] || null;
-    const activeSig = JSON.stringify([myActiveList, otherActive, targetJob?.jobId]);
+    const activeSig = JSON.stringify([myActiveList.map((job) => [job.jobId, job.model, job.reasoningEffort,
+      job.phase, job.speed?.currentTps, job.speed?.streamTps, job.lastStep, job.promptPreview]), otherActive, targetJob?.jobId]);
     if (force || activeSig !== lastActiveListSig) {
-      const activeHtml = myActiveList.length > 0 ? `
+      const activeHtml = myActiveList.length > 1 ? `
         <section class="card">
           <div class="card-head"><span class="card-title">正在运行中的 Codex 任务 (${myActiveList.length})</span></div>
           ${myActiveList.map((j) => {
             const tps = j.speed?.currentTps || j.speed?.streamTps;
-            const rawPhase = `${j.phase || 'starting'} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}`;
             const visiblePhase = `${esc(phaseZh(j.phase))} · <span data-live-dur="${esc(j.jobId)}" data-base-dur="${Number(j.durationMs) || 0}">${fmtDur(j.durationMs)}</span>${tps > 0 ? ` · ${formatTps(tps)}` : ''}`;
             return `
               <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">
                 <span class="row row-between">
                   <strong>${esc(j.model || 'default')} · ${esc(j.reasoningEffort || '')}</strong>
-                  <span aria-label="${esc(`${phaseZh(j.phase)} · ${fmtDur(j.durationMs)}${tps > 0 ? ` · ${formatTps(tps)}` : ''}`)}" title="${esc(j.phase || '')}" class="badge run">${esc(rawPhase)}<span class="phase-visible" data-phase="${esc(j.phase || '')}">${visiblePhase}</span></span>
+                  <span class="badge run"><span class="phase-visible" data-phase="${esc(j.phase || '')}">${visiblePhase}</span></span>
                 </span>
                 <span class="muted">${esc(j.lastStep || j.promptPreview || '')}</span>
               </button>
@@ -2232,7 +2295,8 @@ function renderActiveTab(force = false) {
       if (patchSlotHtml(slot, activeHtml + banner)) lastActiveListSig = activeSig;
     }
 
-    renderInspector('mon-inspector-slot', targetJob, force, '当前对话暂无调用记录');
+    renderInspector('mon-inspector-slot', targetJob, force, currentAccess(cid)
+      ? '已开启，可直接在对话中指派工程任务' : '开启顶部开关后即可委派 Codex');
     return;
   }
 
@@ -2253,7 +2317,7 @@ function renderActiveTab(force = false) {
               </div>
             </div>
             <div class="hist-filters">
-              <input type="text" id="hist-search" aria-label="搜索调用记录" value="${esc(historySearch)}" placeholder="搜索提示词、回复或目录..." />
+              <input type="text" id="hist-search" aria-label="搜索调用记录" value="${esc(historySearch)}" placeholder="搜索摘要与目录" />
               <select id="hist-scope" aria-label="对话范围">
                 <option value="grouped" ${historyScope === 'grouped' ? 'selected' : ''}>按 AGY 对话自动归类（全部）</option>
                 <option value="current" ${historyScope === 'current' ? 'selected' : ''} ${cid ? '' : 'disabled'}>仅当前 AGY 对话</option>
@@ -2265,15 +2329,23 @@ function renderActiveTab(force = false) {
             </div>
             <div id="hist-list-slot" data-scroll-key="history-list"></div>
           </section>
+          <div id="live-control-slot"></div>
           <div id="hist-inspector-slot"></div>
         </div>
       `;
       document.getElementById('hist-search')?.addEventListener('input', (e) => {
         historySearch = e.target.value;
-        void pollState(true);
+        currentPoll = null;
+        resetHistoryPages();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+          searchTimer = null;
+          void pollState(true);
+        }, 220);
       });
       document.getElementById('hist-model')?.addEventListener('change', (e) => {
         historyModel = e.target.value;
+        resetHistoryPages();
         void pollState(true);
       });
       document.getElementById('hist-scope')?.addEventListener('change', (e) => {
@@ -2281,6 +2353,12 @@ function renderActiveTab(force = false) {
         renderActiveTab(true);
       });
       document.getElementById('hist-list-slot')?.addEventListener('click', (e) => {
+        const pin = e.target.closest('[data-pin-job]');
+        if (pin) return void setHistoryPin(pin);
+        const more = e.target.closest('[data-history-more]');
+        if (more) return void loadHistoryPage(more.getAttribute('data-history-more'));
+        const action = e.target.closest('[data-thread-action]');
+        if (action) return void historyThreadAction(action.getAttribute('data-thread-action'), action.getAttribute('data-job'));
         const card = e.target.closest('[data-hist-id]');
         if (card) selectJob(card.getAttribute('data-hist-id'));
       });
@@ -2302,6 +2380,7 @@ function renderActiveTab(force = false) {
             body: currentOnly ? { conversationId: target, scope: 'conversation' } : { scope: 'all' },
           });
           manualSelectedJobId = null;
+          resetHistoryPages();
           const cleared = Number(res?.clearedCount);
           showToast(Number.isFinite(cleared) && cleared >= 0
             ? `已清理 ${cleared} 条调用记录`
@@ -2317,13 +2396,14 @@ function renderActiveTab(force = false) {
       document.getElementById('btn-clear-conv')?.addEventListener('click', () => clear(true));
     }
 
-    const groups = (state.conversationGroups || []).filter((g) => historyScope !== 'current' || g.conversationId === cid);
+    const groups = visibleGroups().filter((g) => historyScope !== 'current' || g.conversationId === cid);
     const rows = groups.flatMap((g) => [...g.activeJobs, ...g.history]);
     const count = groups.reduce((total, g) => total + g.historyCount + g.activeJobs.length, 0);
     const histTitle = document.getElementById('hist-title');
     if (histTitle) histTitle.textContent = `调用记录 (${count})`;
 
-    const listSig = JSON.stringify([groups, state.conversationStates, manualSelectedJobId, historyScope, cid]);
+    const listSig = JSON.stringify([groups, state.conversationStates, manualSelectedJobId, historyScope, cid],
+      (key, value) => key === 'idleMs' || key === 'durationMs' ? undefined : value);
     if (force || listSig !== lastHistListSig) {
       const listHtml = groups.length === 0
         ? '<div class="muted">暂无符合条件的调用记录</div>'
@@ -2405,6 +2485,16 @@ function renderActiveTab(force = false) {
         </section>
 
         <section class="card">
+          <div class="card-head"><span class="card-title">任务详情保留</span></div>
+          <label>保留最近写入的未固定详情数<input type="number" id="retention-limit" min="0" step="1" placeholder="不限" value="${esc(retentionDraft ?? s.maxJobDetails ?? '')}" /></label>
+          <div class="row">
+            <button type="button" class="btn" id="retention-preview" ${retentionBusy ? 'disabled' : ''}>保存并预览</button>
+            <span id="retention-size" role="status">${retentionPreview ? retentionText(retentionPreview) : ''}</span>
+            <button type="button" class="btn btn-danger" id="retention-apply" ${retentionBusy || !retentionPreview?.fileCount ? 'disabled' : ''}>清理详情</button>
+          </div>
+        </section>
+
+        <section class="card">
           <div class="card-head"><span class="card-title">活跃持久化线程 (${(state.threads || []).length})</span></div>
           <div class="thread-list">
             ${(state.threads || []).length === 0 ? '<div class="muted">暂无持久化会话线程</div>' : (state.threads || []).map((t) => {
@@ -2427,20 +2517,10 @@ function renderActiveTab(force = false) {
           </div>
         </section>
 
-        <section class="card">
-          <div class="card-head"><span class="card-title">本地运行诊断</span></div>
-          <div class="pre-box" data-scroll-key="diag-pre">${esc(JSON.stringify({
-            appServerConnected: diag.connected,
-            appServerPid: diag.pid,
-            codexExecutable: diag.resolvedBin,
-            userAgent: diag.userAgent,
-            health: getHealthState(),
-            configTomlDefaults: state.configDefaults,
-          }, null, 2))}</div>
-        </section>
       </div>
     `;
     if (patchSlotHtml(container, html, () => {
+      bindRetentionSettings();
       document.getElementById('set-sync-toml')?.addEventListener('click', () => syncToml(null));
       for (const [id, key] of Object.entries({
         'set-default-lock': 'defaultUiLockOverride', 'set-default-codex': 'defaultCodexEnabled', 'set-default-model': 'defaultModel',
@@ -2586,29 +2666,32 @@ function selectJob(jobId) {
 }
 
 async function pollState(forceRender = false) {
-  if (currentPoll && !forceRender) return;
-  const poll = Symbol();
+  if ((searchTimer !== null && activeTab === 'history') || (currentPoll && !forceRender)) return;
+  const poll = ++pollSequence;
   currentPoll = poll;
   try {
-    const qs = new URLSearchParams({ limit: '120' });
+    const qs = new URLSearchParams(activeTab === 'history' ? { limit: '50' } : { view: activeTab });
     const cid = getCurrentConvId();
     const previousCid = lastObservedCid;
     lastObservedCid = cid;
-    if (!cid) lastObservedDraftKey = getCurrentDraftKey();
     if (!previousCid && cid && !Object.hasOwn(state.conversationStates || {}, cid)) {
-      const draftKey = lastObservedDraftKey;
-      const draftWrite = pendingDraftWrite?.draftKey === draftKey ? pendingDraftWrite : null;
+      const draftKey = windowId;
+      const draftWrite = pendingDraftWrite;
       const enabled = draftWrite?.enabled ?? getDraftAccessOverride(draftKey);
       if (typeof enabled === 'boolean') {
         const request = (async () => {
           await draftWrite?.write.catch(() => {});
-          return updateAccessApi({ conversationId: cid, claimPendingNew: true, draftKey });
+          return updateAccessApi({ conversationId: cid, claimPendingNew: true, windowId });
         })().catch((err) => {
           if (getCurrentConvId() === cid) showToast(`承接新建对话开关失败：${err.message}`);
         });
         newAccessClaim = { cid, enabled, request };
         updateAccessBanner();
       }
+    }
+    if (!previousCid && cid) {
+      await draftConfigWrite;
+      if (currentPoll !== poll) return;
     }
     const claim = newAccessClaim;
     if (claim?.cid === cid) {
@@ -2617,7 +2700,9 @@ async function pollState(forceRender = false) {
     }
     if ((state.conversationId || '') !== cid) updateCapsuleToggleButton();
     if (cid) qs.set('conversationId', cid);
-    if (cid && cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
+    qs.set('windowId', windowId);
+    if (cachedWorkspacePath) qs.set('workspacePath', cachedWorkspacePath);
+    if (currentProject()) qs.set('project', currentProject());
     if (activeTab === 'history' && historySearch) qs.set('search', historySearch);
     if (activeTab === 'history' && historyModel) qs.set('model', historyModel);
     const next = await api(`/api/state?${qs}`);
@@ -2631,6 +2716,7 @@ async function pollState(forceRender = false) {
       if (document.activeElement?.tagName === 'SELECT') document.activeElement.blur();
       selectGraceUntil = 0;
       manualSelectedJobId = null;
+      resetHistoryPages();
       inspectorDetail = null;
       detailRequestKey = '';
       if (!cid) historyScope = 'grouped';
@@ -2651,7 +2737,13 @@ async function pollState(forceRender = false) {
     renderActiveTab(forceRender);
     updateLiveDurations();
   } catch {
+    if (currentPoll !== poll) return;
     pollFailureCount++;
+    if (!stateReceivedAt || (state.conversationId || '') !== getCurrentConvId()) {
+      detailRequestKey = '';
+      inspectorDetail = null;
+      renderActiveTab(true);
+    }
     updateTopSub();
   } finally {
     if (currentPoll === poll) currentPoll = null;
@@ -2659,12 +2751,34 @@ async function pollState(forceRender = false) {
 }
 
 mountShell();
-window.addEventListener?.('message', (event) => {
-  if (event.source === window.parent && event.data === 'agy-codex-bridge:access-changed') void pollState(true);
+window.addEventListener?.('message', async (event) => {
+  if (event.source !== window.parent) return;
+  if (event.data === 'agy-codex-bridge:access-changed') return void pollState(true);
+  const id = event.data?.windowId;
+  if (event.data?.type !== 'agy-codex-bridge:window' || !/^w-[a-f0-9]{32}$/.test(id) || id === windowId || bindingWindowId) return;
+  bindingWindowId = id;
+  try {
+    if (windowId.startsWith('panel-')) await api('/api/window/bind', { method: 'POST', body: { panelId: windowId, windowId: id } });
+    windowId = id;
+    try { window.sessionStorage?.removeItem('agy-codex-bridge:panel-window'); } catch {}
+    void pollState(true);
+  } catch {
+    // The next parent probe retries after a daemon restart or an interrupted bind.
+  } finally {
+    bindingWindowId = null;
+  }
 });
 void pollState(true);
-if (typeof document.querySelectorAll === 'function') {
-  liveTickTimer = setInterval(updateLiveDurations, 1000);
+function schedulePoll() {
+  const hidden = document.visibilityState === 'hidden';
+  if (pollTimer !== null) clearInterval(pollTimer);
+  if (liveTickTimer !== null) clearInterval(liveTickTimer);
+  liveTickTimer = !hidden && document.querySelectorAll ? setInterval(updateLiveDurations, 1000) : null;
+  pollTimer = setInterval(() => void pollState(false), hidden ? 15_000 : 1600);
 }
-pollTimer = setInterval(() => void pollState(false), 1600);
+document.addEventListener?.('visibilitychange', () => {
+  schedulePoll();
+  if (document.visibilityState === 'visible') void pollState(true);
+});
+schedulePoll();
 })();

@@ -11,8 +11,8 @@
   const AGENT_AUTO = 'agent';
 
   const TOPBAR_SLOT_ID = 'agy-bridge-topbar-slot';
-  const TOPBAR_SLOT_STYLE = 'margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding-right:8px;height:100%;flex-shrink:0;-webkit-app-region:no-drag;';
-  const DOCK_STYLE = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:0;-webkit-app-region:no-drag;';
+  const TOPBAR_SLOT_STYLE = 'margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding-right:8px;height:100%;flex-shrink:1;min-width:0;-webkit-app-region:no-drag;';
+  const DOCK_STYLE = 'display:inline-flex;align-items:center;position:relative;z-index:2147482000;flex-shrink:1;min-width:0;-webkit-app-region:no-drag;';
   const PANE_STYLE = DOCK_STYLE + 'margin-right:6px;';
 
   function removeEmptyTopbarSlot() {
@@ -42,6 +42,7 @@
   } catch {}
 
   const cfg = (window[CONFIG_KEY] = window[CONFIG_KEY] || {});
+  cfg.windowId ||= window.__AGYCodexBridgeWindowId;
   if (!Array.isArray(cfg.rpcQueue)) cfg.rpcQueue = [];
   if (!(cfg.rpcPending instanceof Map)) cfg.rpcPending = new Map();
 
@@ -65,7 +66,6 @@
   let liveTickTimer = null;
   let lastRenderSig = '';
   let openingSidebar = false;
-  let unassignedCapsuleVisible = null;
   const pendingCapsule = new Map();
   const acknowledgedCapsule = new Map();
   const failedCapsuleHide = new Map();
@@ -106,15 +106,14 @@
   }
 
   function getCurrentDraftKey() {
-    const project = new URLSearchParams(window.location.search).get('project')?.trim();
-    return project ? `project:${project}` : 'default';
+    return cfg.windowId;
   }
 
   function getDraftAccessOverride(draftKey) {
+    const draft = state.pendingNewAccess?.[draftKey];
+    const project = new URLSearchParams(window.location.search).get('project');
     return pendingNewAccessOptimistic.get(draftKey)?.enabled
-      ?? state.pendingNewAccess?.[draftKey]?.enabled
-      ?? pendingNewAccessOptimistic.get('default')?.enabled
-      ?? state.pendingNewAccess?.default?.enabled;
+      ?? (project && draft?.project && project !== draft.project ? undefined : draft?.enabled);
   }
 
   function isNewChatEnabled(draftKey) {
@@ -303,8 +302,13 @@
     return Number.isFinite(started) ? Math.max(0, Date.now() - started) : 0;
   }
 
+  function currentWindowJob(cid) {
+    return cid && state.activeJobs?.find((j) => j.conversationId === cid && (!j.windowId || j.windowId === cfg.windowId));
+  }
+
   function syncLiveTick() {
-    if (!disposed && isCurrentCapsuleVisible(getCurrentConversationId()) && state.activeJobs?.length) {
+    const cid = getCurrentConversationId();
+    if (!disposed && isCurrentCapsuleVisible(cid) && currentWindowJob(cid)) {
       liveTickTimer ??= setInterval(renderCapsule, 200);
     } else if (liveTickTimer !== null) {
       clearInterval(liveTickTimer);
@@ -380,9 +384,13 @@
       --cap-fill: light-dark(rgba(10, 10, 12, .04), rgba(255, 255, 255, .055));
       --cap-edge: light-dark(rgba(10, 10, 12, .10), rgba(255, 255, 255, .10));
       --cap-hover: light-dark(rgb(10 10 12 / 6%), rgb(255 255 255 / 8%));
+      --cap-focus: currentColor;
       --cap-error: light-dark(#b34444, #fda4a4);
     }
     .host-palette {
+      --cap-fill: var(--muted, var(--vscode-titleBar-activeBackground, light-dark(#f6f6f7, #242428)));
+      --cap-edge: var(--card-border, var(--border, var(--vscode-widget-border, light-dark(#ddd, #444))));
+      --cap-focus: var(--ring, var(--vscode-focusBorder, currentColor));
       --cap-text: var(--foreground, light-dark(#18181b, #fafafa));
       --cap-muted: var(--muted-foreground, light-dark(#52525b, #a1a1aa));
     }
@@ -401,7 +409,7 @@
       transition: background .15s, color .15s, opacity .15s;
     }
     button:hover { background: var(--cap-hover); color: var(--cap-text); }
-    button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    button:focus-visible { outline: 2px solid var(--cap-focus); outline-offset: -2px; }
     button:disabled { cursor: progress; }
     .pill-switch { gap: 4px; padding-inline: 8px 6px; }
     .pill-switch::before { content: ""; width: 6px; height: 6px; border-radius: 50%; border: 1px solid currentColor; box-sizing: border-box; }
@@ -409,7 +417,8 @@
       color: light-dark(#065f46, #86efc7);
       background: light-dark(rgba(16, 185, 129, .12), rgba(16, 185, 129, .18));
     }
-    .pill-switch.is-on::before { background: #10b981; border-color: #10b981; animation: cap-breathe 2s ease-in-out infinite; }
+    .pill-switch.is-on::before { background: currentColor; }
+    .pill-wrap.running .pill-switch::before { background: #10b981; border-color: #10b981; animation: cap-breathe 2s ease-in-out infinite; }
     .pill { gap: 5px; padding-inline: 7px; }
     .pill-switch.is-on + .pill { color: var(--cap-text); }
     .brand-icon { width: 12.5px; height: 12.5px; flex: none; }
@@ -424,6 +433,12 @@
     .pill-hide { padding-inline-end: 7px; }
     .pill-wrap:is(:hover, :focus-within) :is(.pill-refresh, .pill-hide) { opacity: 1; }
     .pill-refresh.is-spinning svg { animation: cap-spin .75s linear infinite; }
+    #root:is([data-fit="compact"], [data-fit="small"], [data-fit="minimal"]) .pill-quota:not(.is-warning),
+    #root:is([data-fit="small"], [data-fit="minimal"]) .pill-tag,
+    #root[data-fit="minimal"] :is(#cap-label, .pill-hide, .pill-refresh) { display: none; }
+    #root[data-fit="minimal"] .pill { gap: 3px; padding-inline: 4px; }
+    #root[data-fit="minimal"] .pill-activity { max-width: 5em; }
+    .pill-quota.is-warning, .pill-switch { flex: none; }
     @keyframes cap-spin { to { transform: rotate(360deg); } }
     @keyframes cap-breathe { 50% { opacity: .5; } }
     @media (prefers-reduced-motion: reduce) {
@@ -481,8 +496,8 @@
 
   function isCurrentCapsuleVisible(cid) {
     const defaultVisible = isDefaultCapsuleVisible(state.settings);
-    if (!cid) return unassignedCapsuleVisible ?? defaultVisible;
     if (pendingCapsule.has(cid)) return pendingCapsule.get(cid);
+    if (!cid) return state.windowCapsuleVisible ?? defaultVisible;
     const conv = getConvSummary(cid);
     if (typeof conv?.capsuleVisible === 'boolean') return conv.capsuleVisible;
     return typeof conv?.effectiveCapsuleVisible === 'boolean' ? conv.effectiveCapsuleVisible : defaultVisible;
@@ -531,34 +546,70 @@
         rightGroup.insertBefore(capsuleHost, rightGroup.firstElementChild);
       }
     } else {
-      setDockStyle(capsuleHost, 'position:fixed;top:4px;right:108px;z-index:2147482000;display:inline-flex;align-items:center;-webkit-app-region:no-drag;');
+      let top = 4;
+      for (const peer of document.querySelectorAll('[id$="-capsule"], [data-testid="window-controls"]')) {
+        if (peer === capsuleHost) continue;
+        const rect = peer.getBoundingClientRect?.();
+        if (rect?.width > 0 && rect.top >= 0 && rect.top < 32 && rect.right > window.innerWidth / 2) {
+          top = Math.max(top, Math.ceil(rect.bottom) + 4);
+        }
+      }
+      setDockStyle(capsuleHost, `position:fixed;top:${top}px;inset-inline-end:max(8px,env(safe-area-inset-right));z-index:2147482000;display:inline-flex;align-items:center;-webkit-app-region:no-drag;`);
       if (capsuleHost.parentElement !== document.body) document.body.appendChild(capsuleHost);
     }
     removeEmptyTopbarSlot();
   }
 
+  function fitCapsule() {
+    const parent = capsuleHost.parentElement;
+    if (!parent) return;
+    const dock = parent.id === TOPBAR_SLOT_ID ? parent.parentElement : parent;
+    // Take the row's budget before subtracting peer plugins, never the pill's
+    // rendered width. Hiding a label must not immediately change the breakpoint.
+    const row = dock.parentElement && dock.parentElement !== document.body ? dock.parentElement : dock;
+    let space = row.clientWidth || window.innerWidth || Infinity;
+    if (parent === document.body) space /= 2;
+    else {
+      for (let node = capsuleHost; node && node !== row; node = node.parentElement) {
+        const container = node.parentElement;
+        if (!container) break;
+        const style = window.getComputedStyle?.(container);
+        space -= (parseFloat(style?.paddingLeft) || 0) + (parseFloat(style?.paddingRight) || 0);
+        for (const peer of container.children) {
+          if (peer === node) continue;
+          const width = peer.getBoundingClientRect?.().width || 0;
+          if (width) space -= width + (parseFloat(style?.columnGap) || 0);
+        }
+      }
+    }
+    const fit = space < 210 ? 'minimal' : space < 285 ? 'small' : space < 355 ? 'compact' : 'full';
+    if (capsuleRoot.getAttribute?.('data-fit') !== fit) capsuleRoot.setAttribute?.('data-fit', fit);
+  }
+
   async function hideCapsule() {
     const cid = getCurrentConversationId();
     if (!isCurrentCapsuleVisible(cid)) return;
-    if (!cid) {
-      unassignedCapsuleVisible = false;
-      unmountCapsule();
-      syncLiveTick();
-      return;
-    }
     const previousState = state;
     const previous = getConvSummary(cid);
     pendingCapsule.set(cid, false);
     failedCapsuleHide.delete(cid);
     const hidden = { capsuleVisible: false, effectiveCapsuleVisible: false };
-    setConvSummary(cid, { ...previous, conversationId: cid, ...hidden });
+    if (cid) setConvSummary(cid, { ...previous, conversationId: cid, ...hidden });
     unmountCapsule();
     syncLiveTick();
     try {
-      const res = await apiCall('/api/settings', {
-        method: 'POST', body: { conversationId: cid, conversationState: { capsuleVisible: false } },
+      const res = await apiCall('/api/capsule/visibility', {
+        method: 'POST', body: cid ? { conversationId: cid, capsuleVisible: false } : { windowId: cfg.windowId, capsuleVisible: false },
       });
       if (disposed) return;
+      if (!cid) {
+        if (res.windowVisibilityRevision >= (state.windowVisibilityRevision || 0)) {
+          state.windowCapsuleVisible = res.windowCapsuleVisible;
+          state.windowVisibilityRevision = res.windowVisibilityRevision;
+        }
+        notifySidecarAccessChanged();
+        return;
+      }
       const summary = res?.conversationStates?.[cid];
       if (summary) acknowledgeConversation(cid, summary, acknowledgedCapsule);
       else setConvSummary(cid, { ...getConvSummary(cid), conversationId: cid, ...hidden });
@@ -566,7 +617,7 @@
       if (disposed) return;
       const current = getConvSummary(cid);
       // A replaced snapshot already contains the server's visibility for this conversation.
-      if (state === previousState && current?.updatedAt === previous?.updatedAt) {
+      if (cid && state === previousState && current?.updatedAt === previous?.updatedAt) {
         setConvSummary(cid, {
           ...current,
           capsuleVisible: previous?.capsuleVisible ?? null,
@@ -591,7 +642,8 @@
     failedDraftAccess.delete(draftKey);
     const write = apiCall('/api/access', {
       method: 'POST',
-      body: { pendingNewConversation: true, enabled, draftKey },
+      body: { pendingNewConversation: true, enabled, windowId: draftKey,
+        project: new URLSearchParams(window.location.search).get('project') || undefined },
     }).then((res) => {
       if (!disposed) applyPendingNewAccess(res);
     }).catch((err) => {
@@ -620,13 +672,13 @@
     displayAccess(cid, nextEnabled);
     renderCapsule();
     try {
-      const draftWrite = pendingNewAccessOptimistic.get(draftKey) || pendingNewAccessOptimistic.get('default');
+      const draftWrite = pendingNewAccessOptimistic.get(draftKey);
       if (draftKey && draftWrite) await draftWrite.write;
       if (disposed) return;
       const res = await apiCall('/api/access', {
         method: 'POST',
         body: draftKey
-          ? { conversationId: cid, claimPendingNew: true, draftKey }
+          ? { conversationId: cid, claimPendingNew: true, windowId: draftKey }
           : { conversationId: cid, enabled: nextEnabled },
       });
       if (disposed) return;
@@ -705,7 +757,7 @@
     const theme = (prefTheme === 'dark' || prefTheme === 'light') ? prefTheme : hostTheme;
     const themeCls = `theme-${theme} ${theme === hostTheme ? 'host-palette' : 'local-palette'}`;
     const isOn = isConversationEnabled(cid);
-    const active = cid ? (state.activeJobs || []).find((j) => j.conversationId === cid) || null : null;
+    const active = currentWindowJob(cid);
     const latestHist = cid ? (state.history || []).find((h) => h.conversationId === cid) : null;
     const conv = getConvSummary(cid);
     const eff = cid && state.codexAccess?.conversationId === cid ? state.effectiveDefaults : null;
@@ -728,7 +780,7 @@
     const qSec = state.quota?.secondary;
     const qPriRemaining = qPri?.remainingPercent;
     const qSecRemaining = qSec?.remainingPercent;
-    const showSecondary = qSecRemaining != null && (qPriRemaining == null || qSecRemaining <= 20
+    const showSecondary = qSecRemaining != null && (qPriRemaining == null || (qSecRemaining <= 20 && qSecRemaining <= qPriRemaining)
       || (qSecRemaining <= 35 && qSecRemaining < qPriRemaining));
     const qBadgeWin = showSecondary ? qSec : (qPriRemaining != null ? qPri : null);
     const quotaBlocked = state.quota?.ordinaryUsageAllowed === false;
@@ -752,7 +804,7 @@
     const speedText = Number.isFinite(tps) && tps > 0 ? `${tps.toFixed(1)} tok/s` : '';
     const speedKind = streamTps ? (active.speed.estimated ? '流式估算' : '实时') : '上轮实测';
     const runningTool = ['running_command', 'running_tool', 'editing_files'].includes(active?.phase);
-    const activity = runningTool ? phase : (speedText || phase);
+    const activity = runningTool ? phase : (speedText || phase || (active ? '运行中' : ''));
     const lastStep = (active || latestHist)?.lastStep;
     const recentError = recentFailure && (latestHist.errorPreview || latestHist.error);
     const title = [
@@ -850,29 +902,26 @@
       const draftEnabled = getDraftAccessOverride(lastObservedDraftKey);
       if (typeof draftEnabled === 'boolean') void writeConversationAccess(cid, draftEnabled, lastObservedDraftKey);
     }
+    if (previousCid !== undefined && previousCid !== cid && cfg.token) {
+      const query = cid ? '?conversationId=' + encodeURIComponent(cid) : '';
+      void apiCall('/api/state' + query).then((next) => {
+        if (!disposed && getCurrentConversationId() === cid && next?.codexAccess?.conversationId === cid) {
+          window[GLOBAL_KEY]?.updateState(next);
+        }
+      }).catch(() => {}); // The periodic CDP snapshot also follows navigation.
+    }
     ensureMounted();
+    fitCapsule();
     renderCapsule();
     syncLiveTick();
   }
 
   handleRouteChange();
+  window.addEventListener('resize', fitCapsule);
   window.addEventListener('popstate', handleRouteChange);
   window.addEventListener('hashchange', handleRouteChange);
   window.navigation?.addEventListener('currententrychange', handleRouteChange);
-  let routeFrame = null;
-  if (!window.navigation && window.requestAnimationFrame) {
-    // Older hosts do not emit a navigation event for history.pushState/replaceState.
-    let route = window.location.pathname + window.location.search;
-    const checkRoute = () => {
-      const nextRoute = window.location.pathname + window.location.search;
-      if (route !== nextRoute) {
-        route = nextRoute;
-        handleRouteChange();
-      }
-      routeFrame = window.requestAnimationFrame(checkRoute);
-    };
-    routeFrame = window.requestAnimationFrame(checkRoute);
-  }
+  // pushState and replaceState on older hosts are also observed by the existing docking timer.
   dockTimer = setInterval(() => {
     const now = Date.now();
     for (const failures of [failedAccess, failedDraftAccess, failedCapsuleHide]) {
@@ -896,6 +945,10 @@
       const pendingNewAccessRevision = next.pendingNewAccessRevision;
       next.pendingNewAccess = state.pendingNewAccess;
       next.pendingNewAccessRevision = state.pendingNewAccessRevision;
+      if ((next.windowVisibilityRevision ?? 0) < state.windowVisibilityRevision) {
+        next.windowCapsuleVisible = state.windowCapsuleVisible;
+        next.windowVisibilityRevision = state.windowVisibilityRevision;
+      }
       state = next;
       applyPendingNewAccess({ pendingNewAccess, pendingNewAccessRevision });
       stateReceivedAt = Date.now();
@@ -917,10 +970,10 @@
       disposed = true;
       clearInterval(dockTimer);
       syncLiveTick();
+      window.removeEventListener('resize', fitCapsule);
       window.removeEventListener('popstate', handleRouteChange);
       window.removeEventListener('hashchange', handleRouteChange);
       window.navigation?.removeEventListener('currententrychange', handleRouteChange);
-      if (routeFrame !== null) window.cancelAnimationFrame(routeFrame);
       unmountCapsule();
       try { document.getElementById(PORTAL_ID)?.remove(); } catch {}
       delete window[GLOBAL_KEY];

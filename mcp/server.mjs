@@ -11,6 +11,11 @@ const SERVER_INFO = {
   version: '1.4.0',
 };
 
+const encodingParam = { type: 'string', enum: ['utf-8', 'utf-16le', 'utf-16be'],
+  description: 'Optional encoding for ambiguous text without a BOM.' };
+const windowIdParam = { type: 'string', description: 'Current Antigravity window ID, when supplied by the host.' };
+const projectParam = { type: 'string', description: 'Current Antigravity project identifier, when available.' };
+
 const TOOLS = [
   {
     name: 'codex_models',
@@ -23,6 +28,9 @@ const TOOLS = [
           type: 'boolean',
           description: 'Set true to query live model/list and quota from codex app-server.',
         },
+        windowId: windowIdParam,
+        project: projectParam,
+        cwd: { type: 'string', description: 'Current workspace path for matching a pending new conversation.' },
         conversationId: {
           type: 'string',
           description: 'Optional current Antigravity Conversation ID to check its exact Codex switch state.',
@@ -57,6 +65,8 @@ const TOOLS = [
           default: 'code',
           description: 'code (uses selected sandbox), ask (read-only analysis), or review (read-only code review).',
         },
+        windowId: windowIdParam,
+        project: projectParam,
         files: {
           type: 'array',
           description: 'Optional files or line ranges to inspect/attach safely without overflowing prompt buffers.',
@@ -67,6 +77,7 @@ const TOOLS = [
               startLine: { type: 'integer', minimum: 1 },
               endLine: { type: 'integer', minimum: 1 },
               focus: { type: 'string' },
+              encoding: encodingParam,
             },
             required: ['path'],
           },
@@ -74,10 +85,10 @@ const TOOLS = [
         readableRoots: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Additional directories outside cwd that Codex should be allowed to access in workspace-write mode.',
+          description: 'Additional read-only reference directories outside cwd.',
         },
         threadId: { type: 'string', description: 'Existing Codex threadId to continue a conversation.' },
-        sessionKey: { type: 'string', description: 'Logical session key mapped to a persistent Codex thread.' },
+        sessionKey: { type: 'string', description: 'Persistent thread alias scoped to the Antigravity conversation and normalized task cwd.' },
         model: {
           type: 'string',
           description: 'Optional concrete model ID. When effectiveDefaults.agentAutoModel from codex_models is true, pass a listed model suited to the task without forceModel. Omit this parameter to use the configured fallback.',
@@ -148,6 +159,7 @@ const TOOLS = [
         },
         threadId: { type: 'string' },
         sessionKey: { type: 'string' },
+        conversationId: { type: 'string' },
         cwd: { type: 'string' },
       },
       required: ['action'],
@@ -157,11 +169,12 @@ const TOOLS = [
   {
     name: 'codex_read_slice',
     description:
-      'Safely read any local text file by line range (UTF-8 / UTF-16LE / BOM aware) without truncation or Windows shell limits.',
+      'Safely read any local text file by line range (UTF-8 / UTF-16LE / UTF-16BE, BOM aware) with bounded output and numbered lines.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', minLength: 1 },
+        encoding: encodingParam,
         startLine: { type: 'integer', minimum: 1, default: 1 },
         endLine: { type: 'integer', minimum: 1 },
       },
@@ -215,7 +228,9 @@ async function handleToolCall(name, args = {}) {
     case 'codex_models': {
       const qs = new URLSearchParams();
       if (args?.forceRefresh) qs.set('force', '1');
-      if (args?.conversationId) qs.set('conversationId', String(args.conversationId));
+      for (const key of ['conversationId', 'windowId', 'project', 'cwd']) {
+        if (args[key]) qs.set(key, args[key]);
+      }
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return hubClient.callApi(`/api/models${suffix}`, { method: 'GET', timeoutMs: 25_000 });
     }
@@ -229,11 +244,11 @@ async function handleToolCall(name, args = {}) {
       return hubClient.callApi('/api/thread', { method: 'POST', body: args, timeoutMs: 30_000 });
     }
     case 'codex_read_slice': {
-      return readFileSlice(args.path, { startLine: args.startLine, endLine: args.endLine });
+      return readFileSlice(args.path, { startLine: args.startLine, endLine: args.endLine, encoding: args.encoding });
     }
     case 'codex_ui': {
       const lease = await hubClient.ensureHub();
-      const qs = new URLSearchParams({ limit: '10' });
+      const qs = new URLSearchParams({ view: 'settings' });
       if (args?.conversationId) qs.set('conversationId', String(args.conversationId));
       const state = await hubClient.callApi(`/api/state?${qs.toString()}`, { method: 'GET', timeoutMs: 15_000 });
       return {

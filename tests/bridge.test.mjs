@@ -1,17 +1,29 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs, { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
+import { createServer as createTcpServer } from 'node:net';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
+import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, normalize } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { CdpCapsuleInjector } from '../lib/cdp-injector.mjs';
+import { CdpCapsuleInjector, CdpSession, isAntigravityMainTarget } from '../lib/cdp-injector.mjs';
+import { LoopbackWebSocket } from '../lib/loopback-websocket.mjs';
+import { CodexAppClient } from '../lib/codex-client.mjs';
+import { HubClient } from '../mcp/hub-client.mjs';
 import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file-tools.mjs';
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
 import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
+import { commandStep, formatStepLabel, largeFileInstructions } from '../lib/step-format.mjs';
 import { BridgeStore } from '../lib/store.mjs';
 
 function withTempDir(fn) {
@@ -32,6 +44,24 @@ const configB = { enabled: false, model: 'gpt-6.2-sol', reasoningEffort: 'low', 
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const readRows = (file) => readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function mockJobRpc(t, hub, handler) {
+  t.mock.method(hub, 'warmMetadata', async () => {});
+  t.mock.method(hub.client, 'ensureStarted', async () => {});
+  return t.mock.method(hub.client, 'request', handler);
+}
+
+function completeTestTurn(hub, threadId, turnId) {
+  const turn = { id: turnId, status: 'completed' };
+  hub.client.emit('notification', { method: 'turn/completed', params: { threadId, turn } });
+  return { turn };
+}
+
 function withInstallerFixture(fn) {
   return withTempDir((dir) => {
     const source = join(dir, 'source & workspace');
@@ -46,7 +76,7 @@ function withInstallerFixture(fn) {
     function run(action, expectedStatus = 0, env = {}) {
       const result = spawnSync(process.execPath, [join(source, 'scripts', 'install.mjs'), action], {
         cwd: dir,
-        env: { ...process.env, CODEX_BIN: process.execPath, ...env, ANTIGRAVITY_GEMINI_DIR: geminiDir },
+        env: { ...process.env, CODEX_BIN: process.execPath, AGY_CODEX_DATA_DIR: join(dir, 'doctor-data'), ...env, ANTIGRAVITY_GEMINI_DIR: geminiDir },
         encoding: 'utf8',
         windowsHide: true,
       });
@@ -55,7 +85,7 @@ function withInstallerFixture(fn) {
       assert.equal(result.status, expectedStatus, output);
       return output;
     }
-    return fn({ source, target, run });
+    return fn({ source, target, run, geminiDir });
   });
 }
 
@@ -79,11 +109,11 @@ test('install mirrors the plugin, preserves private rules and Git metadata, and 
     writeFixtureFile(target, 'rules/installed.local.md', 'installed rule');
     writeFixtureFile(target, 'obsolete/dead.mjs', 'invalid stale script!');
 
-    assert.ok(run('install').includes(`[doctor] Plugin directory: ${target}`));
+    assert.ok(run('install').includes(`[install] Installed AGY-Codex-Bridge -> ${target}`));
     for (const rel of [...excluded, '.git', 'obsolete']) assert.equal(existsSync(join(target, rel)), false, rel);
     assert.deepEqual(readFileSync(join(target, '.gitignore')), readFileSync(join(source, '.gitignore')));
     assert.equal(readFileSync(join(target, 'node_modules-notes.mjs'), 'utf8'), 'export default 1;');
-    assert.equal(readFileSync(join(target, 'rules/shared.local.md'), 'utf8'), 'source rule');
+    assert.equal(readFileSync(join(target, 'rules/shared.local.md'), 'utf8'), 'old rule');
     assert.equal(readFileSync(join(target, 'rules/installed.local.md'), 'utf8'), 'installed rule');
 
     writeFixtureFile(target, '.git/config', 'installed git metadata');
@@ -97,8 +127,8 @@ test('install mirrors the plugin, preserves private rules and Git metadata, and 
     assert.equal(readFileSync(join(target, '.git/config'), 'utf8'), 'installed git metadata');
     assert.equal(readFileSync(join(target, 'retired/.git/config'), 'utf8'), 'nested git metadata');
     assert.equal(existsSync(join(target, 'retired/old.mjs')), false);
-    assert.equal(readFileSync(join(target, 'rules/shared.local.md'), 'utf8'), 'source rule');
-    assert.equal(readFileSync(join(target, 'rules/renamed.local.md'), 'utf8'), 'source rule');
+    assert.equal(readFileSync(join(target, 'rules/shared.local.md'), 'utf8'), 'old rule');
+    assert.equal(existsSync(join(target, 'rules/renamed.local.md')), false, 'source-only private rules stay local');
     assert.equal(readFileSync(join(target, 'rules/installed.local.md'), 'utf8'), 'installed rule');
     assert.doesNotMatch(run('doctor'), /installed plugin copy differs/);
 
@@ -116,6 +146,10 @@ test('doctor checks source before the installed copy, reports drift, and fails f
     const installedLine = `[doctor] Plugin directory: ${target}`;
     const sourceOnly = run('doctor');
     assert.ok(sourceOnly.includes(sourceLine));
+    assert.match(sourceOnly, /Codex CLI 可执行 · 是/);
+    assert.match(sourceOnly, /Hub 可达 · 否/);
+    assert.match(sourceOnly, /胶囊可注入（WebSocket\/CDP） · 未验证/);
+    assert.doesNotMatch(sourceOnly, /All checks passed/);
     assert.ok(!sourceOnly.includes(installedLine));
     const noCodex = run('doctor', 1, { CODEX_BIN: '', PATH: '', Path: '', APPDATA: source });
     assert.match(noCodex, /Codex CLI could not be resolved/);
@@ -126,12 +160,21 @@ test('doctor checks source before the installed copy, reports drift, and fails f
     assert.ok(drift.includes(sourceLine) && drift.indexOf(sourceLine) < drift.indexOf(installedLine));
     assert.ok(drift.includes('[doctor] Note: installed plugin copy differs from source; run "node scripts/install.mjs install" to sync.'));
 
+    const runtimeModules = ['lib/loopback-websocket.mjs', 'lib/git-changes.mjs', 'sidecars/panel/web/unified-diff.mjs',
+      'lib/execution-policy.mjs', 'lib/session-scope.mjs', 'lib/step-format.mjs', 'sidecars/panel/web/render-helpers.mjs'];
+    for (const rel of runtimeModules) {
+      assert.deepEqual(readFileSync(join(target, rel)), readFileSync(join(source, rel)));
+      rmSync(join(target, rel));
+    }
     rmSync(join(target, 'assets/logo.svg'));
+    rmSync(join(target, 'lib/capsule-api.mjs'));
     writeFixtureFile(target, 'mcp_config.json', '{');
     writeFixtureFile(target, 'nested/bad-installed.mjs', 'export const = 1;');
     const badInstall = run('doctor', 1);
+    for (const rel of runtimeModules) assert.ok(badInstall.includes('MISSING: ' + rel), rel);
     assert.doesNotMatch(badInstall, /All checks passed/);
     assert.match(badInstall, /MISSING: assets\/logo\.svg/);
+    assert.match(badInstall, /MISSING: lib\/capsule-api\.mjs/);
     assert.match(badInstall, /mcp_config\.json:/);
     assert.match(badInstall, /Syntax check failed: .*bad-installed\.mjs/);
 
@@ -628,13 +671,191 @@ test('job execution, last thread, terminal history and clear all use the owning 
       assert.equal(store.listHistory({ conversationId: 'convB' })[0].jobId, results[1].jobId);
       store.finishJob('active-a', { status: 'cancelled' });
       assert.equal(store.listConversationHistory('convA')[0].status, 'cancelled');
-      assert.deepEqual(await api.dispatchApi('POST', '/api/history/clear', {}, {}), { ok: true, clearedCount: 2 });
+      await assert.rejects(api.dispatchApi('POST', '/api/history/clear', {}, {}), { statusCode: 400 });
+      assert.equal(store.listHistory().length, 2);
+      assert.deepEqual(await api.dispatchApi('POST', '/api/history/clear', {}, { scope: 'all' }), { ok: true, clearedCount: 2 });
       assert.deepEqual(store.listHistory(), []);
       assert.equal(store.getJob(results[1].jobId), null);
       assert.equal(store.getConversationState('convB').lastThreadId, results[1].threadId);
     } finally {
       await hub.shutdown();
     }
+  });
+});
+
+test('ask and review are read-only on the wire and forceModel preserves the writable directory boundary', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const conversationId = 'sandbox-chat';
+    const cwd = join(dir, 'task');
+    const reference = join(dir, 'reference');
+    mkdirSync(cwd);
+    mkdirSync(reference);
+    const rpc = mockJobRpc(t, hub, async (method, params) => {
+      if (method === 'turn/start') return completeTestTurn(hub, params.threadId, 'turn');
+      return { thread: { id: params.threadId || 'thread' } };
+    });
+    try {
+      for (const mode of ['ask', 'review', 'code']) {
+        const sandbox = mode === 'code' ? 'workspace-write' : 'danger-full-access';
+        await hub.updateConversationState(conversationId, { ...configA, sandbox });
+        for (const threadId of [null, 'thread']) {
+          rpc.mock.resetCalls();
+          const result = await hub.startAndWaitJob({ conversationId, cwd, threadId, mode, prompt: 'inspect', forceModel: true,
+            model: 'fixture-model', reasoningEffort: 'high', sandbox: 'danger-full-access', readableRoots: [reference] });
+          assert.equal(result.status, 'completed');
+          const [[method, thread], [start, turn]] = rpc.mock.calls.map((call) => call.arguments);
+          assert.equal(method, threadId ? 'thread/resume' : 'thread/start');
+          assert.equal(thread.sandbox, mode === 'code' ? sandbox : 'read-only');
+          assert.equal(thread.model, 'fixture-model');
+          assert.equal(thread.config.model_reasoning_effort, 'high');
+          assert.equal(thread.approvalPolicy, 'never');
+          assert.equal(start, 'turn/start');
+          assert.equal(turn.approvalPolicy, 'never');
+          assert.equal(turn.model, 'fixture-model');
+          assert.equal(turn.effort, 'high');
+          assert.deepEqual(turn.sandboxPolicy, mode === 'code'
+            ? { type: 'workspaceWrite', writableRoots: [cwd], excludeTmpdirEnvVar: true, excludeSlashTmp: true, networkAccess: false }
+            : { type: 'readOnly', networkAccess: false });
+        }
+      }
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('relative attachments in a Codex turn resolve against the task cwd, including Windows separators and ampersands', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const cwd = join(dir, 'task & workspace');
+    const folder = 'docs & notes';
+    const file = join(cwd, folder, 'input.txt');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'line from task workspace');
+    const missing = folder + '/missing.txt';
+    const rpc = mockJobRpc(t, hub, async (method, params) => method === 'turn/start'
+      ? completeTestTurn(hub, params.threadId, 'turn') : { thread: { id: 'thread' } });
+    try {
+      await hub.updateConversationState('chat', configA);
+      assert.notEqual(process.cwd(), cwd);
+      const result = await hub.startAndWaitJob({ cwd, conversationId: 'chat', prompt: 'Read attachments',
+        files: [{ path: folder + '\\input.txt', startLine: 1 }, missing] });
+      assert.equal(result.status, 'completed');
+      const prompt = rpc.mock.calls.at(-1).arguments[1].input[0].text;
+      assert.match(prompt, /1: line from task workspace/);
+      assert.ok(prompt.split('\n').some((s) => s.includes(missing) && s.includes('base directory') && s.includes(cwd)));
+      assert.deepEqual(hub.store.getJob(result.jobId).files.map((f) => f.path), [file]);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('job admission owns both identifiers before metadata, and reordered turn replies and late events stay with their owner', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    await hub.updateConversationState('chat', configA);
+    const metadata = deferred();
+    const ready = deferred();
+    const starts = new Map();
+    const turnReplies = new Map();
+    const rpc = mockJobRpc(t, hub, async (method, params) => {
+      if (method === 'thread/start') return { thread: { id: 'new-thread' } };
+      if (method === 'thread/resume') {
+        const gate = deferred();
+        starts.set(params.threadId, gate);
+        return gate.promise;
+      }
+      assert.equal(method, 'turn/start');
+      const gate = deferred();
+      turnReplies.set(params.threadId, gate);
+      if (turnReplies.size === 2) ready.resolve();
+      return gate.promise;
+    });
+    const warm = t.mock.method(hub, 'warmMetadata', () => metadata.promise);
+    const run = (extra) => hub.startAndWaitJob({ cwd: dir, prompt: 'inspect', conversationId: 'chat', ...extra });
+    const send = (threadId, turnId, method, other) => hub.client.emit('notification', {
+      method, params: { threadId, turnId, ...other },
+    });
+    try {
+      const first = run({ threadId: 'known' });
+      const second = run({ sessionKey: 'new-alias' });
+      await assert.rejects(run({ threadId: 'known' }), { statusCode: 409 });
+      await assert.rejects(run({ sessionKey: 'new-alias' }), { statusCode: 409 });
+      assert.equal(warm.mock.callCount(), 2);
+      assert.equal(rpc.mock.callCount(), 0);
+      metadata.resolve();
+      await new Promise((r) => setImmediate(r));
+      await assert.rejects(run({ threadId: 'known' }), { statusCode: 409 });
+      await assert.rejects(run({ threadId: 'new-thread' }), { statusCode: 409 });
+      starts.get('known').resolve({ thread: { id: 'known' } });
+      await ready.promise;
+      // A different admission receiving a duplicate thread ID must leave the owner's lock in place.
+      const collision = await run({ sessionKey: 'collision' });
+      assert.equal(collision.status, 'failed');
+      await assert.rejects(run({ threadId: 'new-thread' }), { statusCode: 409 });
+      completeTestTurn(hub, 'known', 'old-turn');
+      for (const [tid, turn, text] of [['known', 'old-turn', 'stale'], ['known', 'A', 'first'], ['new-thread', 'B', 'second'],
+        [null, 'A', 'no-owner'], ['known', null, 'no-turn']]) {
+        send(tid, turn, 'item/agentMessage/delta', { delta: text });
+      }
+      completeTestTurn(hub, 'new-thread', 'B');
+      turnReplies.get('new-thread').resolve({ turn: { id: 'B' } });
+      assert.equal((await second).response, 'second');
+      turnReplies.get('known').resolve({ turn: { id: 'A' } });
+      await new Promise((r) => setImmediate(r));
+      send('known', 'B', 'item/agentMessage/delta', { delta: 'late' });
+      completeTestTurn(hub, 'known', 'B');
+      await assert.rejects(run({ threadId: 'known' }), { statusCode: 409 });
+      completeTestTurn(hub, 'known', 'A');
+      assert.equal((await first).response, 'first');
+      assert.equal(hub._threadOwners.size, 0);
+      assert.equal(hub._sessionOwners.size, 0);
+      warm.mock.mockImplementationOnce(async () => { throw new Error('metadata failure'); });
+      await assert.rejects(run({ threadId: 'known', sessionKey: 'retry' }), /metadata failure/);
+      assert.equal(hub._threadOwners.size + hub._sessionOwners.size, 0);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('a thread-only resume retains a legacy or new session alias across restart and isolates both conversation and cwd', async (t) => {
+  await withTempDir(async (dir) => {
+    const other = join(dir, 'other');
+    mkdirSync(other);
+    let seq = 0;
+    const boot = () => {
+      const hub = new CodexBridgeHub({ dataDir: dir });
+      mockJobRpc(t, hub, async (method, p) => {
+        if (method === 'turn/start') return completeTestTurn(hub, p.threadId, 'turn-' + seq);
+        if (method === 'thread/read') return { id: p.threadId };
+        return { thread: { id: method === 'thread/start' ? 'thread-' + ++seq : p.threadId } };
+      });
+      return hub;
+    };
+    let hub = boot();
+    const run = (args) => hub.startAndWaitJob({ cwd: dir, prompt: 'inspect', conversationId: 'chat', ...args });
+    const sessionKey = 'shared-name';
+    try {
+      for (const cid of ['chat', 'other-chat']) await hub.updateConversationState(cid, configA);
+      const first = (await run({ sessionKey })).threadId;
+      const second = (await run({ sessionKey, conversationId: 'other-chat' })).threadId;
+      const third = (await run({ sessionKey, cwd: other })).threadId;
+      assert.equal(new Set([first, second, third]).size, 3);
+      const direct = await hub.startAndWaitJob({ threadId: first, cwd: dir, prompt: 'Resume using only the thread ID' });
+      assert.equal(direct.threadId, first);
+      assert.equal(direct.status, 'completed');
+      assert.equal(hub.store.getThreads()[first].conversationId, 'chat');
+      assert.equal(hub.store.getThreads()[first].sessionKey, sessionKey);
+      await assert.rejects(run({ threadId: second, sessionKey }), /different thread/);
+      await hub.shutdown();
+      const threads = readJson(hub.store.paths.threadsFile);
+      threads.legacy = { threadId: 'legacy', cwd: dir, conversationId: 'chat', sessionKey: 'old-format' };
+      writeFileSync(hub.store.paths.threadsFile, JSON.stringify(threads));
+      hub = boot();
+      for (const [cid, cwd, tid] of [['chat', dir, first], ['other-chat', dir, second], ['chat', other, third]]) {
+        assert.equal((await run({ sessionKey, conversationId: cid, cwd })).threadId, tid);
+        assert.deepEqual(await hub.manageThread({ action: 'read', sessionKey, conversationId: cid, cwd }), { id: tid });
+      }
+      assert.equal((await run({ sessionKey: 'old-format' })).threadId, 'legacy');
+      assert.equal(seq, 3);
+    } finally { await hub.shutdown(); }
   });
 });
 
@@ -698,12 +919,23 @@ test('Steer records an acknowledged injection and rejects late requests through 
         assert.equal(request.expectedTurnId, turn.id);
         assert.deepEqual(request.input, [{ type: 'text', text: 'Retry the fixture check' }]);
         assert.deepEqual(steerSteps(), []);
-        setImmediate(() => { void finish(1000); });
       });
+      const wait = t.mock.method(hub, '_waitForJobOrTimeout', async () => { throw new Error('Sidecar waited after RPC acknowledgement'); });
       const delivered = await post('steer', { steer: '  Retry the fixture check  ' });
+      assert.equal(wait.mock.callCount(), 0);
+      wait.mock.restore();
       assert.equal(delivered.status, 200);
       assert.equal((await delivered.json()).steerDelivered, true);
       assert.deepEqual(steerSteps().map((step) => step.detail), ['Retry the fixture check']);
+      assert.equal(hub.store.getJob(jobId).status, 'running');
+      const steered = deferred();
+      rpc.mock.mockImplementation(async () => { steered.resolve(); });
+      const waiting = hub.waitJob(jobId, { steer: 'MCP wait', waitSec: 30 });
+      await steered.promise;
+      await finish(1000);
+      const mcp = await waiting;
+      assert.equal(mcp.status, 'completed');
+      assert.equal(mcp.steerDelivered, true);
 
       const late = await post('steer', { steer: 'Too late' });
       assert.equal(late.status, 409);
@@ -712,10 +944,35 @@ test('Steer records an acknowledged injection and rejects late requests through 
       assert.equal(terminal.status, 'completed');
       assert.equal(terminal.steerDelivered, false);
       assert.equal(terminal.steerRejectedReason, 'job_already_finished');
-      assert.equal(rpc.mock.callCount(), 2);
+      assert.equal(rpc.mock.callCount(), 3);
     } finally {
       await api.stop();
     }
+  });
+});
+
+test('reverse command and file approvals write protocol rejections and coalesce reasons on the owning timeline', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, turn, finish }) => {
+    const replies = t.mock.method(hub.client, '_writeRaw', () => {});
+    const threadId = hub.store.getJob(jobId).threadId;
+    const methods = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'execCommandApproval', 'applyPatchApproval'];
+    for (const [i, method] of methods.entries()) {
+      const params = i < 2 ? { threadId, turnId: turn.id } : { conversationId: threadId, callId: 'call' };
+      for (let n = 0; n < 2; n++) {
+        const id = 10 * i + n;
+        hub.client._handleMessage({ id, method, params: { ...params, command: ['private fixture text'] } });
+        assert.deepEqual(replies.mock.calls.at(-1).arguments, [{ jsonrpc: '2.0', id, result: { decision: i < 2 ? 'decline' : 'abort' } }]);
+      }
+    }
+    hub.client._handleMessage({ id: 50, method: methods[0], params: { threadId, turnId: 'previous-turn' } });
+    hub.client._handleMessage({ id: 51, method: methods[0], params: { threadId: 'other-thread', turnId: turn.id } });
+    assert.equal(replies.mock.callCount(), 10);
+    await finish(1000);
+    const rejected = hub.store.getJob(jobId).steps.filter((s) => s.kind === 'approval');
+    assert.equal(rejected.length, 2);
+    assert.match(rejected[0].label, /已拒绝执行命令/);
+    assert.match(rejected[1].label, /已拒绝变更文件/);
+    assert.doesNotMatch(JSON.stringify(rejected), /private fixture/);
   });
 });
 
@@ -762,19 +1019,19 @@ test('Thread close preserves metadata on RPC failure and removes every alias on 
     t.mock.method(hub, 'warmMetadata', async () => {});
     const api = new HttpBridgeServer({ hub });
     const close = (threadId) => api.dispatchApi('POST', '/api/thread', {}, { action: 'close', threadId });
-    hub.store.saveThreadMeta('thread-a', { sessionKey: 'primary-a', conversationId: 'conv-a' });
-    hub.store.saveThreadMeta('thread-b', { sessionKey: 'primary-b', conversationId: 'conv-b' });
-    hub._sessionMap.set('primary-a', 'thread-a');
-    hub._sessionMap.set('alias-a', 'thread-a');
-    hub._sessionMap.set('primary-b', 'thread-b');
+    hub.store.saveThreadMeta('thread-a', { sessionKey: 'primary-a', conversationId: 'conv-a', cwd: dir });
+    hub.store.saveThreadMeta('thread-a', { sessionKey: 'alias-a', conversationId: 'conv-a', cwd: dir });
+    hub.store.saveThreadMeta('thread-b', { sessionKey: 'primary-b', conversationId: 'conv-b', cwd: dir });
+    hub._sessionMap = hub.store.getSessionMap();
+    const aliases = [...hub._sessionMap];
+    assert.equal(aliases.length, 3);
     const archive = t.mock.method(hub.client, 'archiveThread', async () => {
       throw new Error('Codex RPC [thread/archive] error: method not found');
     });
     try {
       await assert.rejects(close('thread-a'), /method not found/);
       assert.ok(hub.store.getThreads()['thread-a']);
-      assert.equal(hub._sessionMap.get('primary-a'), 'thread-a');
-      assert.equal(hub._sessionMap.get('alias-a'), 'thread-a');
+      assert.deepEqual([...hub._sessionMap], aliases);
 
       const panel = mountSidecarFixture(hub, 'conv-a');
       await panel.flush();
@@ -791,7 +1048,7 @@ test('Thread close preserves metadata on RPC failure and removes every alias on 
       archive.mock.mockImplementation(async () => ({}));
       assert.deepEqual(await close('thread-a'), { closed: true, threadId: 'thread-a' });
       assert.equal(hub.store.getThreads()['thread-a'], undefined);
-      assert.deepEqual([...hub._sessionMap], [['primary-b', 'thread-b']]);
+      assert.deepEqual([...hub._sessionMap], aliases.filter(([, tid]) => tid === 'thread-b'));
 
       archive.mock.mockImplementation(async () => { throw new Error('Thread thread-b is already archived'); });
       assert.deepEqual(await close('thread-b'), { closed: true, threadId: 'thread-b' });
@@ -849,7 +1106,6 @@ test('Git job summary ignores existing dirty files and scopes the stat to actual
 });
 
 test('Codex generation speed streams, excludes overlapping tools and persists exact samples', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   await withSpeedJob(t, async ({ dir, cwd, hub, conversationId, jobId, turn, notify, finish }) => {
     const { store } = hub;
     const job = () => hub.getJobDetail(jobId);
@@ -914,7 +1170,8 @@ test('Codex generation speed streams, excludes overlapping tools and persists ex
     assert.equal(job().speed.streamTps, 12.1);
     assert.equal(job().speed.estimated, true);
     const lastActivity = job().lastActivityMono;
-    t.mock.timers.tick(3000);
+    // Exercise the real idle expiry, including on Node 20.10's older mock-timer API.
+    await delay(3050);
     assert.deepEqual(job().speed, firstSpeed);
     assert.equal(job().lastActivityMono, lastActivity);
 
@@ -1085,7 +1342,15 @@ test('Gemini model and effort selection independently bypass the UI lock and res
       // Model compatibility cannot lift an automatic choice to a model's ultra default.
       assert.equal(resolve('auto-both', { model: taskModel, reasoningEffort: 'xhigh' }).reasoningEffort, 'max');
       assert.equal(resolve('auto-both', { model: 'lower-efforts', reasoningEffort: 'ultra' }).reasoningEffort, 'medium');
-      assert.equal(resolve('auto-both', { model: 'ultra-only', reasoningEffort: 'ultra' }).reasoningEffort, 'max');
+      const fallback = resolve('auto-both', { model: 'ultra-only', reasoningEffort: 'ultra' });
+      assert.equal(fallback.reasoningEffort, 'max');
+      assert.equal(fallback.model, fixedModel);
+      assert.match(fallback.modelFallbackReason, /ultra-only/);
+      await hub.updateConversationState('pinned-ultra', { model: 'ultra-only', reasoningEffort: AGENT_AUTO });
+      const pinned = resolve('pinned-ultra');
+      assert.equal(pinned.effectiveEffortUnsupported, true);
+      assert.equal(pinned.reasoningEffort, null);
+      assert.match(pinned.effortIncompatibleReason, /ultra-only.*max/);
       assert.equal(resolve('auto-both', { model: 'lower-efforts', reasoningEffort: 'ultra', forceModel: true }).reasoningEffort, 'ultra');
 
       const tomlFallback = resolve('auto-both', { model: ` ${AGENT_AUTO} `, reasoningEffort: AGENT_AUTO, forceModel: true });
@@ -1230,7 +1495,7 @@ test('connection probes use live RPC and scoped settings through the Hub and HTT
       assert.ok(Number.isInteger(connected.apiLatencyMs) && connected.apiLatencyMs >= 0);
       assert.deepEqual(connected, {
         ok: true, model: configA.model, reasoningEffort: 'max', apiLatencyMs: connected.apiLatencyMs,
-        modelListed: true, cliFound: true, appServerConnected: true, quota,
+        modelListed: true, cliFound: true, appServerConnected: true, quota, health: hub._getHealth(),
         message: `连接正常 · ${configA.model} / max · ${connected.apiLatencyMs}ms`,
       });
       assert.deepEqual([listModels, readRateLimits, readConfig, readAccount].map((rpc) => rpc.mock.callCount()), [1, 1, 1, 1]);
@@ -1259,7 +1524,7 @@ test('connection probes use live RPC and scoped settings through the Hub and HTT
       assert.equal(hub.getConversationAccess().conversationId, 'conv-a');
 
       modelError = new Error('codex app-server exited (code=1)');
-      const processFailure = { ok: false, error: modelError.message };
+      const processFailure = { ok: false, error: modelError.message, health: hub._getHealth() };
       assert.deepEqual(await hub.testConnection(), processFailure);
       assert.deepEqual(await post('conv-b'), processFailure);
       modelError = null;
@@ -1441,11 +1706,16 @@ test('passive state polls preserve focus and isolate explicit and cwd-inferred j
   });
 });
 
+// Minimal host used by routing tests. The full DOM fixture below exercises docking and missing controls.
+function testCapsuleElement(id) {
+  return id === 'agy-codex-bridge-capsule' ? { shadowRoot: { getElementById: (name) => name === 'cap-switch' } } : null;
+}
+
 test('CDP chooses a focused conversation, then a visible one, then the primary page', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
-    const injector = new CdpCapsuleInjector({ hub, httpBridge: { port: 0, token: 'test' } });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: new HttpBridgeServer({ hub }) });
     const targets = [
       { url: 'https://localhost/', title: 'Antigravity', wsUrl: 'home' },
       { url: 'https://localhost/c/first', title: 'First - Antigravity', wsUrl: 'first' },
@@ -1458,10 +1728,11 @@ test('CDP chooses a focused conversation, then a visible one, then the primary p
     let visible = 'visible';
     for (const { wsUrl } of targets) {
       const document = {
+        getElementById: testCapsuleElement,
         hasFocus: () => wsUrl === focused || wsUrl === 'home',
         get visibilityState() { return wsUrl === visible ? 'visible' : 'hidden'; },
       };
-      const window = { __AGYCodexBridgeOverlay: { version: 'test' } };
+      const window = { __AGYCodexBridgeOverlay: { version: 'test', updateState() {} } };
       injector._sessions.set(wsUrl, {
         wsUrl, close() {},
         evaluate: async (expr) => ({ result: { value: runInNewContext(expr, { document, window }) } }),
@@ -1495,17 +1766,23 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
     const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
     const queue = [];
     const snapshots = [];
+    const responses = [];
+    let scope = { conversationId: 'convA', project: 'p1' };
     const window = {
       __AGYCodexBridgeConfig: { rpcQueue: queue },
-      __AGYCodexBridgeOverlay: { version: 'test', updateState: (s) => snapshots.push(s) },
+      __AGYCodexBridgeOverlay: { version: 'test', updateState: (s) => snapshots.push(s), deliverRpcResponses: (rs) => responses.push(...rs) },
     };
-    const document = { hasFocus: () => true, visibilityState: 'visible' };
+    const document = { hasFocus: () => true, visibilityState: 'visible', getElementById: testCapsuleElement };
     injector._sessions.set('one', {
       wsUrl: 'one', connected: true, close() {},
+      readTarget: async () => scope,
       evaluate: async (expr) => ({ result: { value: runInNewContext(expr, { window, document }) } }),
     });
-    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'one', url: 'https://localhost/c/convA' }]);
+    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'one',
+      url: 'https://localhost/' + (scope.conversationId ? 'c/' + scope.conversationId : '') + '?project=p1' }]);
     t.mock.method(injector, '_loadOverlaySource', () => ({ version: 'test', code: '' }));
+    await injector.syncNow();
+    snapshots.length = 0;
     const dispatch = server.dispatchApi.bind(server);
     let entered, release;
     const started = new Promise((r) => { entered = r; });
@@ -1520,11 +1797,13 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
       toggle('convA');
       const draining = injector._drainRpcQueues();
       await started;
-      toggle('convB');
+      toggle('convB'); // The second drain uses the very same field and route checks as HTTP.
       queue.push({
-        id: 'draft', method: 'POST', path: '/api/access',
-        body: { pendingNewConversation: true, enabled: true, draftKey: 'project:p1' },
+        id: 'hide', method: 'POST', path: '/api/capsule/visibility',
+        body: { conversationId: 'convA', capsuleVisible: false },
       });
+      queue.push({ id: 'admin', method: 'POST', path: '/api/history/clear', body: { scope: 'all' } });
+      queue.push({ id: 'field', method: 'POST', path: '/api/access', body: { conversationId: 'convA', enabled: false, defaultCodexEnabled: true } });
       const syncing = injector.syncNow();
       await new Promise((r) => setImmediate(r));
       assert.equal(snapshots.length, 0);
@@ -1532,9 +1811,19 @@ test('CDP waits for an in-flight drain and dispatches newly queued switches befo
       await Promise.all([draining, syncing]);
       assert.equal(snapshots.length, 1);
       assert.equal(snapshots[0].conversationStates.convA.enabled, true);
-      assert.equal(snapshots[0].conversationStates.convB.enabled, true);
-      assert.equal(snapshots[0].pendingNewAccess['project:p1'].enabled, true);
+      assert.equal(snapshots[0].conversationStates.convA.capsuleVisible, false);
+      assert.equal(snapshots[0].conversationStates.convB, undefined);
+      assert.deepEqual(responses.map((r) => [r.id, r.status]), [['convA', 200], ['convB', 403], ['hide', 200], ['admin', 403], ['field', 403]]);
       assert.equal(hub.getConversationAccess().conversationId, 'convA');
+      scope = { conversationId: null, project: 'p1' };
+      await injector.syncNow();
+      const queuedDraft = { windowId: window.__AGYCodexBridgeWindowId, project: 'p1', pendingNewConversation: true, enabled: true };
+      queue.push({ id: 'late-welcome', method: 'POST', path: '/api/access', body: queuedDraft });
+      scope = { conversationId: 'fresh', project: 'p1' };
+      await injector.syncNow();
+      assert.equal(responses.at(-1).status, 200);
+      assert.equal(hub.getConversationAccess('fresh').enabled, true);
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
     } finally {
       release();
       await injector.dispose();
@@ -1551,17 +1840,17 @@ test('The first explicit MCP call claims only a fresh conversation, even after C
     const notifications = [];
     const bridge = new HttpBridgeServer({ hub, onSettingsUpdated: (settings) => notifications.push(settings) });
     const setAccess = (body) => bridge.dispatchApi('POST', '/api/access', {}, body);
-    const models = (conversationId) => bridge.dispatchApi('GET', '/api/models', { conversationId });
+    const models = (conversationId, extra) => bridge.dispatchApi('GET', '/api/models', { conversationId, ...extra });
     try {
       hub.store.updateConversationState('old-chat', {}, Date.now() - 10_000);
       hub.setActiveConversation('old-chat');
-      const draftKey = 'project:p1';
-      const armed = await setAccess({ pendingNewConversation: true, enabled: true, draftKey, defaultCodexEnabled: true });
+      const windowId = 'window-A';
+      const armed = await setAccess({ pendingNewConversation: true, enabled: true, windowId, project: 'p1', workspacePath: dir, defaultCodexEnabled: true });
       assert.equal(armed.settings.defaultCodexEnabled, false);
       assert.equal(notifications[0].defaultCodexEnabled, false);
-      const entry = armed.pendingNewAccess[draftKey];
-      assert.deepEqual(entry, { enabled: true, draftKey, workspacePath: null, armedAt: entry.armedAt, updatedAt: entry.armedAt });
-      hub.upsertConversationMeta('new-race', { title: 'Created by CDP' });
+      const entry = armed.pendingNewAccess[windowId];
+      assert.deepEqual(entry, { enabled: true, windowId, project: 'p1', workspacePath: dir, armedAt: entry.armedAt, updatedAt: entry.armedAt });
+      hub.upsertConversationMeta('new-race', { title: 'Created by CDP', workspacePath: dir });
       assert.equal(hub.store.getConversationState('new-race').enabled, null);
       const passive = await hub.getState({ conversationId: 'new-race' });
       assert.deepEqual(passive.pendingNewAccess, armed.pendingNewAccess);
@@ -1570,12 +1859,13 @@ test('The first explicit MCP call claims only a fresh conversation, even after C
       assert.equal(refreshed.codexAccess.enabled, false);
       assert.equal((await models()).codexAccess.enabled, false);
       assert.equal((await models('old-chat')).codexAccess.enabled, false);
-      assert.equal((await setAccess({ conversationId: 'old-chat', claimPendingNew: true, draftKey })).codexAccess.enabled, false);
+      assert.equal((await models('no-workspace')).codexAccess.enabled, false);
+      assert.equal((await setAccess({ conversationId: 'old-chat', claimPendingNew: true, windowId })).codexAccess.enabled, false);
       assert.equal(hub.store.getConversationState('old-chat').enabled, null);
       assert.deepEqual(hub.getPendingNewAccessMap(), armed.pendingNewAccess);
 
       const mcp = models('new-race');
-      const frontend = setAccess({ conversationId: 'new-race', claimPendingNew: true, draftKey });
+      const frontend = setAccess({ conversationId: 'new-race', claimPendingNew: true, windowId });
       assert.equal((await mcp).codexAccess.enabled, true);
       assert.equal((await frontend).codexAccess.enabled, true);
       assert.equal(hub.store.getConversationState('new-race').enabled, true);
@@ -1597,16 +1887,16 @@ test('First codex_run prefers the workspace draft and honors a one-time pause wi
     mkdirSync(workspace);
     try {
       hub.store.updateSettings({ defaultCodexEnabled: true });
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, draftKey: 'project:p1', workspacePath: workspace });
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: false });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, windowId: 'one', workspacePath: workspace });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, windowId: 'two', workspacePath: join(dir, 'other') });
       hub.upsertConversationMeta('paused-first', {});
       await assert.rejects(hub.startAndWaitJob({ conversationId: 'paused-first', cwd: workspace, prompt: 'First message' }),
         { statusCode: 403, message: /CODEX_DISABLED/ });
       assert.equal(hub.store.getConversationState('paused-first').enabled, false);
       assert.equal(hub.store.listActiveJobs().length, 0);
-      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['default']);
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['two']);
 
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: true });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, windowId: 'two' });
       assert.deepEqual(hub.getPendingNewAccessMap(), {});
       await hub.startAndWaitJob({ conversationId: 'enabled-second', cwd: workspace, prompt: 'Second conversation' });
       assert.equal(hub.getConversationAccess('enabled-second').enabled, true);
@@ -1621,19 +1911,158 @@ test('Draft access expires after thirty minutes and cancellation applies only to
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
     try {
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, draftKey: 'project:p1' });
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, draftKey: '  ' });
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, draftKey: 'project:p1' });
-      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['default']);
-      const entry = hub.getPendingNewAccessMap().default;
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, windowId: 'one' });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, windowId: 'two' });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, windowId: 'one' });
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['two']);
+      const entry = hub.getPendingNewAccessMap().two;
       hub._prunePendingNewAccess(entry.armedAt + 30 * 60 * 1000 - 1);
-      assert.deepEqual(hub.getPendingNewAccessMap().default, entry);
+      assert.deepEqual(hub.getPendingNewAccessMap().two, entry);
       hub._prunePendingNewAccess(entry.armedAt + 30 * 60 * 1000);
       assert.deepEqual(hub.getPendingNewAccessMap(), {});
-      assert.equal(hub.claimPendingNewAccess('late-conversation', { explicit: true }), null);
+      assert.equal(hub.claimPendingNewAccess('late-conversation', { windowId: 'two' }), null);
     } finally {
       await hub.shutdown();
     }
+  });
+});
+
+test('MCP discovery never borrows another welcome window and legacy claims need a unique workspace match', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const bridge = new HttpBridgeServer({ hub });
+    const project = 'same-project';
+    const state = (args) => bridge.dispatchApi('GET', '/api/state', args);
+    const models = async (args) => (await bridge.dispatchApi('GET', '/api/models', args)).codexAccess.enabled;
+    const arm = (windowId) => hub.setConversationAccess({ windowId, project, workspacePath: dir, enabled: true, pendingNewConversation: true });
+    try {
+      await state({ windowId: 'A', workspacePath: dir, project });
+      await state({ windowId: 'B', workspacePath: dir, project });
+      arm('A');
+      assert.equal(await models({ windowId: 'B', conversationId: 'cid-B', cwd: dir }), false);
+      assert.equal(await models({ conversationId: 'cid-B' }), false);
+      assert.equal(await models({ conversationId: 'cid-B', cwd: dir }), false);
+      await state({ windowId: 'B', conversationId: 'cid-B', workspacePath: dir, project });
+      assert.equal(await models({ conversationId: 'cid-B', cwd: dir }), false);
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['A']);
+      await state({ windowId: 'B', workspacePath: dir, project });
+      arm('B');
+      assert.equal(await models({ conversationId: 'fresh', project }), false);
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['A', 'B']);
+      const wrongWorkspace = join(dir, '..', 'unrelated-project');
+      assert.equal(await models({ windowId: 'A', conversationId: 'wrong', cwd: wrongWorkspace }), false);
+      await state({ windowId: 'A', conversationId: 'cid-A', workspacePath: dir, project });
+      assert.equal(await models({ windowId: 'A', conversationId: 'cid-A' }), true);
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), ['B']);
+      await state({ windowId: 'B', conversationId: 'new-B', workspacePath: dir, project });
+      assert.equal(await models({ conversationId: 'new-B' }), true);
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
+      assert.equal(await models({ windowId: 'A', conversationId: 'second-A' }), false);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('CDP discovery accepts Antigravity app routes and verifies the page debugger endpoint', () => {
+  const page = { type: 'page', title: 'Workspace - Antigravity IDE', id: 'target-A', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/target-A' };
+  const isTarget = (url, patch) => isAntigravityMainTarget({ ...page, url, ...patch }, 9222);
+  for (const url of ['https://localhost:3111/?project=p', 'https://127.0.0.1:3111/c/abc', 'https://[::1]:3111/new',
+    'vscode-file://vscode-app/c:/Programs/Antigravity/resources/app/out/vs/code/electron-browser/workbench/workbench.html',
+    'file:///Applications/Antigravity.app/Contents/Resources/app/out/vs/code/electron-sandbox/workbench/workbench.html']) {
+    assert.equal(isTarget(url), true, url);
+  }
+  for (const url of ['https://example.test/workbench.html', 'https://localhost.example.test/c/a', 'https://localhost:3111/panel',
+    'https://example.test/?next=workbench.html', 'file:///tmp/workbench.html', 'file://remote/Antigravity/resources/app/out/vs/code/electron-browser/workbench/workbench.html',
+    'https://user@localhost:3111/', 'http://localhost:3111/']) assert.equal(isTarget(url), false, url);
+  for (const patch of [{ type: 'iframe' }, { title: 'Other app' }, { id: 'other-target' },
+    { webSocketDebuggerUrl: 'ws://localhost:9223/devtools/page/target-A' },
+    { webSocketDebuggerUrl: 'ws://localhost:9222/devtools/browser/target-A' }]) {
+    assert.equal(isTarget('https://localhost:3111/', patch), false);
+  }
+});
+
+test('capsule HTTP capabilities bind actions and response fields to the live window while full tokens retain management', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub, '_refreshMetadata', async () => {});
+    const server = new HttpBridgeServer({ hub });
+    await server.start();
+    const windowId = 'A';
+    let route = { conversationId: null, project: 'p1' };
+    const token = server.issueCapsuleToken(windowId, async () => route);
+    const call = (path, body, credential = token) => fetch(server.baseUrl + path, {
+      method: body === undefined ? 'GET' : 'POST', headers: { 'X-Bridge-Token': credential, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    try {
+      hub.upsertConversationMeta('other-chat', { title: 'private fixture title', workspacePath: dir });
+      for (const cid of ['chat', 'other-chat']) {
+        hub.store.createJob({ jobId: 'job-' + cid, conversationId: cid, cwd: dir, prompt: 'private fixture prompt' });
+      }
+      const draft = { pendingNewConversation: true, windowId, enabled: true, project: 'p1' };
+      for (const [path, body] of [
+        ['/api/access', { ...draft, windowId: 'B' }], ['/api/access', { ...draft, project: 'other' }],
+        ['/api/access', { ...draft, defaultCodexEnabled: true }], ['/api/access', { enabled: true }],
+        ['/api/access', { conversationId: 'other-chat', enabled: true }], ['/api/settings', { settings: { defaultCodexEnabled: true } }],
+        ['/api/history/clear', { scope: 'all' }], ['/api/refresh', { syncNow: true }], ['/api/state?conversationId=other-chat'],
+        ['/api/job?id=job-chat'], ['/api/health'], ['/api/history'], ['/api/thread', { action: 'fork', threadId: 'other' }],
+        ['/api/settings', { windowId, draftConfig: { sandbox: 'workspace-write' } }], ['/api/thread', { action: 'list' }], ['/api/window/bind', { panelId: 'panel-a', windowId: 'B' }],
+      ]) assert.equal((await call(path, body)).status, 403, path);
+      assert.equal((await call('/api/access', draft)).status, 200);
+      assert.equal((await call('/api/capsule/visibility', { windowId, capsuleVisible: false })).status, 200);
+      const welcome = await (await call('/api/state')).json();
+      assert.deepEqual(welcome.pendingNewAccess, { A: { enabled: true, project: 'p1' } });
+      assert.equal(welcome.windowCapsuleVisible, false);
+      assert.equal(welcome.codexAccess.conversationId, null);
+      route = { conversationId: 'new-chat', project: 'p1' };
+      assert.equal((await call('/api/access', { windowId, claimPendingNew: true, conversationId: 'new-chat' })).status, 200);
+      assert.equal(hub.getConversationAccess('new-chat').enabled, true);
+      route = { conversationId: 'chat' };
+      const access = await (await call('/api/access', { conversationId: 'chat', enabled: true })).json();
+      assert.equal(access.codexAccess.enabled, true);
+      assert.deepEqual(Object.keys(access.conversationStates), ['chat']);
+      assert.equal(access.activeJobs.length, 1);
+      assert.doesNotMatch(JSON.stringify(access), /other-chat|private fixture|workspacePath|diagnostics|accountEmail|promptPreview/);
+      assert.equal((await call('/api/capsule/visibility', { conversationId: 'other-chat', capsuleVisible: false })).status, 403);
+      assert.equal((await call('/api/capsule/visibility', { conversationId: 'chat', capsuleVisible: false })).status, 200);
+      assert.equal((await call('/api/refresh', { conversationId: 'chat' })).status, 200);
+      route = null;
+      assert.equal((await call('/api/state')).status, 403);
+      server.revokeCapsuleToken(token);
+      assert.equal((await call('/api/state')).status, 401);
+      assert.equal((await call('/api/settings', { settings: { defaultCodexEnabled: true } }, server.token)).status, 200);
+      assert.equal(hub.store.getSettings().defaultCodexEnabled, true);
+      assert.equal((await call('/api/history/clear', { scope: 'all' }, server.token)).status, 200);
+    } finally { await server.stop(); await hub.shutdown(); }
+  });
+});
+
+test('history clear requires an unambiguous JSON body on the wire and preserves every job after rejection', async () => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const server = new HttpBridgeServer({ hub });
+    await server.start();
+    const post = (body, query = '') => fetch(server.baseUrl + '/api/history/clear' + query, {
+      method: 'POST', headers: { 'X-Bridge-Token': server.token, 'Content-Type': 'application/json' }, body,
+    });
+    try {
+      for (const cid of ['A', 'B']) {
+        hub.store.createJob({ jobId: 'job-' + cid, conversationId: cid, cwd: dir });
+        hub.store.finishJob('job-' + cid, { status: 'completed' });
+      }
+      for (const [body, query] of [[undefined], [''], ['{}'], ['null'], ['[]'], ['{'], ['{"scope":"conversation"}'],
+        ['{"scope":"invalid","conversationId":"A"}'], ['{"scope":"all","conversationId":"A"}'],
+        ['{"scope":"all","conversationId":null}'], ['{"conversationId":" "}'], ['{"conversationId":5}'],
+        [undefined, '?conversationId=A'], ['{"scope":"all"}', '?conversationId=A']]) {
+        assert.equal((await post(body, query)).status, 400);
+        assert.deepEqual(hub.store.listHistory().map((row) => row.jobId).sort(), ['job-A', 'job-B']);
+        for (const id of ['job-A', 'job-B']) assert.equal(hub.store.getJob(id).status, 'completed');
+      }
+      assert.equal((await (await post('{"conversationId":"A"}')).json()).clearedCount, 1);
+      assert.equal(hub.store.getJob('job-B').status, 'completed');
+      assert.equal((await (await post('{"scope":"all"}')).json()).clearedCount, 1);
+    } finally { await server.stop(); await hub.shutdown(); }
   });
 });
 
@@ -1657,7 +2086,7 @@ test('Global settings writes request immediate CDP sync even during a running sy
     const window = {};
     const snapshots = [];
     mountOverlay();
-    const document = { hasFocus: () => true, visibilityState: 'visible' };
+    const document = { hasFocus: () => true, visibilityState: 'visible', getElementById: testCapsuleElement };
     let entered, release;
     const started = new Promise((resolve) => { entered = resolve; });
     const gate = new Promise((resolve) => { release = resolve; });
@@ -1665,7 +2094,7 @@ test('Global settings writes request immediate CDP sync even during a running sy
     injector._sessions.set('one', {
       wsUrl: 'one', close() {},
       async evaluate(expr) {
-        if (pauseUpdate && expr.includes('updateState?.')) {
+        if (pauseUpdate && /\.updateState(?:\?\.)?\(/.test(expr)) {
           pauseUpdate = false;
           entered();
           await gate;
@@ -1746,8 +2175,21 @@ test('CDP keeps window controllers online for scoped opt-ins under a hidden defa
       assert.equal(first.byId(capsuleId)?.parentElement?.id, 'agy-bridge-topbar-slot');
       assert.equal(second.byId(capsuleId), null);
       assert.ok(second.context.window.__AGYCodexBridgeOverlay);
+      const firstWindow = first.context.window.__AGYCodexBridgeWindowId;
+      const secondWindow = second.context.window.__AGYCodexBridgeWindowId;
+      assert.equal(injector.windowHealth.get(firstWindow).injectable, true);
+      assert.equal(injector.windowHealth.get(secondWindow).injectable, null);
+      assert.equal(injector.health.injectable, true);
+      const findElement = first.context.document.getElementById;
+      first.context.document.getElementById = (id) => id === capsuleId ? null : findElement(id);
+      await injector.syncNow();
+      assert.equal(injector.health.injectable, false);
+      assert.match(injector.windowHealth.get(firstWindow).reason, /未找到胶囊开关/);
+      first.context.document.getElementById = findElement;
       second.context.window.location.pathname = '/c/conv-a';
       second.context.window.navigation.dispatchEvent(new Event('currententrychange'));
+      targets[1].url = 'https://localhost/c/conv-a';
+      await injector.syncNow();
       assert.ok(second.byId(capsuleId));
 
       const inherited = await save(null);
@@ -1802,7 +2244,7 @@ function createMarkupFixture(onWrite = () => {}) {
         const attributes = new Map(Array.from(props.matchAll(/\s([\w-]+)(?:="([^"]*)")?(?=\s|$|\/)/g),
           ([, name, value = '']) => [name, unescapeText(value)]));
         const id = attributes.get('id') || '';
-        if (!id && tag !== 'button') continue;
+        if (!id && tag !== 'button' && !attributes.has('data-live-dur')) continue;
         const child = new MarkupNode(id, tag, attributes, unescapeText(text));
         child.parentElement = this;
         this.children.push(child);
@@ -1854,19 +2296,29 @@ function createMarkupFixture(onWrite = () => {}) {
   };
 }
 
-function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {}) {
+// Link the browser's local modules into the single lexical scope used by vm.Script fixtures.
+function panelSource() {
+  const web = join(PLUGIN_ROOT, 'sidecars/panel/web');
+  const modules = [join(web, 'unified-diff.mjs'), join(PLUGIN_ROOT, 'lib/step-format.mjs'), join(web, 'render-helpers.mjs')];
+  const helpers = modules.map((path) => readFileSync(path, 'utf8').replace(/^export /gm, '')).join('\n');
+  return helpers + '\n' + readFileSync(join(web, 'app.js'), 'utf8').replace(/^import .*;\r?$/gm, '');
+}
+
+function mountSidecarFixture(hub, conversationId, { nativeDialog = false, parent = { __AGYCodexBridgeWindowId: 'fixture-window' } } = {}) {
   const bridge = new HttpBridgeServer({ hub });
   const fixture = createMarkupFixture();
   const { create, getElementById: node } = fixture;
   const markup = create('app');
   const requests = [];
+  const reads = [];
   const copied = [];
   const timers = new Map();
-  const document = {
+  const delays = new Map();
+  const document = Object.assign(new EventTarget(), {
     documentElement: create('html', 'html'), getElementById: node,
-    get activeElement() { return fixture.activeElement; },
     querySelectorAll: (selector) => markup.querySelectorAll(selector),
-  };
+  });
+  Object.defineProperty(document, 'activeElement', { get: () => fixture.activeElement });
   if (nativeDialog) {
     document.body = { appendChild() {} };
     document.createElement = (tag) => {
@@ -1878,13 +2330,14 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {})
     };
   }
   const window = Object.assign(new EventTarget(), {
-    parent: {},
+    parent,
     location: new URL('https://localhost/panel/'),
     sidecar: {
       conversationId,
       async fetch(path, { method, body }) {
         const { pathname, searchParams } = new URL(path, window.location);
         const data = body === undefined ? undefined : JSON.parse(body);
+        if (method === 'GET') reads.push({ path: pathname, query: Object.fromEntries(searchParams) });
         if (method === 'POST') requests.push({ path: pathname, body: data });
         try {
           return Response.json(await bridge.dispatchApi(method, pathname, Object.fromEntries(searchParams), data));
@@ -1894,17 +2347,24 @@ function mountSidecarFixture(hub, conversationId, { nativeDialog = false } = {})
       },
     },
   });
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
-  runInNewContext(source, {
+  const source = panelSource();
+  const context = {
     document, window, URL, URLSearchParams, performance,
     CSS: { escape: (id) => id },
     navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } },
-    setInterval: (fn, delay) => timers.set(delay, fn),
-    setTimeout: () => 0, clearTimeout() {},
-  });
+    setInterval(fn, ms) { timers.set(ms, fn); return ms; },
+    clearInterval(ms) { timers.delete(ms); },
+    setTimeout(fn, delay) { delays.set(fn, delay); return fn; },
+    clearTimeout(fn) { delays.delete(fn); },
+  };
+  runInNewContext(source, context);
   const flush = () => new Promise((resolve) => setImmediate(resolve));
   return {
-    node, copied, requests, flush, window,
+    node, copied, requests, reads, timers, flush, window, document, context,
+    async tick(delay) {
+      for (const [fn, ms] of [...delays]) if (ms === delay) { delays.delete(fn); fn(); }
+      await flush();
+    },
     async poll() { timers.get(1600)(); await flush(); },
     async showTab(tab) {
       const event = new Event('click');
@@ -2011,6 +2471,7 @@ function createCapsuleWindow() {
     querySelectorAll: () => [editor],
   };
   const window = Object.assign(new EventTarget(), {
+    __AGYCodexBridgeWindowId: 'fixture-window',
     location: { pathname: '/c/current' },
     navigation: new EventTarget(),
     requestAnimationFrame(fn) { frames.add(fn); return fn; },
@@ -2028,19 +2489,13 @@ function createCapsuleWindow() {
   function tick(delay) {
     for (const [fn, interval] of timers) if (delay === undefined || delay === interval) fn();
   }
-  function runFrame() {
-    for (const fn of [...frames]) {
-      frames.delete(fn);
-      fn();
-    }
-  }
   function stable(parent, children) {
     assert.deepEqual(parent.children.map((node) => node.id), children.map((node) => node.id));
     const before = mutations;
     tick(); tick();
     assert.equal(mutations, before, 'stable ticks must not move, restyle, or redraw the capsule');
   }
-  return { body, menuBar, controls, pane, group, usage, composer, editor, auto, send, add, byId, load, tick, stable, timers, context, frames, runFrame };
+  return { body, menuBar, controls, pane, group, usage, composer, editor, auto, send, add, byId, load, tick, stable, timers, context, frames };
 }
 
 test('window menu co-docking survives either load order, hot reload and disposal', () => {
@@ -2113,7 +2568,7 @@ test('composer, pane with and without usage-monitor, and fixed fallback stay sta
   pane.id = 'obsolete-pane';
   tick();
   assert.equal(own.parentElement, body);
-  assert.match(own.style.cssText, /position:fixed;top:4px;right:108px;/);
+  assert.match(own.style.cssText, /position:fixed;top:4px;inset-inline-end:/);
   stable(body, [...body.children]);
   overlay.dispose();
   assert.equal(own.parentElement, null);
@@ -2173,7 +2628,7 @@ test('Capsule hide follows the current route during a save, rollback and stale C
       assert.equal(byId(capsuleId), capsule);
       navigate(cid, 'popstate');
       assert.equal(byId(capsuleId), null);
-      const hideRequest = { path: '/api/settings', method: 'POST', body: { conversationId: cid, conversationState: { capsuleVisible: false } } };
+      const hideRequest = { path: '/api/capsule/visibility', method: 'POST', body: { conversationId: cid, capsuleVisible: false } };
       assert.deepEqual(requests, [hideRequest]);
 
       respond(Response.json({ error: '写入失败' }, { status: 500 }));
@@ -2219,14 +2674,14 @@ test('Capsule hide follows the current route during a save, rollback and stale C
   }
 });
 
-test('Hiding a welcome-window capsule is local and is ignored when entering a conversation', () => {
+test('Hiding a welcome-window capsule is local and is ignored when entering a conversation', async () => {
   const first = createCapsuleWindow();
   const second = createCapsuleWindow();
   const capsuleId = 'agy-codex-bridge-capsule';
   let requests = 0;
   for (const fixture of [first, second]) {
     fixture.context.window.location.pathname = '/';
-    fixture.context.fetch = () => { requests++; };
+    fixture.context.fetch = async () => { requests++; return Response.json({ windowCapsuleVisible: false, windowVisibilityRevision: 1 }); };
     fixture.load();
   }
   const navigate = (pathname) => {
@@ -2235,6 +2690,7 @@ test('Hiding a welcome-window capsule is local and is ignored when entering a co
   };
   try {
     first.byId(capsuleId).shadowRoot.getElementById('cap-hide').dispatchEvent(new Event('click'));
+    await new Promise((r) => setImmediate(r));
     first.tick(1500);
     assert.equal(first.byId(capsuleId), null);
     assert.equal(first.byId('agy-bridge-topbar-slot'), null);
@@ -2243,7 +2699,7 @@ test('Hiding a welcome-window capsule is local and is ignored when entering a co
     assert.ok(first.byId(capsuleId));
     navigate('/');
     assert.equal(first.byId(capsuleId), null);
-    assert.equal(requests, 0);
+    assert.equal(requests, 1);
   } finally {
     for (const fixture of [first, second]) fixture.context.window.__AGYCodexBridgeOverlay.dispose();
   }
@@ -2567,8 +3023,8 @@ test('capsule refresh posts once, preserves busy controls through live ticks and
   }
 });
 
-test('capsule checks the pathname on animation frames when the Navigation API is absent', () => {
-  const { context, byId, load, frames, runFrame } = createCapsuleWindow();
+test('capsule without the Navigation API observes route events and the docking timer without animation frames', () => {
+  const { context, byId, load, frames, tick, timers } = createCapsuleWindow();
   delete context.window.navigation;
   let now = 1_800_000_000_000;
   context.Date = class extends Date { static now() { return now; } };
@@ -2579,15 +3035,17 @@ test('capsule checks the pathname on animation frames when the Navigation API is
   assert.equal(label(), 'Codex · auto');
   context.window.location.pathname = '/c/conv-b';
   now += 400;
-  runFrame();
+  assert.equal(frames.size, 0);
+  context.window.dispatchEvent(new Event('popstate'));
   assert.equal(label(), 'Codex · auto · 7.4s');
   context.window.location.pathname = '/c/conv-c';
-  runFrame();
+  context.window.dispatchEvent(new Event('hashchange'));
   assert.equal(byId('agy-codex-bridge-capsule'), null);
   context.window.location.pathname = '/c/current';
-  runFrame();
+  tick(1500);
   assert.equal(label(), 'Codex · auto');
   overlay.dispose();
+  assert.equal(timers.size, 0);
   assert.equal(frames.size, 0);
 });
 
@@ -2605,6 +3063,7 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: () => host,
   };
   const window = Object.assign(new EventTarget(), {
+    __AGYCodexBridgeWindowId: 'fixture-window',
     location: new URL('https://localhost/c/conv-a'), navigation: new EventTarget(),
   });
   const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'overlay-client.js'), 'utf8');
@@ -2668,8 +3127,8 @@ test('capsule model, effort, timer and optimistic switch follow SPA navigation b
     assert.doesNotMatch(root.innerHTML, /class="pill-wrap (failed|running)"/);
     clickSwitch({ stopPropagation() {} });
     assert.equal(requests.length, 2);
-    assert.deepEqual(requests[1].body, { pendingNewConversation: true, enabled: false, draftKey: 'default' });
-    reply({ pendingNewAccess: { default: { enabled: false } } });
+    assert.deepEqual(requests[1].body, { pendingNewConversation: true, enabled: false, windowId: 'fixture-window' });
+    reply({ pendingNewAccess: { 'fixture-window': { enabled: false } } });
     await new Promise((r) => setImmediate(r));
     assert.match(root.innerHTML, />关</);
   } finally {
@@ -2723,7 +3182,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   let now = 1_800_000_000_000;
   let poll;
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  const source = panelSource();
   runInNewContext(source, {
     document, window, URL, URLSearchParams, performance,
     Date: class extends Date { static now() { return now; } },
@@ -2738,11 +3197,14 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.match(header, /<\/nav>\s*<button[^>]*id="btn-toggle-capsule"[^>]*><svg[\s\S]*?隐藏胶囊<\/span><\/button>\s*<button[^>]*id="btn-refresh-top"[^>]*><svg/);
   assert.doesNotMatch(header, /btn-theme-cycle|data-tab="quick"/);
   assertInlineBlossom(header, 'brand-logo');
-  assert.match(header, /class="brand-logo" width="16" height="16"[\s\S]*?<h1>Codex<\/h1>\s*<button[^>]*id="top-sub"[\s\S]*?<button[^>]*id="btn-test-conn"[^>]*><svg[^>]+stroke="currentColor"/);
+  assert.doesNotMatch(header, /btn-test-conn/);
+  assert.match(app.innerHTML, /aria-controls="connection-diagnostics"/);
   assert.equal(getElementById('set-theme'), null);
 
   const bolt = getElementById('btn-test-conn');
   const toast = getElementById('toast-box');
+  getElementById('top-sub').dispatchEvent(new Event('click'));
+  assert.equal(getElementById('connection-diagnostics').hidden, false);
   const clickBolt = () => bolt.dispatchEvent(new Event('click'));
   const assertBoltIdle = (status, message) => {
     assert.equal(bolt.disabled, false);
@@ -2758,7 +3220,9 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   clickBolt();
   assert.ok(bolt.disabled && bolt.classList.contains('is-testing'));
   assert.equal(bolt.getAttribute('aria-busy'), 'true');
-  assert.deepEqual(posts, [{ path: '/api/test-connection', body: { conversationId: cid } }]);
+  const panelWindow = posts[0]?.body.windowId;
+  assert.match(panelWindow, /^panel-/);
+  assert.deepEqual(posts, [{ path: '/api/test-connection', body: { conversationId: cid, windowId: panelWindow } }]);
 
   holdState = true;
   respond('/api/test-connection', {
@@ -2768,7 +3232,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   await settle();
   assert.ok(replies.has('/api/state'));
   assert.match(getElementById('access-quota').innerHTML, />5h 88%</);
-  assert.equal(getElementById('top-sub').textContent, '已连接');
+  assert.match(getElementById('top-sub').textContent, /上次更新于 \d{2}:\d{2}:\d{2}/);
   state.quota = quota;
   state.diagnostics = { connected: true };
   respond('/api/state', state);
@@ -2785,7 +3249,7 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   respond('/api/test-connection', { error: 'Route not registered' }, 404);
   await settle();
   assert.deepEqual(posts.slice(2), [
-    { path: '/api/test-connection', body: { conversationId: cid } },
+    { path: '/api/test-connection', body: { conversationId: cid, windowId: panelWindow } },
     { path: '/api/refresh', body: { conversationId: cid } },
   ]);
   assert.ok(bolt.disabled && bolt.classList.contains('is-testing'));
@@ -2837,6 +3301,120 @@ test('Sidecar renders compact tabs, tests connections and saves the settings the
   assert.equal(theme(), 'dark');
   assert.equal(getElementById('set-theme').disabled, false);
   assert.equal(toast.textContent, '保存配色失败：写入失败');
+});
+
+test('Sidecar proxy exposes only UI routes and forwards a missing clear body intact', async () => {
+  const calls = [];
+  const routes = new Map();
+  class SidecarApp {
+    page() {}
+    api(path, callback, method) { routes.set(method + ' ' + path, callback); }
+    async run() {}
+  }
+  class HubClient {
+    async ensureHub() {}
+    async callApi(path, options) { calls.push({ path, ...options }); }
+  }
+  const main = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/main.mjs'), 'utf8')
+    .replace(/^import .+;\r?$/gm, '').replace('fileURLToPath(import.meta.url)', '"main.mjs"');
+  await runInNewContext('(async () => {' + main + '\n})()', { SidecarApp, HubClient, dirname, join, URLSearchParams, process: { on() {} } });
+  assert.deepEqual([...routes.keys()].sort(), [
+    'GET /api/state', 'GET /api/job', 'GET /api/history', 'GET /api/storage/retention',
+    ...['settings', 'access', 'window/bind', 'capsule/visibility', 'sync-config', 'refresh',
+      'test-connection', 'steer', 'cancel', 'thread', 'history/clear', 'history/pin', 'storage/retention'].map((path) => 'POST /api/' + path),
+  ].sort());
+  await routes.get('POST /api/history/clear')();
+  assert.equal(calls[0].body, undefined);
+  const thread = routes.get('POST /api/thread');
+  for (const action of ['read', 'fork', 'compact', 'close']) {
+    await thread({ action, threadId: 'x', cwd: '/untrusted', ignored: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).body)), { action, threadId: 'x' });
+  }
+  await assert.rejects(thread({ action: 'list', threadId: 'x' }), /Unsupported/);
+  await assert.rejects(thread({ action: 'fork', threadId: ' ' }), /Unsupported/);
+  assert.equal(calls.length, 5);
+});
+
+test('two welcome windows share identity only with their own Sidecar, including a draft written before CDP connects', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const server = new HttpBridgeServer({ hub });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: server });
+    const targets = [];
+    const views = ['A', 'B'].map((name) => {
+      const panel = mountSidecarFixture(hub, '', { parent: {} });
+      panel.window.location.search = '?project=p1';
+      const capsule = createCapsuleWindow();
+      const { window, document } = capsule.context;
+      window.location = new URL('https://localhost:3111/?project=p1');
+      const target = { wsUrl: name, get url() { return window.location.href; }, title: 'Antigravity' };
+      targets.push(target);
+      const all = document.querySelectorAll;
+      document.querySelectorAll = (selector) => selector.startsWith('iframe[') ? [{ contentWindow: { postMessage(data) {
+        panel.window.dispatchEvent(Object.assign(new Event('message'), { source: panel.window.parent, data }));
+      } } }] : all(selector);
+      injector._sessions.set(name, { wsUrl: name, close() {},
+        readTarget: () => ({ conversationId: window.location.pathname.split('/c/')[1] || null, project: window.location.searchParams.get('project') }),
+        evaluate: async (expr) => ({ result: { value: runInNewContext(expr, capsule.context) } }),
+      });
+      capsule.context.fetch = async (url, opts) => {
+        const { pathname, searchParams } = new URL(url);
+        return Response.json(await server.dispatchCapsuleApi(opts.headers['X-Bridge-Token'], opts.method,
+          pathname, Object.fromEntries(searchParams), opts.body && JSON.parse(opts.body)));
+      };
+      return { panel, capsule, window };
+    });
+    const [a, b] = views;
+    t.mock.method(injector, '_discoverTargets', async () => targets);
+    const pill = (v) => v.capsule.byId('agy-codex-bridge-capsule');
+    const click = (v, id) => v.panel.node(id).dispatchEvent(new Event('click'));
+    const sync = async () => { await injector.syncNow(); await Promise.all(views.map((v) => v.panel.poll())); };
+    try {
+      await Promise.all(views.map((v) => v.panel.poll()));
+      click(a, 'btn-toggle-codex');
+      await a.panel.flush();
+      const provisional = a.panel.requests[0].body.windowId;
+      assert.match(provisional, /^panel-/);
+      await sync();
+      const ids = views.map((v) => v.window.__AGYCodexBridgeConfig.windowId);
+      assert.notEqual(ids[0], ids[1]);
+      for (const [i, v] of views.entries()) {
+        const bind = v.panel.requests.find((r) => r.path === '/api/window/bind');
+        assert.equal(bind.body.windowId, ids[i]);
+        assert.notEqual(v.window.__AGYCodexBridgeConfig.token, server.token);
+        assert.equal(pill(v).shadowRoot.getElementById('cap-switch').getAttribute('aria-checked'), String(i === 0));
+      }
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), [ids[0]]);
+      pill(a).shadowRoot.getElementById('cap-hide').dispatchEvent(new Event('click'));
+      await a.panel.flush();
+      await sync();
+      assert.equal(pill(a), null);
+      assert.ok(pill(b));
+      assert.equal(a.panel.node('capsule-toggle-label').textContent, '显示胶囊');
+      assert.equal(b.panel.node('capsule-toggle-label').textContent, '隐藏胶囊');
+      click(a, 'btn-toggle-capsule');
+      await a.panel.flush();
+      await sync();
+      assert.ok(pill(a));
+      assert.ok(pill(b));
+      assert.equal(hub.store.getSettings().enableWindowOverlay, true);
+      assert.equal(a.panel.requests.at(-1).body.windowId, ids[0]);
+      assert.equal(hub.windowView(hub.observeWindow(ids[1])).windowCapsuleVisible, null);
+      const newChat = async (v, cid) => {
+        v.window.location.pathname = '/c/' + cid;
+        v.panel.window.sidecar.conversationId = cid;
+        await sync();
+      };
+      await newChat(b, 'B-chat');
+      assert.equal(hub.getConversationAccess('B-chat').enabled, false);
+      assert.deepEqual(Object.keys(hub.getPendingNewAccessMap()), [ids[0]]);
+      await newChat(a, 'A-chat');
+      assert.equal(hub.getConversationAccess('A-chat').enabled, true);
+      assert.deepEqual(hub.getPendingNewAccessMap(), {});
+      assert.deepEqual(views.map((v) => v.window.__AGYCodexBridgeConfig.windowId), ids);
+    } finally { await injector.dispose(); await hub.shutdown(); }
+  });
 });
 
 test('Sidecar remembers each conversation’s capsule visibility and edits defaults independently', async (t) => {
@@ -2939,8 +3517,8 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
       assertToggle(true);
       clickToggle();
       await flush();
-      assert.deepEqual(requests.at(-1).body, { settings: { enableWindowOverlay: true, capsuleDockMode: 'dual' } });
-      assertDefaults('dual');
+      assert.deepEqual(requests.at(-1), { path: '/api/capsule/visibility', body: { windowId: 'fixture-window', capsuleVisible: true } });
+      assertDefaults('sidebar');
       assertToggle(false);
     } finally {
       await hub.shutdown();
@@ -2978,7 +3556,7 @@ test('Sidecar top refresh is single-flight across polls and tabs, shows fresh st
     },
   };
   let poll;
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  const source = panelSource();
   runInNewContext(source, {
     document, window, URL, URLSearchParams, performance,
     setTimeout: () => 0, clearTimeout() {},
@@ -3040,7 +3618,7 @@ test('Sidecar top refresh is single-flight across polls and tabs, shows fresh st
   const assertFreshDisplay = () => {
     assert.match(node('tab-content').innerHTML, />剩 84%<\/span>/);
     assert.match(node('tab-content').innerHTML, /跟随 config.toml \(live-model\)[\s\S]*Live Model/);
-    assert.equal(node('top-sub').textContent, '已连接');
+    assert.match(node('top-sub').textContent, /上次更新于 \d{2}:\d{2}:\d{2}/);
   };
   assertFreshDisplay();
   assertButton(true);
@@ -3098,7 +3676,7 @@ test('Sidecar starts polling with a pending workspace lookup and picks up a late
     },
   });
   let poll;
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'web', 'app.js'), 'utf8');
+  const source = panelSource();
   runInNewContext(source, { document, window, URL, URLSearchParams, setInterval: (cb) => { poll = cb; } });
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(requests, [null]);
@@ -3180,8 +3758,7 @@ test('Sidecar offers one smart preset per selector and shows actual parameters f
       assert.match(control(), /默认 \(智能调档 \(≤max\)\)/);
       hub.store.createJob({ jobId: 'smart-job', conversationId, model: 'gpt-6.2-sol', reasoningEffort: 'medium' });
       await panel.poll();
-      assert.match(node('mon-active-slot').innerHTML, /运行中的 Codex 任务 \(1\)/);
-      assert.match(node('mon-active-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
+      assert.equal(node('live-phase').textContent, '准备中');
       assert.match(node('mon-inspector-slot').innerHTML, /<strong>gpt-6\.2-sol · medium<\/strong>/);
       await panel.showTab('history');
       assert.match(node('hist-list-slot').innerHTML, /class="badge">智能选模 · 智能调档 \(≤max\)<\/span>/);
@@ -3237,7 +3814,9 @@ test('Capsule arms and cancels welcome drafts and hands off only to a new SPA co
     try {
       const before = await hub.getState();
       overlay.updateState(structuredClone(before));
-      for (const [search, draftKey] of [['', 'default'], ['?project=p1', 'project:p1']]) {
+      const windowId = 'fixture-window';
+      for (const search of ['', '?project=p1']) {
+        const scope = search ? { windowId, project: 'p1' } : { windowId };
         navigate('/', search);
         assert.equal(isOn(), false);
         click();
@@ -3245,15 +3824,15 @@ test('Capsule arms and cancels welcome drafts and hands off only to a new SPA co
         assert.equal(button().disabled, true);
         await flush();
         assert.match(button().getAttribute('title'), /发送首条消息后自动生效/);
-        assert.equal(hub.getPendingNewAccessMap()[draftKey].enabled, true);
-        assert.deepEqual(requests.at(-1), { path: '/api/access', body: { pendingNewConversation: true, enabled: true, draftKey } });
+        assert.equal(hub.getPendingNewAccessMap()[windowId].enabled, true);
+        assert.deepEqual(requests.at(-1), { path: '/api/access', body: { pendingNewConversation: true, enabled: true, ...scope } });
         overlay.updateState(structuredClone(before));
         assert.equal(isOn(), true, 'an older snapshot cannot erase the acknowledgement');
         click();
         assert.equal(isOn(), false);
         await flush();
         assert.deepEqual(hub.getPendingNewAccessMap(), {});
-        assert.deepEqual(requests.at(-1).body, { pendingNewConversation: true, enabled: false, draftKey });
+        assert.deepEqual(requests.at(-1).body, { pendingNewConversation: true, enabled: false, ...scope });
       }
 
       failure = true;
@@ -3272,7 +3851,7 @@ test('Capsule arms and cancels welcome drafts and hands off only to a new SPA co
       assert.equal(isOn(), true);
       navigate('/c/new-1');
       assert.equal(isOn(), true);
-      assert.deepEqual(requests.at(-1).body, { conversationId: 'new-1', claimPendingNew: true, draftKey: 'project:p1' });
+      assert.deepEqual(requests.at(-1).body, { conversationId: 'new-1', claimPendingNew: true, windowId });
       overlay.updateState(await hub.getState({ conversationId: 'new-1' }));
       assert.equal(isOn(), true, 'a metadata-only snapshot cannot interrupt the optimistic handoff');
       releaseClaim();
@@ -3322,7 +3901,7 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
       await panel.poll();
       const toggle = node('btn-toggle-codex');
       assert.equal(toggle.getAttribute('aria-checked'), 'false');
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, draftKey: 'project:p1' });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: true, windowId: 'fixture-window', project: 'p1' });
       const invalidate = async () => {
         panel.window.dispatchEvent(Object.assign(new Event('message'), {
           source: panel.window.parent, data: 'agy-codex-bridge:access-changed',
@@ -3331,7 +3910,7 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
       };
       await invalidate();
       assert.equal(toggle.getAttribute('aria-checked'), 'true');
-      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, draftKey: 'project:p1' });
+      hub.setConversationAccess({ pendingNewConversation: true, enabled: false, windowId: 'fixture-window', project: 'p1' });
       await invalidate();
       assert.equal(toggle.getAttribute('aria-checked'), 'false');
       toggle.focus();
@@ -3354,8 +3933,8 @@ test('Sidecar keeps the access switch scoped and stable while welcome windows ed
       assert.equal(toggle.disabled, false);
       assert.equal(node('access-paused').hidden, true);
       assert.deepEqual(panel.requests.filter((r) => r.path === '/api/access'), [
-        { path: '/api/access', body: { pendingNewConversation: true, enabled: true, draftKey: 'project:p1' } },
-        { path: '/api/access', body: { conversationId: '12345678-window-a', claimPendingNew: true, draftKey: 'project:p1' } },
+        { path: '/api/access', body: { pendingNewConversation: true, enabled: true, windowId: 'fixture-window', project: 'p1' } },
+        { path: '/api/access', body: { conversationId: '12345678-window-a', claimPendingNew: true, windowId: 'fixture-window' } },
       ]);
       assert.equal(hub.store.getConversationState('12345678-window-a').enabled, true);
       assert.deepEqual(hub.getPendingNewAccessMap(), {});
@@ -3488,6 +4067,49 @@ test('Sidecar Enter sends Steer, skips IME composition, and keeps a failed draft
   });
 });
 
+test('a slow steer acknowledgement preserves newer text across task switches and leaves the visible job controls alone', async (t) => {
+  await withSpeedJob(t, async ({ conversationId, hub, jobId }) => {
+    hub.store.createJob({ jobId: 'other-job', conversationId, prompt: 'Other job' });
+    const panel = mountSidecarFixture(hub, conversationId);
+    const { node } = panel;
+    const gate = deferred();
+    const rpc = t.mock.method(hub.client, 'steerTurn', () => gate.promise);
+    const select = async (id) => {
+      const list = node('mon-active-slot');
+      const card = list.querySelectorAll('[data-pick-job]').find((n) => n.getAttribute('data-pick-job') === id);
+      assert.ok(card);
+      const event = new Event('click');
+      Object.defineProperty(event, 'target', { value: { closest: (s) => s === '[data-pick-job]' ? card : null } });
+      list.dispatchEvent(event);
+      await panel.flush();
+    };
+    const type = (value) => {
+      node('wb-steer-input').value = value;
+      node('wb-steer-input').dispatchEvent(new Event('input'));
+    };
+    await panel.poll();
+    await select(jobId);
+    type('first');
+    node('wb-steer-send').dispatchEvent(new Event('click'));
+    type('第二条纠偏\n保留换行和 & 符号');
+    await select('other-job');
+    type('other draft');
+    gate.resolve({});
+    await panel.flush();
+    assert.equal(node('wb-steer-input').value, 'other draft');
+    await select(jobId);
+    assert.equal(node('wb-steer-input').value, '第二条纠偏\n保留换行和 & 符号');
+    assert.equal(node('wb-steer-send').disabled, false);
+    rpc.mock.resetCalls();
+    node('wb-steer-send').dispatchEvent(new Event('click'));
+    await panel.flush();
+    assert.equal(rpc.mock.calls[0].arguments[0].input[0].text, '第二条纠偏\n保留换行和 & 符号');
+    assert.equal(node('wb-steer-input').value, '');
+    await select('other-job');
+    assert.equal(node('wb-steer-input').value, 'other draft');
+  });
+});
+
 test('Sidecar requires history confirmation and reports the actual scoped clear count', async (t) => {
   await withTempDir(async (dir) => {
     const hub = new CodexBridgeHub({ dataDir: dir });
@@ -3515,7 +4137,7 @@ test('Sidecar requires history confirmation and reports the actual scoped clear 
       await panel.showTab('history');
       node('hist-search').value = 'visible';
       node('hist-search').dispatchEvent(new Event('input'));
-      await panel.flush();
+      await panel.tick(220);
       assert.match(node('hist-list-slot').innerHTML, /data-hist-id="match"/);
       assert.doesNotMatch(node('hist-list-slot').innerHTML, /data-hist-id="hidden-by-filter"/);
 
@@ -3574,6 +4196,8 @@ test('Sidecar preserves a partial reply, renders per-file Diff and copies escape
 
       hub.store.finishJob(jobId, { status: 'failed', error: 'Fixture interrupted <fixture-error>', diffText: diff, diffSource: 'turn' });
       await panel.poll();
+      assert.doesNotMatch(inspector().innerHTML, /class="diff-file"/);
+      node('diff-preview-toggle').dispatchEvent(new Event('click'));
       const html = inspector().innerHTML;
       assert.match(html, /class="job-error-banner" role="alert"[\s\S]*Fixture interrupted &lt;fixture-error&gt;/);
       assert.match(html, /<strong>部分结果<\/strong> &lt;fixture-text&gt;/);
@@ -3582,14 +4206,17 @@ test('Sidecar preserves a partial reply, renders per-file Diff and copies escape
       assert.equal((html.match(/class="diff-file"/g) || []).length, 2);
       assert.match(html, /<strong title="src\/first file.txt">/);
       assert.match(html, /<strong title="src\/second.txt">/);
-      assert.match(html, /class="diff-line diff-add">\+new &lt;entry&gt;/);
-      assert.match(html, /class="diff-line diff-add">\+\+\+ b\/not-a-file/);
-      assert.match(html, /class="diff-line diff-del">---old source/);
+      assert.doesNotMatch(html, /class="diff-body/);
+      inspector().querySelector('[data-diff-file]').dispatchEvent(new Event('click'));
+      assert.match(inspector().innerHTML, /class="diff-line diff-add">\+new &lt;entry&gt;/);
+      assert.match(inspector().innerHTML, /class="diff-line diff-add">\+\+\+ b\/not-a-file/);
+      assert.match(inspector().innerHTML, /class="diff-line diff-del">---old source/);
 
       inspector().querySelector('.md-copy-code').dispatchEvent(new Event('click'));
       await panel.flush();
       assert.deepEqual(panel.copied, [code]);
-      inspector().querySelectorAll('[data-copy-diff-index]')[1].dispatchEvent(new Event('click'));
+      inspector().querySelectorAll('[data-diff-file]')[1].dispatchEvent(new Event('click'));
+      inspector().querySelector('[data-copy-diff-index]').dispatchEvent(new Event('click'));
       await panel.flush();
       assert.equal(panel.copied[1], diff.slice(diff.indexOf('diff --git a/src/second.txt')));
 
@@ -3634,7 +4261,7 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
     },
   };
   let poll;
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/web/app.js'), 'utf8');
+  const source = panelSource();
   runInNewContext(source, { document, window, URL, URLSearchParams, performance, setInterval: (fn) => { poll = fn; } });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const tick = async () => { poll(); await settle(); };
@@ -3644,16 +4271,18 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
 
   const head = inspector().split('工作目录')[0];
   assert.match(head, /class="card-head inspector-head">\s*<div class="inspector-head-main">\s*<div class="row">/);
-  assert.match(head, /id="btn-copy-prompt"[\s\S]*id="btn-copy-reply"[\s\S]*id="btn-inspector-bottom"[\s\S]*id="btn-job-cancel"[\s\S]*<div class="inspector-speed is-live"/);
+  assert.match(head, /id="btn-copy-prompt"[\s\S]*id="btn-copy-reply"[\s\S]*class="inspector-speed is-live"/);
+  assert.ok(getElementById('btn-job-cancel'));
+  assert.doesNotMatch(head, /btn-inspector-(top|bottom)/);
   assert.match(inspector(), /class="speed-main">测速中…<\/div>\s*<div class="speed-sub">等待首轮推理返回/);
-  assert.match(activeList(), /class="badge run">thinking · 2\.5s · 9\.5 tok\/s/);
+  assert.match(activeList(), /data-phase="thinking">思考推理中 · <span[^>]+>2\.5s<\/span> · 9\.5 tok\/s/);
   assert.match(inspector(), /Tokens: 输入 144059\s+<span title="缓存命中 142464 \/ 144059">\(缓存 98\.9%\)<\/span>\s+\/ 输出 42 \(思考 10\)/);
 
   // Only the usage summary changes. The fetched detail still has the original counts.
   for (const [inputTokens, cachedInputTokens, percent] of [[300, 240, 80], [0, 240, 0], [300, 400, 100], [300, -1, 0]]) {
     record = { ...job, tokenUsage: { ...job.tokenUsage, inputTokens, cachedInputTokens } };
     await tick();
-    const cache = `<span title="缓存命中 ${cachedInputTokens} / ${inputTokens}">(缓存 ${percent}%)</span>`;
+    const cache = `<span title="缓存命中 ${cachedInputTokens} / ${inputTokens}">(缓存 ${inputTokens ? percent + '%' : '暂无'})</span>`;
     assert.ok(inspector().includes(cache), `Expected ${cache} in the inspector`);
   }
 
@@ -3665,7 +4294,7 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
   record = { ...job, phase: 'responding', speed: streaming };
   await tick();
   assert.match(inspector(), /class="speed-main">23\.4 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 首响 0\.3s/);
-  assert.match(activeList(), /class="badge run">responding · 2\.5s · 23\.4 tok\/s/);
+  assert.match(activeList(), /data-phase="responding">生成回复中 · <span[^>]+>2\.5s<\/span> · 23\.4 tok\/s/);
 
   const exact = {
     currentTps: 40, avgTps: 35.5, peakTps: 40, streamTps: null, ttftMs: 350,
@@ -3675,7 +4304,7 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
     speed: { ...exact, streamTps: 48, estimated: true } };
   await tick();
   assert.match(inspector(), /class="speed-main">48\.0 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 均速 35\.5 · 峰值 40\.0/);
-  assert.match(activeList(), /class="badge run">responding · 2\.5s · 40\.0 tok\/s/);
+  assert.match(activeList(), /data-phase="responding">生成回复中 · <span[^>]+>2\.5s<\/span> · 40\.0 tok\/s/);
 
   record = { ...record, speed: exact };
   await tick();
@@ -3704,12 +4333,12 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
     { kind: 'message', ts: '2026-01-01T00:00:09.700Z' },
   ] };
   await tick();
-  assert.match(inspector(), /class="speed-main">60\.0 tok\/s<\/div>\s*<div class="speed-sub">末轮实测 · 120 tok/);
+  assert.match(inspector(), /class="speed-main">60\.0 tok\/s<\/div>\s*<div class="speed-sub">末段估算 · 120 tok/);
 
   record = { ...record, jobId: 'legacy-short-tail' };
   detail = { ...record, steps: [...detail.steps, { kind: 'command', ts: '2026-01-01T00:00:09.800Z' }] };
   await tick();
-  assert.match(inspector(), /class="speed-main">12\.0 tok\/s<\/div>\s*<div class="speed-sub">平均产出 · 120 tok/);
+  assert.match(inspector(), /class="speed-main">12\.0 tok\/s<\/div>\s*<div class="speed-sub">平均产出估算 · 120 tok/);
 
   record = detail = { ...record, jobId: 'legacy-no-output', tokenUsage: null };
   await tick();
@@ -3738,15 +4367,14 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
   };
   const job = { jobId: 'job-live', conversationId: 'conv-live', status: 'running', updatedAt: 0, liveText: 'x'.repeat(100) };
   let pageHeight = page.clientHeight;
-  let reply, inspectorTop, inspectorBottom, poll;
+  let reply, poll;
   const inspector = {
     querySelector: () => null,
     querySelectorAll: (selector) => selector === '[data-scroll-key]' && reply ? [reply] : [],
     set innerHTML(html) {
       const match = html.match(/data-scroll-key="(reply-pre:[^"]+)">([^<]*)<\/div>/);
       reply = match ? scrollBox(match[1], match[2].length, 100) : null;
-      inspectorTop = /Codex 最终回复[\s\S]*<div class="inspector-foot">\s*<button[^>]+id="btn-inspector-top"[^>]*>↑ 到顶部<\/button>/.test(html) ? new EventTarget() : null;
-      inspectorBottom = html.includes('id="btn-inspector-bottom"') ? new EventTarget() : null;
+      assert.doesNotMatch(html, /btn-inspector-(top|bottom)/);
       page.scrollHeight = pageHeight;
     },
   };
@@ -3755,7 +4383,6 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
     getElementById: (id) => ({
       app: root, 'tab-content': { getAttribute: () => 'monitor' }, 'mon-inspector-slot': inspector,
       'btn-scroll-top': topFab, 'btn-scroll-bottom': bottomFab,
-      'btn-inspector-top': inspectorTop, 'btn-inspector-bottom': inspectorBottom,
     })[id],
     querySelectorAll: (selector) => selector === '[data-scroll-key^="reply-pre:"]' && reply ? [reply] : [],
   };
@@ -3769,7 +4396,7 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
       }),
     },
   });
-  const source = readFileSync(join(PLUGIN_ROOT, 'sidecars', 'panel', 'web', 'app.js'), 'utf8');
+  const source = panelSource();
   runInNewContext(source, { document, window, URL, URLSearchParams, performance, setInterval: (cb) => { poll = cb; } });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const grow = async () => {
@@ -3842,7 +4469,7 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
   assert.equal(topFab.hidden, false);
   assert.equal(bottomFab.hidden, false);
 
-  inspectorBottom.dispatchEvent(new Event('click'));
+  bottomFab.dispatchEvent(new Event('click'));
   assertFollowing();
   await grow();
   assertFollowing();
@@ -3867,7 +4494,7 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
     assert.equal(topFab.hidden, true);
     assert.equal(bottomFab.hidden, false);
   };
-  inspectorTop.dispatchEvent(new Event('click'));
+  topFab.dispatchEvent(new Event('click'));
   assertAtTop();
   page.scrollHeight += 90;
   await grow();
@@ -3893,14 +4520,15 @@ test('Sidecar scroll buttons jump in both directions and preserve reading positi
 
   page.scrollHeight = page.clientHeight + 30;
   reply.scrollHeight = reply.clientHeight + 20;
-  inspectorBottom.dispatchEvent(new Event('click'));
-  inspectorTop.dispatchEvent(new Event('click'));
+  bottomFab.dispatchEvent(new Event('click'));
+  topFab.dispatchEvent(new Event('click'));
   await grow();
   assertAtTop();
 });
 
 test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to-end', async () => {
   await withTempDir(async (dataDir) => {
+    if (process.platform !== 'win32') chmodSync(dataDir, 0o755);
     const sampleFile = join(dataDir, 'sample.txt');
     writeFileSync(sampleFile, 'line1\nline2\nline3\n', 'utf8');
 
@@ -3992,6 +4620,13 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
       assert.equal(sliceRes.result.structuredContent.totalLines, 4);
       assert.match(sliceRes.result.structuredContent.content, /2: line2/);
 
+      const rawFile = join(dataDir, 'unmarked.txt');
+      writeFileSync(rawFile, Buffer.from('上上', 'utf16le').swap16());
+      const unmarked = await rpc(33, 'tools/call', { name: 'codex_read_slice',
+        arguments: { path: rawFile, encoding: 'utf-16be' } });
+      assert.equal(unmarked.result.structuredContent.content, '1: 上上');
+      assert.deepEqual(runParams.files.items.properties.encoding.enum, ['utf-8', 'utf-16le', 'utf-16be']);
+
       const modelsRes = await rpc(4, 'tools/call', {
         name: 'codex_models',
         arguments: { forceRefresh: true, conversationId: 'conv-test-1' },
@@ -4016,6 +4651,22 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
       });
       assert.equal(uiRes.result.structuredContent.sidecarLink, 'sidecar://agy-codex-bridge/panel/');
       assert.equal(uiRes.result.structuredContent.standaloneUrl, undefined);
+      const leasePath = join(dataDir, 'hub-lease.json');
+      const lease = readJson(leasePath);
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(dataDir).mode & 0o777, 0o700);
+        assert.equal(statSync(leasePath).mode & 0o777, 0o600);
+      }
+      const arm = await fetch(lease.url + '/api/access', {
+        method: 'POST', headers: { 'X-Bridge-Token': lease.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pendingNewConversation: true, enabled: true, windowId: 'wnd-A', workspacePath: dataDir }),
+      });
+      assert.equal(arm.status, 200);
+      for (const [id, wnd, enabled] of [[7, 'wnd-B', false], [8, 'wnd-A', true]]) {
+        const m = await rpc(id, 'tools/call', { name: 'codex_models',
+          arguments: { conversationId: 'cid-' + wnd, windowId: wnd, cwd: dataDir } });
+        assert.equal(m.result.structuredContent.codexAccess.enabled, enabled);
+      }
     } finally {
       child.stdin.end();
       await new Promise((r) => setTimeout(r, 400));
@@ -4035,5 +4686,1565 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
         } catch {}
       }
     }
+  });
+});
+
+async function until(predicate, timeout = 4000) {
+  const deadline = Date.now() + timeout;
+  while (!await predicate()) {
+    if (Date.now() > deadline) assert.fail('Timed out waiting for fixture state');
+    await delay(15);
+  }
+}
+
+function serverFrame(opcode, data, fin = true) {
+  const bytes = Buffer.from(data);
+  const header = Buffer.alloc(bytes.length < 126 ? 2 : bytes.length <= 65535 ? 4 : 10);
+  header[0] = (fin ? 128 : 0) | opcode;
+  header[1] = header.length === 2 ? bytes.length : header.length === 4 ? 126 : 127;
+  if (header.length === 4) header.writeUInt16BE(bytes.length, 2);
+  if (header.length === 10) header.writeBigUInt64BE(BigInt(bytes.length), 2);
+  return Buffer.concat([header, bytes]);
+}
+
+function onMaskedClientFrame(socket, handle) {
+  let buffer = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 2) {
+      const opcode = buffer[0] & 15;
+      const short = buffer[1] & 127;
+      assert.ok(buffer[1] & 128, 'every client frame, including pong and close, must be masked');
+      const header = short < 126 ? 2 : short === 126 ? 4 : 10;
+      if (buffer.length < header + 4) return;
+      const length = header === 2 ? short : header === 4 ? buffer.readUInt16BE(2) : Number(buffer.readBigUInt64BE(2));
+      if (buffer.length < header + 4 + length) return;
+      const payload = Buffer.from(buffer.subarray(header + 4, header + 4 + length));
+      for (let i = 0; i < length; i++) payload[i] ^= buffer[header + i % 4];
+      buffer = buffer.subarray(header + 4 + length);
+      handle(opcode, payload);
+    }
+  });
+}
+
+test('Node without WebSocket negotiates local CDP, masks requests and handles fragmented UTF-8, ping and extended lengths', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+  Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: undefined });
+  const server = createServer();
+  const pong = deferred();
+  const sockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    const valid = req.url !== '/bad-accept';
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${valid ? accept : 'wrong'}\r\n\r\n`);
+    onMaskedClientFrame(socket, (op, data) => {
+      if (op === 10) return pong.resolve(data.toString());
+      if (op === 8) return socket.end(serverFrame(8, data));
+      assert.equal(op, 1);
+      const msg = JSON.parse(data);
+      if (req.url === '/bad-frame') return socket.write(Buffer.from([0x89, 126, 0, 130]));
+      assert.equal(msg.method, 'Runtime.evaluate');
+      const bytes = Buffer.from(JSON.stringify({ id: msg.id, result: { echo: msg.params.text } }));
+      const split = bytes.indexOf(Buffer.from('界')) + 1;
+      const reply = Buffer.concat([serverFrame(1, bytes.subarray(0, split), false), serverFrame(9, 'test'), serverFrame(0, bytes.subarray(split))]);
+      socket.write(reply.subarray(0, 1));
+      setImmediate(() => socket.write(reply.subarray(1)));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = 'ws://127.0.0.1:' + server.address().port;
+  const cdp = new CdpSession(url + '/devtools/page/one');
+  try {
+    for (const size of [180, 70000]) {
+      const text = '界' + 'x'.repeat(size);
+      assert.deepEqual(await cdp._request('Runtime.evaluate', { text }, 2000), { echo: text });
+    }
+    assert.equal(await pong.promise, 'test');
+    await assert.rejects(new CdpSession(url + '/bad-accept').ensureConnected(), /handshake|closed/i);
+    await assert.rejects(new CdpSession(url + '/bad-frame')._request('test', {}, 1000), /closed|WebSocket/i);
+    assert.throws(() => new LoopbackWebSocket('ws://192.0.2.1:9222/'), /loopback/);
+  } finally {
+    cdp.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    if (original) Object.defineProperty(globalThis, 'WebSocket', original);
+    else delete globalThis.WebSocket;
+  }
+});
+
+test('doctor reports the authenticated Hub and actual capsule probe independently of a working CLI', async () => {
+  await withInstallerFixture(async ({ source, geminiDir }) => {
+    const dataDir = join(geminiDir, 'test-hub');
+    const hub = new CodexBridgeHub({ dataDir });
+    const server = new HttpBridgeServer({ hub });
+    await server.start();
+    const lease = { pid: process.pid, port: server.port, token: server.token };
+    writeFileSync(getBridgePaths(dataDir).leaseFile, JSON.stringify(lease));
+    const doctor = async () => (await promisify(execFile)(process.execPath, [join(source, 'scripts/install.mjs'), 'doctor'], {
+      windowsHide: true, env: { ...process.env, AGY_CODEX_DATA_DIR: dataDir, CODEX_BIN: process.execPath, ANTIGRAVITY_GEMINI_DIR: geminiDir },
+    })).stdout;
+    try {
+      hub.capsuleHealth = () => ({ injectable: false, reason: '未发现可注入的 AGY 主窗口' });
+      await assert.rejects(doctor(), (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stdout, /Codex CLI 可执行 · 是[\s\S]*Hub 可达 · 是[\s\S]*胶囊可注入（WebSocket\/CDP） · 否 · 未发现/);
+        assert.doesNotMatch(error.stdout, /All checks passed/);
+        return true;
+      });
+      hub.capsuleHealth = () => ({ injectable: true, reason: '控制器已验证' });
+      assert.match(await doctor(), /胶囊可注入（WebSocket\/CDP） · 是 · 控制器已验证/);
+    } finally {
+      await server.stop();
+      await hub.shutdown();
+    }
+  });
+});
+
+test('app-server generations wait for exit, back off and isolate late stdout, error, exit and close', async () => {
+  const children = [];
+  const launches = [];
+  let nextRequest;
+  const client = new CodexAppClient({ spawnProcess() {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null });
+    children.push(child);
+    launches.push(Date.now());
+    child.stdin.on('data', (line) => {
+      const req = JSON.parse(line);
+      if (req.method === 'initialize') {
+        const payload = children.length === 1 ? { error: { message: 'fixture initialization failed' } } : { result: {} };
+        child.stdout.write(JSON.stringify({ id: req.id, ...payload }) + '\n');
+      } else if (req.id) nextRequest = req;
+    });
+    return child;
+  } });
+  const reportExit = (child) => { child.exitCode = 0; child.emit('exit', 0, null); };
+  let disconnects = 0;
+  client.on('disconnected', () => disconnects++);
+  const ready = client.ensureStarted();
+  await until(() => children[0]?.stdin.writableEnded);
+  assert.equal(children.length, 1);
+  reportExit(children[0]);
+  await ready;
+  assert.ok(launches[1] - launches[0] >= 100, 'failed initialization has a retry delay');
+  const old = children[1];
+  const lostRequest = client.request('test/old');
+  await until(() => nextRequest?.method === 'test/old');
+  old.stdout.write('{"id":2,"result":');
+  old.emit('error', new Error('fixture pipe closed'));
+  await assert.rejects(lostRequest, /fixture pipe closed/);
+  const pending = client.request('test/new');
+  await until(() => old.stdin.writableEnded);
+  assert.equal(children.length, 2);
+  reportExit(old);
+  await until(() => nextRequest?.method === 'test/new');
+  const current = children[2];
+  const id = nextRequest.id;
+  try {
+    old.stdout.write('"late"}\n');
+    old.emit('error', new Error('late error'));
+    old.emit('close', 1, null);
+    old.emit('exit', 1, null);
+    assert.equal(client.isRunning, true);
+    current.stdout.write(JSON.stringify({ id, result: 'current' }) + '\n');
+    assert.equal(await pending, 'current');
+    assert.equal(disconnects, 1);
+  } finally {
+    reportExit(current);
+    await client.shutdown();
+  }
+});
+
+test('IDE reload reattaches to the original job and daemon exits only after the finished job has had its grace period', async () => {
+  await withTempDir(async (dataDir) => {
+    const grace = 360;
+    const client = new HubClient({ role: 'reload-before', dataDir });
+    const after = new HubClient({ role: 'reload-after', dataDir });
+    after.unregisterClient();
+    writeFileSync(join(dataDir, 'app-server'), `
+      const { createInterface } = require('node:readline');
+      const { existsSync } = require('node:fs');
+      const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
+      createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) return;
+        let result = {};
+        if (method === 'model/list') result = { data: [] };
+        if (method === 'thread/start') result = { thread: { id: 'reload-thread' } };
+        if (method === 'turn/start') {
+          result = { turn: { id: 'reload-turn' } };
+          const timer = setInterval(() => {
+            if (!existsSync('finish-turn')) return;
+            clearInterval(timer);
+            send({ method: 'turn/completed', params: { threadId: 'reload-thread', turn: { id: 'reload-turn', status: 'completed' } } });
+          }, 12);
+        }
+        send({ id, result });
+      });
+    `);
+    const daemon = spawn(process.execPath, [join(PLUGIN_ROOT, 'bridge-daemon.mjs')], {
+      cwd: dataDir, windowsHide: true, stdio: 'ignore', env: { ...process.env, CODEX_BIN: process.execPath,
+        AGY_CODEX_DISABLE_CDP: '1', AGY_CODEX_DATA_DIR: dataDir, AGY_CODEX_RECONNECT_GRACE_MS: String(grace) },
+    });
+    const exited = once(daemon, 'exit');
+    const paths = getBridgePaths(dataDir);
+    const abort = new AbortController();
+    try {
+      await until(() => existsSync(paths.leaseFile));
+      const lease = await client.ensureHub();
+      assert.equal(lease.pid, daemon.pid);
+      const post = (path, body) => client.callApi(path, { method: 'POST', body });
+      await post('/api/client-heartbeat', { pid: process.pid });
+      await post('/api/settings', { conversationId: 'reload', conversationState: { enabled: true, sandbox: 'read-only' } });
+      const run = fetch(lease.url + '/api/run', { method: 'POST', signal: abort.signal,
+        headers: { 'X-Bridge-Token': lease.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversationId: 'reload', cwd: dataDir, prompt: 'Reload fixture' }) }).catch((e) => e);
+      let jobId;
+      await until(async () => {
+        const state = await client.callApi('/api/state?conversationId=reload');
+        jobId = state.activeJobs.find((j) => j.threadId === 'reload-thread')?.jobId;
+        return jobId;
+      });
+      abort.abort();
+      await run;
+      client.unregisterClient();
+      await delay(grace * 2);
+      assert.equal(daemon.exitCode, null, 'an active job keeps the daemon alive without a registered client');
+      const reattached = await after.ensureHub();
+      assert.equal(reattached.pid, lease.pid);
+      assert.equal((await after.callApi('/api/job?id=' + jobId)).job.status, 'running');
+      const wait = after.callApi('/api/wait', { method: 'POST', body: { jobId, waitSec: 5 } });
+      await until(() => existsSync(after.clientFile));
+      after.unregisterClient();
+      await delay(grace + 50);
+      writeFileSync(join(dataDir, 'finish-turn'), '');
+      const finished = await wait;
+      assert.equal(finished.status, 'completed');
+      assert.equal(finished.jobId, jobId);
+      await delay(grace / 2);
+      assert.equal(daemon.exitCode, null, 'a completed job also gets a reconnect window');
+      await until(() => daemon.exitCode !== null);
+      assert.deepEqual(await exited, [0, null]);
+      assert.equal(existsSync(paths.leaseFile), false);
+    } finally {
+      abort.abort();
+      client.unregisterClient();
+      after.unregisterClient();
+      if (daemon.exitCode === null && !daemon.signalCode) daemon.kill();
+      await exited;
+    }
+  });
+});
+
+function gitWorkspace(cwd, tracked) {
+  mkdirSync(cwd);
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  git('init', '--quiet', '--template=');
+  git('config', 'core.autocrlf', 'false');
+  for (const [file, contents] of Object.entries(tracked)) writeFileSync(join(cwd, file), contents);
+  git('add', '.');
+  git('-c', 'user.name=Bridge Test', '-c', 'user.email=bridge@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Fixture');
+  return git;
+}
+
+test('overlapping windows keep their own reported changes while both workspace snapshots see both edits', async (t) => {
+  await withTempDir(async (dir) => {
+    const cwd = join(dir, 'repo');
+    gitWorkspace(cwd, { 'first.txt': 'before\n', 'second.txt': 'before\n' });
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    let count = 0;
+    const started = [];
+    mockJobRpc(t, hub, async (method, params) => {
+      if (method === 'thread/start') return { thread: { id: 'thread-' + ++count } };
+      if (method === 'turn/start') { started.push(params.threadId); return { turn: { id: 'turn-' + params.threadId } }; }
+      throw new Error(method);
+    });
+    const jobs = [];
+    try {
+      for (const cid of ['first', 'second']) {
+        await hub.updateConversationState(cid, { enabled: true, sandbox: 'workspace-write' });
+        jobs.push(hub.startAndWaitJob({ conversationId: cid, cwd, prompt: cid }));
+        await until(() => started.length === jobs.length);
+      }
+      const notify = (i, method, params) => hub.client.emit('notification', {
+        method, params: { threadId: started[i], turnId: 'turn-' + started[i], ...params },
+      });
+      const patch = '@@ -1 +1 @@\n-before\n+after\n';
+      for (const [i, name] of ['first.txt', 'second.txt'].entries()) {
+        writeFileSync(join(cwd, name), 'after\n');
+        if (i === 0) notify(i, 'turn/diff/updated', { diff: `diff --git a/${name} b/${name}\n${patch}` });
+        else notify(i, 'item/completed', { item: { id: 'file-1', type: 'fileChange', changes: [{ path: name, kind: { type: 'update' }, diff: patch }] } });
+      }
+      for (const threadId of started) completeTestTurn(hub, threadId, 'turn-' + threadId);
+      for (const [i, result] of (await Promise.all(jobs)).entries()) {
+        const job = new BridgeStore(dir).getJob(result.jobId);
+        const own = ['first.txt', 'second.txt'][i];
+        assert.equal(job.status, 'completed');
+        assert.deepEqual(job.turnChanges.map(({ path, status }) => ({ path, status })), [{ path: own, status: 'M' }]);
+        assert.deepEqual(result.changedFiles, [{ path: own, status: 'M' }]);
+        assert.deepEqual(job.workspaceChanges.map((f) => f.path).sort(), ['first.txt', 'second.txt']);
+        assert.match(job.diffText, /\+after/);
+        assert.equal(job.diffTruncated, false);
+      }
+    } finally {
+      hub.client.emit('disconnected');
+      await Promise.allSettled(jobs);
+      await hub.shutdown();
+    }
+  });
+});
+
+test('Git snapshots see same-size dirty edits, staged-only, untracked, rename and delete without assigning them to the turn', async (t) => {
+  await withTempDir(async (dir) => {
+    const cwd = join(dir, 'repo');
+    const git = gitWorkspace(cwd, { 'dirty.txt': 'baseline', 'staged.txt': 'baseline', 'deleted.txt': 'delete', 'old.txt': 'rename', 'unchanged.txt': 'keep' });
+    const stableTime = new Date(1700000000000);
+    for (const name of ['dirty.txt', 'unchanged.txt']) {
+      writeFileSync(join(cwd, name), '0000');
+      utimesSync(join(cwd, name), stableTime, stableTime);
+    }
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    mockJobRpc(t, hub, async (method, params) => {
+      if (method === 'thread/start') return { thread: { id: 'changes' } };
+      if (method === 'turn/start') {
+        writeFileSync(join(cwd, 'dirty.txt'), '1111');
+        utimesSync(join(cwd, 'dirty.txt'), stableTime, stableTime);
+        writeFileSync(join(cwd, 'staged.txt'), 'staged');
+        git('add', 'staged.txt');
+        git('mv', 'old.txt', '新.txt');
+        git('rm', '--quiet', 'deleted.txt');
+        writeFileSync(join(cwd, 'untracked.txt'), 'new');
+        return completeTestTurn(hub, params.threadId, 'turn');
+      }
+      throw new Error(method);
+    });
+    try {
+      await hub.updateConversationState('git', { enabled: true, sandbox: 'workspace-write' });
+      const job = await hub.startAndWaitJob({ conversationId: 'git', cwd, prompt: 'observe changes' });
+      assert.deepEqual(job.turnChanges, []);
+      assert.deepEqual(Object.fromEntries(job.workspaceChanges.map((f) => [f.path, f.status])), {
+        'dirty.txt': 'M', 'staged.txt': 'M', 'untracked.txt': 'A', '新.txt': 'R', 'deleted.txt': 'D',
+      });
+      assert.equal(job.workspaceChanges.find((f) => f.status === 'R').from, 'old.txt');
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('diff preview retains full file metadata past the cut, reports truncation on copy and preserves per-file expansion and wrapping', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, conversationId, notify, finish }) => {
+    const head = 'diff --git a/one b/one\nnew file mode 100644\n--- /dev/null\n+++ b/one\n@@ -0,0 +1 @@\n+';
+    const exact = head + 'x'.repeat(64000 - head.length);
+    notify(10, 'turn/diff/updated', { diff: exact });
+    assert.equal(hub.getJobDetail(jobId).diffTruncated, false, 'reaching the limit exactly preserves a complete preview');
+    notify(20, 'turn/diff/updated', { diff: exact + '\ndiff --git a/old b/new\nrename from old\nrename to new\n' });
+    await finish(100);
+    const job = hub.getJobDetail(jobId);
+    assert.deepEqual(job.turnChanges, [{ path: 'one', status: 'A', added: 1, removed: 0 }, { path: 'new', status: 'R', from: 'old' }]);
+    assert.equal(job.diffText.length, 64000);
+    assert.equal(job.diffTruncated, true);
+    const panel = mountSidecarFixture(hub, conversationId);
+    await panel.flush();
+    const slot = panel.node('mon-inspector-slot');
+    panel.node('diff-preview-toggle').dispatchEvent(new Event('click'));
+    assert.match(slot.innerHTML, /本轮报告的改动[\s\S]*Diff 预览已截断/);
+    assert.match(slot.innerHTML, /old → new/);
+    assert.match(slot.innerHTML, /\+1 \/ −0/);
+    assert.equal(slot.querySelector('[data-diff-file]').getAttribute('aria-expanded'), 'false');
+    slot.querySelector('[data-diff-file]').dispatchEvent(new Event('click'));
+    panel.node('diff-wrap').dispatchEvent(new Event('click'));
+    assert.match(slot.innerHTML, /class="diff-body no-wrap"/);
+    slot.querySelector('[data-copy-diff-all]').dispatchEvent(new Event('click'));
+    await panel.flush();
+    assert.equal(panel.copied[0], exact);
+    assert.match(panel.node('toast-box').textContent, /已截断/);
+  });
+});
+
+test('usage scopes persist fresh turns, resumed deltas and baseline-free thread totals without inventing a first speed sample', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const usage = (i, c, o) => ({ inputTokens: i, cachedInputTokens: c, outputTokens: o, reasoningOutputTokens: 0, totalTokens: i + o });
+    const first = usage(100, 60, 10), second = usage(30, 20, 3), total = usage(130, 80, 13);
+    let baseline, observed;
+    mockJobRpc(t, hub, async (method, params) => {
+      if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: params.threadId || 'fresh', tokenUsage: { total: baseline } } };
+      if (method !== 'turn/start') throw new Error(method);
+      const threadId = params.threadId, turnId = 't-' + threadId;
+      setImmediate(() => {
+        const notify = (raw) => hub.client.emit('notification', { method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: raw } });
+        notify({ total: first });
+        const live = hub.store.listActiveJobs()[0];
+        observed = { scopes: live.tokenUsageScopes, speed: live.speed };
+        notify({ last: second, total });
+        notify({ last: second, total });
+        completeTestTurn(hub, threadId, turnId);
+      });
+      return { turn: { id: turnId } };
+    });
+    try {
+      await hub.updateConversationState('usage', { enabled: true, sandbox: 'read-only' });
+      for (const tid of [null, 'resumed-known', 'resumed-unknown']) {
+        baseline = tid === 'resumed-known' ? usage(90, 55, 8) : null;
+        const result = await hub.startAndWaitJob({ conversationId: 'usage', threadId: tid, cwd: dir, prompt: 'usage' });
+        assert.equal(result.status, 'completed');
+        const scopes = new BridgeStore(dir).getJob(result.jobId).tokenUsageScopes;
+        assert.deepEqual(scopes.step, second);
+        assert.deepEqual(scopes.threadTotal, total);
+        assert.deepEqual(scopes.turnDelta, !tid ? total : baseline ? usage(40, 25, 5) : null);
+        assert.deepEqual(hub.store.listConversationHistory('usage')[0].tokenUsageScopes, scopes);
+        if (tid === 'resumed-unknown') {
+          assert.equal(observed.scopes.turnDelta, null);
+          assert.equal(observed.scopes.step, null);
+          assert.equal(observed.speed, null);
+          const panel = mountSidecarFixture(hub, 'usage');
+          await panel.flush();
+          assert.match(panel.node('mon-inspector-slot').innerHTML, /线程累计 · Tokens: 输入 130/);
+          assert.doesNotMatch(panel.node('mon-inspector-slot').innerHTML, /本轮增量/);
+        }
+      }
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('monitor keeps the composing textarea and just one live reply, then puts final output and changes before a per-job timeline', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, conversationId, notify, finish }) => {
+    const panel = mountSidecarFixture(hub, conversationId);
+    const html = () => panel.node('mon-inspector-slot').innerHTML;
+    await panel.flush();
+    assert.match(html(), /实时回复 \(0 字\)[\s\S]*等待 Codex 响应/);
+    assert.doesNotMatch(html(), /Codex 最终回复|执行时间线/);
+    const draft = panel.node('wb-steer-input');
+    draft.focus();
+    draft.value = '拼音组合中';
+    draft.dispatchEvent(new Event('compositionstart'));
+    hub.store.appendStep(jobId, 'command', '检查文件');
+    notify(500, 'item/agentMessage/delta', { itemId: 'reply', delta: '唯一实时正文' });
+    hub.store.appendStep(jobId, 'reasoning', '思考片段');
+    await panel.poll();
+    assert.equal(panel.node('wb-steer-input'), draft);
+    assert.equal(draft.value, '拼音组合中');
+    assert.equal(panel.node('live-action').textContent, '检查文件');
+    assert.ok(panel.node('btn-job-cancel'));
+    assert.equal(html().split('唯一实时正文').length - 1, 1);
+    assert.match(html(), /实时回复 \(6 字\)/);
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', isComposing: true });
+    draft.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+    notify(620, 'turn/diff/updated', { diff: 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n' });
+    await finish(720);
+    await panel.poll();
+    const key = 'timeline:' + jobId;
+    const timelineTag = () => html().match(new RegExp('data-detail-key="' + key + '"[^>]*>'))?.[0];
+    assert.ok(html().indexOf('Codex 最终回复') < html().indexOf('本轮报告的改动'));
+    assert.ok(html().indexOf('本轮报告的改动') < html().indexOf('执行时间线'));
+    assert.doesNotMatch(timelineTag(), /\bopen\b/);
+    assert.equal(panel.node('wb-steer-input'), null);
+    for (const open of [true, false]) {
+      const toggle = new Event('toggle');
+      Object.defineProperty(toggle, 'target', { value: { tagName: 'DETAILS', getAttribute: () => key, open } });
+      panel.node('app').dispatchEvent(toggle);
+      await panel.showTab('history');
+      await panel.showTab('monitor');
+      assert.equal(/\bopen\b/.test(timelineTag()), open);
+    }
+  });
+});
+
+test('Sidecar retries initial connection and detail errors, marks offline snapshots and renders neutral local-time cancellation', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const realState = hub.getState.bind(hub);
+    let offline = true;
+    t.mock.method(hub, 'getState', (...args) => {
+      if (offline) throw new Error('fixture offline');
+      return realState(...args);
+    });
+    const panel = mountSidecarFixture(hub, 'status');
+    const { node } = panel;
+    try {
+      assert.equal(node('top-sub').textContent, '正在连接');
+      await panel.flush();
+      assert.equal(node('top-sub').textContent, '连接失败 · 点击重试');
+      assert.match(node('tab-content').innerHTML, /此窗口的任务记录尚未载入/);
+      assert.equal(node('btn-toggle-codex'), null);
+      offline = false;
+      node('top-sub').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.match(node('top-sub').textContent, /上次更新于 \d{2}:\d{2}:\d{2}/);
+      assert.match(node('mon-inspector-slot').innerHTML, /开启顶部开关后即可委派 Codex/);
+      await hub.updateConversationState('status', { enabled: true });
+      await panel.poll();
+      assert.match(node('mon-inspector-slot').innerHTML, /已开启，可直接在对话中指派工程任务/);
+      offline = true;
+      await panel.poll();
+      assert.match(node('top-sub').textContent, /离线旧快照 · 上次更新于 .*点击重试/);
+      assert.match(node('mon-inspector-slot').innerHTML, /已开启，可直接/);
+      offline = false;
+      hub.store.createJob({ jobId: 'status-job', conversationId: 'status', cwd: dir, prompt: 'detail' });
+      hub.store.appendStep('status-job', 'control', '主动中止');
+      hub.store.finishJob('status-job', { status: 'cancelled', error: 'cancel reason', responseText: '已有部分正文' });
+      const failure = t.mock.method(hub, 'getJobDetail', () => { throw new Error('fixture detail unavailable'); });
+      await panel.poll();
+      assert.match(node('mon-inspector-slot').innerHTML, /任务详情加载失败.*fixture detail unavailable/);
+      failure.mock.restore();
+      node('retry-detail').dispatchEvent(new Event('click'));
+      await panel.flush();
+      const detail = node('mon-inspector-slot').innerHTML;
+      assert.match(detail, /badge neutral">已中止/);
+      assert.match(detail, /已有部分正文/);
+      assert.doesNotMatch(detail, /job-error-banner|任务详情加载失败|\d{4}-\d\d-\d\dT\d\d:\d\d:/);
+      await panel.showTab('history');
+      assert.match(node('hist-list-slot').innerHTML, /badge neutral">已中止/);
+      assert.match(node('hist-list-slot').innerHTML, /\d\d:\d\d:\d\d/);
+      assert.doesNotMatch(node('hist-list-slot').innerHTML, /data-thread-action|badge fail/);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('capsule measures shared topbar space, retains quota alerts and only animates the running conversation', () => {
+  const { menuBar, byId, add, load, tick } = createCapsuleWindow();
+  menuBar.clientWidth = 420;
+  const overlay = load();
+  const peer = add('agy-another-plugin', byId('agy-bridge-topbar-slot'));
+  const shadow = byId('agy-codex-bridge-capsule').shadowRoot;
+  const root = shadow.getElementById('root');
+  const state = overlay.getState();
+  const own = { ...state, conversationStates: { current: { enabled: true } }, quota: {
+    primary: { remainingPercent: 90 }, secondary: { remainingPercent: 4 } },
+    activeJobs: [{ conversationId: 'other', phase: 'running_command' }, { conversationId: 'current', windowId: 'another-window', phase: 'running_command' }] };
+  try {
+    overlay.updateState(own);
+    for (const [width, expected] of [[0, 'full'], [100, 'compact'], [160, 'small'], [250, 'minimal']]) {
+      peer.getBoundingClientRect = () => ({ width });
+      tick(1500);
+      assert.equal(root.getAttribute('data-fit'), expected);
+      assert.match(root.innerHTML, /pill-quota is-warning">[^<]*4%!/);
+      assert.match(root.innerHTML, /<button[^>]*role="switch"[^>]*aria-checked="true"/);
+      assert.doesNotMatch(root.innerHTML, /class="pill-wrap[^"]*\brunning/);
+      assert.ok(shadow.getElementById('cap-btn'));
+    }
+    overlay.updateState({ ...own, activeJobs: [{ conversationId: 'current', phase: 'running_command' }] });
+    assert.match(root.innerHTML, /class="pill-wrap[^"]*\brunning/);
+    assert.equal(shadow.getElementById('cap-activity').textContent, '执行命令');
+    const css = readFileSync(join(PLUGIN_ROOT, 'sidecars/panel/overlay-client.js'), 'utf8');
+    assert.match(css, /data-fit="compact"[\s\S]*?\.pill-quota:not\(\.is-warning\)/);
+    assert.match(css, /\.pill-wrap\.running \.pill-switch::before[^}]*animation: cap-breathe/);
+    assert.doesNotMatch(css, /right:\s*108px|\.pill-switch\.is-on::before[^}]*animation:/);
+  } finally { overlay.dispose(); }
+});
+
+test('history exposes real global and per-conversation cursors, page 51, debounced search ordering and scoped read/fork actions', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const api = new HttpBridgeServer({ hub });
+    const cid = 'many-rows';
+    const workspace = join(dir, 'workspace');
+    for (const [id, count] of [[cid, 87], ['other-history', 3]]) {
+      hub.store.updateConversationState(id, { workspacePath: workspace });
+      const rows = Array.from({ length: count }, (_, i) => ({
+        jobId: id + '-' + i, threadId: 'thread-' + id + i, status: 'completed',
+        conversationId: id, cwd: workspace, promptPreview: i === 0 ? 'unique-oldest' : 'ordinary',
+        finishedAt: new Date(1700000000000 + i * 1000).toISOString(),
+      }));
+      writeFileSync(getConversationStoragePaths(dir, id).historyFile, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    }
+    const originalThread = 'thread-' + cid + '0';
+    hub.store.saveThreadMeta(originalThread, { cwd: workspace, conversationId: cid });
+    const read = t.mock.method(hub.client, 'readThread', async () => ({ thread: { id: originalThread, cwd: workspace } }));
+    const fork = t.mock.method(hub.client, 'forkThread', async () => ({ thread: { id: 'forked-fixture' } }));
+    const realState = hub.getState.bind(hub);
+    const earlier = deferred();
+    const calls = [];
+    t.mock.method(hub, 'getState', async (opts) => {
+      calls.push(opts.search);
+      if (opts.search === 'old-query') return earlier.promise;
+      return realState(opts);
+    });
+    try {
+      const state = await api.dispatchApi('GET', '/api/state', { conversationId: cid, limit: 50 });
+      assert.equal(state.totalCount, 90);
+      assert.deepEqual(state.conversationHistoryCursor, { totalCount: 87, hasMore: true, nextOffset: 50 });
+      const second = await api.dispatchApi('GET', '/api/history', { conversationId: cid, limit: 50, offset: 50 });
+      assert.deepEqual([second.history.length, second.totalCount, second.nextOffset, second.hasMore], [37, 87, null, false]);
+      assert.equal(second.history[0].jobId, cid + '-36');
+      const globalPage = await api.dispatchApi('GET', '/api/history', { limit: 50, offset: 50 });
+      assert.equal(globalPage.history.length, 40);
+      assert.equal(new Set([...state.history, ...globalPage.history].map((r) => r.jobId)).size, 90);
+      const panel = mountSidecarFixture(hub, cid);
+      await panel.flush(); await panel.showTab('history');
+      const list = panel.node('hist-list-slot');
+      const click = async (selector, button) => {
+        assert.ok(button, 'action exists: ' + selector);
+        const event = new Event('click');
+        Object.defineProperty(event, 'target', { value: { closest: (sel) => sel === selector ? button : null } });
+        list.dispatchEvent(event);
+        await panel.flush();
+      };
+      assert.match(list.innerHTML, /已载入 50 \/ 87/);
+      assert.doesNotMatch(list.innerHTML, /data-hist-id="many-rows-36"/);
+      await click('[data-history-more]', list.querySelector('[data-history-more]'));
+      await panel.poll();
+      assert.match(list.innerHTML, /已载入 87 \/ 87/);
+      assert.match(list.innerHTML, /data-hist-id="many-rows-36"/);
+      const action = (key) => click('[data-thread-action]', list.querySelectorAll('[data-thread-action]')
+        .find((btn) => btn.getAttribute('data-thread-action') === key && btn.getAttribute('data-job') === cid + '-0'));
+      await action('read');
+      assert.deepEqual(read.mock.calls[0].arguments, [{ threadId: originalThread, includeTurns: true }]);
+      await action('copy');
+      assert.ok(panel.copied.at(-1).includes(workspace) && panel.copied.at(-1).includes(originalThread));
+      await action('fork');
+      assert.deepEqual(fork.mock.calls[0].arguments, [{ threadId: originalThread, cwd: workspace }]);
+      assert.match(list.innerHTML, /已创建分支[\s\S]*threadId forked-fixture/);
+      await action('copy');
+      assert.ok(panel.copied.at(-1).includes(workspace) && panel.copied.at(-1).includes('forked-fixture'));
+      assert.equal(hub.store.getThreads()['forked-fixture'].conversationId, cid);
+      const field = panel.node('hist-search');
+      assert.equal(field.getAttribute('placeholder'), '搜索摘要与目录');
+      const input = (value) => { field.value = value; field.dispatchEvent(new Event('input')); };
+      const previousCount = calls.length;
+      input('o'); input('old'); input('old-query');
+      await panel.poll();
+      assert.equal(calls.length, previousCount);
+      await panel.tick(220);
+      assert.deepEqual(calls.slice(previousCount), ['old-query']);
+      input('unique-oldest');
+      await panel.tick(220);
+      assert.match(list.innerHTML, /已载入 1 \/ 1/);
+      assert.doesNotMatch(list.innerHTML, /data-hist-id="many-rows-86"/);
+      earlier.reject(new Error('stale request failed'));
+      await panel.flush();
+      assert.doesNotMatch(panel.node('top-sub').textContent, /离线|失败/);
+      assert.match(list.innerHTML, /unique-oldest/);
+      const byDirectory = await api.dispatchApi('GET', '/api/history', { conversationId: cid, search: workspace, offset: 86 });
+      assert.equal(byDirectory.history[0].jobId, cid + '-0');
+      assert.equal(byDirectory.totalCount, 87);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('welcome config is folded and scoped, follows the first SPA conversation or MCP run once, and leaves global defaults intact', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const a = 'w-' + '1'.repeat(32), b = 'w-' + '2'.repeat(32);
+    const api = new HttpBridgeServer({ hub });
+    const requests = [];
+    mockJobRpc(t, hub, async (method, params) => {
+      requests.push([method, params]);
+      if (method === 'thread/start') return { thread: { id: 'draft-first-thread' } };
+      if (method !== 'turn/start') throw new Error(method);
+      setImmediate(() => completeTestTurn(hub, params.threadId, 'draft-turn'));
+      return { turn: { id: 'draft-turn' } };
+    });
+    hub._modelsCache = [{ id: 'draft-a', supportedReasoningEfforts: ['high'] }, { id: 'draft-b', supportedReasoningEfforts: ['low'] }];
+    const initial = hub.store.getSettings();
+    const panel = mountSidecarFixture(hub, '', { parent: { __AGYCodexBridgeWindowId: a } });
+    try {
+      await panel.flush();
+      assert.match(panel.node('mon-control-slot').innerHTML, /class="draft-config"[^>]*>\s*<summary>本次配置/);
+      assert.doesNotMatch(panel.node('mon-control-slot').innerHTML, /class="draft-config"[^>]*\bopen\b/);
+      for (const [id, value] of [['draft-model', 'draft-a'], ['draft-effort', 'high'], ['draft-sandbox', 'read-only']]) {
+        const select = panel.node(id); select.value = value; select.dispatchEvent(new Event('change'));
+      }
+      await panel.flush();
+      const configA = { model: 'draft-a', reasoningEffort: 'high', sandbox: 'read-only' };
+      const configB = { model: 'draft-b', reasoningEffort: 'low', sandbox: 'read-only' };
+      assert.deepEqual(hub.getDraftState(a).pendingNewAccess[a].config, configA);
+      await hub.getState({ windowId: b, workspacePath: dir });
+      await api.dispatchApi('POST', '/api/settings', {}, { windowId: b, workspacePath: dir, draftConfig: configB });
+      await assert.rejects(api.dispatchApi('POST', '/api/settings', {}, { windowId: b, draftConfig: { enabled: true } }), { statusCode: 400 });
+      await assert.rejects(api.dispatchApi('POST', '/api/settings', {}, { windowId: b, draftConfig: { sandbox: 'unexpected' } }), { statusCode: 400 });
+      assert.deepEqual(Object.keys(hub.getDraftState(a).pendingNewAccess), [a]);
+      for (const enabled of [true, false, true]) hub.setConversationAccess({ windowId: b, pendingNewConversation: true, enabled });
+      assert.deepEqual(hub.getDraftState(b).pendingNewAccess[b].config, configB);
+      panel.window.sidecar.conversationId = 'first-a';
+      await panel.poll();
+      const savedA = hub.store.getConversationState('first-a');
+      for (const key of Object.keys(configA)) assert.equal(savedA[key], configA[key]);
+      assert.equal(savedA.enabled, null);
+      assert.deepEqual(hub.getDraftState(a).pendingNewAccess, {});
+      await assert.rejects(api.dispatchApi('POST', '/api/settings', {}, { windowId: a, draftConfig: configB }), { statusCode: 409 });
+      const first = await hub.startAndWaitJob({ conversationId: 'first-b', windowId: b, cwd: dir, prompt: 'use first-turn draft' });
+      assert.equal(first.status, 'completed');
+      const start = requests.find(([method]) => method === 'thread/start')[1];
+      assert.equal(start.model, configB.model);
+      assert.deepEqual(start.config, { model_reasoning_effort: 'low' });
+      assert.equal(start.sandbox, 'read-only');
+      assert.equal(requests.find(([method]) => method === 'turn/start')[1].effort, 'low');
+      assert.deepEqual(hub.getDraftState(b).pendingNewAccess, {});
+      const next = await hub.getState({ conversationId: 'second-b', windowId: b, workspacePath: dir });
+      assert.equal(next.conversationState.model, null);
+      assert.equal(next.codexAccess.enabled, initial.defaultCodexEnabled);
+      assert.deepEqual(hub.store.getSettings(), initial);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('unsupported automatic efforts never reach app-server and fallback is recorded for explicit and server-selected models', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const requests = [];
+    mockJobRpc(t, hub, async (method, params) => {
+      requests.push([method, params]);
+      if (method === 'thread/start') return { thread: { id: 'effort-thread' }, model: params.model || 'ultra-only' };
+      if (method !== 'turn/start') throw new Error(method);
+      setImmediate(() => completeTestTurn(hub, params.threadId, 'effort-turn'));
+      return { turn: { id: 'effort-turn' } };
+    });
+    hub._configDefaults = { model: null, model_reasoning_effort: null };
+    hub._modelsCache = [{ id: 'ultra-only', supportedReasoningEfforts: ['ultra'], defaultReasoningEffort: 'ultra' }];
+    const run = (options = {}) => hub.startAndWaitJob({ conversationId: 'effort', cwd: dir, prompt: 'try effort', ...options });
+    try {
+      await hub.updateConversationState('effort', { enabled: true, sandbox: 'read-only', model: 'ultra-only', reasoningEffort: AGENT_AUTO });
+      await assert.rejects(run(), (err) => err.statusCode === 422 && /ultra-only.*max/.test(err.message));
+      assert.equal(requests.length, 0);
+      await hub.updateConversationState('effort', { model: AGENT_AUTO });
+      await assert.rejects(run({ model: 'ultra-only' }), { statusCode: 422 });
+      assert.equal(requests.length, 0);
+      hub._modelsCache.push({ id: 'compatible', supportedReasoningEfforts: ['low'] });
+      for (const options of [{ model: 'ultra-only' }, {}]) {
+        requests.length = 0;
+        const result = await run(options);
+        assert.equal(result.status, 'completed');
+        const thread = requests.find(([method]) => method === 'thread/start')[1];
+        if (options.model) assert.equal(thread.model, 'compatible');
+        else assert.equal(thread.config, undefined);
+        const turn = requests.find(([method]) => method === 'turn/start')[1];
+        assert.deepEqual([turn.model, turn.effort], ['compatible', 'low']);
+        assert.match(hub.getJobDetail(result.jobId).modelFallbackReason, /ultra-only.*compatible/);
+      }
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('binding a provisional panel merges per-field welcome edits with newer capsule toggles and honors explicit resets', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    try {
+      for (const i of [1, 2]) {
+        const panel = 'panel-draft-' + i;
+        const windowId = 'w-' + String(i).repeat(32);
+        await hub.getState({ windowId: panel, workspacePath: dir });
+        await hub.getState({ windowId, workspacePath: dir });
+        const set = (id, patch) => hub.updateWelcomeConfig({ windowId: id, workspacePath: dir, draftConfig: patch });
+        const toggle = (id, enabled) => hub.setConversationAccess({ windowId: id, pendingNewConversation: true, enabled, workspacePath: dir });
+        toggle(panel, true);
+        set(panel, { model: 'draft-model', reasoningEffort: 'high' });
+        set(windowId, { reasoningEffort: 'low' });
+        if (i === 1) toggle(windowId, false);
+        else set(panel, { reasoningEffort: null });
+        hub.bindPanelWindow(panel, windowId);
+        const newState = await hub.getState({ conversationId: 'bound-' + i, windowId, workspacePath: dir });
+        assert.equal(newState.conversationState.model, 'draft-model');
+        assert.equal(newState.conversationState.reasoningEffort, i === 1 ? 'low' : null);
+        assert.equal(newState.codexAccess.enabled, i === 2);
+        assert.deepEqual(hub.getPendingNewAccessMap(), {});
+      }
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('final token snapshots keep absent counters unknown and update the archive; repeated per-file patches share a single index entry', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, conversationId, notify, finish }) => {
+    notify(500, 'thread/tokenUsage/updated', { tokenUsage: { total: { outputTokens: 5 } } });
+    const partial = hub.store.getJob(jobId).tokenUsageScopes;
+    assert.equal(partial.turnDelta.inputTokens, null);
+    assert.equal(partial.turnDelta.cachedInputTokens, null);
+    const patch = 'diff --git a/repeated b/repeated\n@@ -1 +1 @@\n-old\n+new\n';
+    notify(700, 'turn/diff', { diff: patch + patch });
+    notify(900, 'turn/completed', { turn: { id: 'speed-turn', status: 'completed', tokenUsage: { total: { inputTokens: 20, outputTokens: 9 } } } });
+    await finish(1000);
+    const job = hub.store.getJob(jobId);
+    assert.equal(job.tokenUsageScopes.turnDelta.outputTokens, 9);
+    assert.equal(job.tokenUsageScopes.turnDelta.cachedInputTokens, null);
+    assert.deepEqual(job.turnChanges, [{ path: 'repeated', status: 'M', added: 2, removed: 2 }]);
+    const panel = mountSidecarFixture(hub, conversationId);
+    await panel.flush();
+    const slot = panel.node('mon-inspector-slot');
+    panel.node('diff-preview-toggle').dispatchEvent(new Event('click'));
+    assert.equal(slot.querySelectorAll('[data-diff-file]').length, 1);
+    assert.match(slot.innerHTML, /本轮增量 · Tokens: 输入 20[\s\S]*?\(缓存 暂无\)/);
+    slot.querySelector('[data-diff-file]').dispatchEvent(new Event('click'));
+    assert.equal(slot.querySelectorAll('[data-copy-diff-index]').length, 1);
+    slot.querySelector('[data-copy-diff-index]').dispatchEvent(new Event('click'));
+    await panel.flush();
+    assert.equal(panel.copied.at(-1), patch + patch);
+  });
+});
+
+test('a client arriving during idle daemon teardown waits for the old leader then starts a reachable replacement', async () => {
+  await withTempDir(async (dataDir) => {
+    const client = new HubClient({ role: 'late-arrival', dataDir });
+    const paths = getBridgePaths(dataDir);
+    const retiring = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 420)'], { stdio: 'ignore', windowsHide: true, cwd: dataDir });
+    const previous = { AGY_CODEX_RECONNECT_GRACE_MS: process.env.AGY_CODEX_RECONNECT_GRACE_MS, CODEX_BIN: process.env.CODEX_BIN };
+    let lease;
+    try {
+      await once(retiring, 'spawn');
+      writeFileSync(paths.lockFile, JSON.stringify({ pid: retiring.pid }));
+      process.env.AGY_CODEX_RECONNECT_GRACE_MS = '140';
+      process.env.CODEX_BIN = process.execPath;
+      lease = await client.ensureHub();
+      assert.notEqual(lease.pid, retiring.pid);
+      assert.equal(retiring.exitCode, 0);
+      assert.equal((await client.callApi('/api/ping')).pid, lease.pid);
+      await client.callApi('/api/client-heartbeat', { method: 'POST', body: { pid: process.pid } });
+      client.unregisterClient();
+      await until(() => !existsSync(paths.leaseFile));
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      if (retiring.exitCode === null && !retiring.signalCode) retiring.kill();
+      client.unregisterClient();
+      if (lease && existsSync(paths.leaseFile) && JSON.parse(readFileSync(paths.leaseFile)).pid === lease.pid) {
+        try { process.kill(lease.pid); } catch {}
+      }
+    }
+  });
+});
+
+test('two IDE windows displaying the same conversation receive only the running job attributable to each window', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    const server = new HttpBridgeServer({ hub });
+    const cid = 'shared-conversation';
+    const draftWindow = 'panel-owner', owner = 'w-' + 'a'.repeat(32), other = 'w-' + 'b'.repeat(32);
+    const started = deferred();
+    mockJobRpc(t, hub, async (method) => {
+      if (method === 'thread/start') return { thread: { id: 'owned-thread' } };
+      if (method === 'turn/start') { started.resolve(); return { turn: { id: 'owned-turn' } }; }
+      throw new Error(method);
+    });
+    await hub.updateConversationState(cid, { enabled: true, sandbox: 'read-only' });
+    hub.observeWindow(draftWindow, { conversationId: cid });
+    const done = hub.startAndWaitJob({ conversationId: cid, cwd: dir, prompt: 'Scoped running indicator' });
+    try {
+      await started.promise;
+      const job = hub.store.listActiveJobs()[0];
+      assert.equal(job.windowId, draftWindow);
+      hub.observeWindow(owner, { conversationId: cid });
+      hub.bindPanelWindow(draftWindow, owner);
+      hub.observeWindow(other, { conversationId: cid });
+      const state = async (windowId) => {
+        const token = server.issueCapsuleToken(windowId, async () => ({ conversationId: cid }));
+        return server.dispatchCapsuleApi(token, 'GET', '/api/state', {}, {});
+      };
+      assert.equal((await state(owner)).activeJobs.length, 1);
+      assert.equal((await state(other)).activeJobs.length, 0);
+      // Older records have no owner. An ambiguous legacy record cannot light both windows.
+      hub.store.updateActiveJob(job.jobId, { windowId: null });
+      assert.equal((await state(owner)).activeJobs.length, 0);
+      assert.equal((await state(other)).activeJobs.length, 0);
+    } finally {
+      completeTestTurn(hub, 'owned-thread', 'owned-turn');
+      await done;
+      await hub.shutdown();
+    }
+  });
+});
+
+test('streaming slices keep UTF-16 byte order, split surrogate pairs, CRLF and a trailing empty line above 16 MiB', async () => {
+  await withTempDir(async (dir) => {
+    const line = '上😀' + 'z'.repeat(57) + '\r\n'; // U+4E0A contains a raw LF byte.
+    const repeats = 140_000;
+    for (const be of [false, true]) {
+      const path = join(dir, be ? 'be.txt' : 'le.txt');
+      // The BOM, filler line and LF leave the high surrogate at the end of the first chunk.
+      const head = '\uFEFF' + 'x'.repeat(131_069) + '\n😀\r\n';
+      const encode = (s) => be ? Buffer.from(s, 'utf16le').swap16() : Buffer.from(s, 'utf16le');
+      writeFileSync(path, encode(head));
+      const batch = encode(line.repeat(10_000));
+      for (let i = 0; i < repeats; i += 10_000) appendFileSync(path, batch);
+      appendFileSync(path, encode('尾行🧪\r\n'));
+      assert.ok(statSync(path).size > 16 * 1024 ** 2);
+      const tail = readFileSlice(path, { startLine: repeats + 3 });
+      assert.equal(tail.encoding, be ? 'utf-16be' : 'utf-16le');
+      assert.equal(tail.totalLines, repeats + 4);
+      assert.equal(tail.content, `${repeats + 3}: 尾行🧪\n${repeats + 4}: `);
+      assert.equal(readFileSlice(path, { startLine: 2, endLine: 2 }).content, '2: 😀');
+      // Put CR exactly at the end of the decoder chunk, with the LF in the next read.
+      writeFileSync(path, encode('\uFEFF' + 'x'.repeat(131_066) + '\n短行\r\n尾'));
+      assert.equal(readFileSlice(path, { startLine: 2 }).content, '2: 短行\n3: 尾');
+      writeFileSync(path, encode('中文'.repeat(25_000) + '\r\n末行'));
+      assert.equal(readFileSlice(path, { startLine: 2 }).content, '2: 末行');
+      writeFileSync(path, encode('中文上\r\nline two\n'));
+      assert.equal(readFileSlice(path, { startLine: 1 }).content, '1: 中文上\n2: line two\n3: ');
+    }
+    const utf8 = join(dir, 'utf8.txt');
+    writeFileSync(utf8, '\uFEFF' + 'x'.repeat(262_138) + '\n😀\r\n');
+    const part = readFileSlice(utf8, { startLine: 2 });
+    assert.equal(part.encoding, 'utf-8-bom');
+    assert.equal(part.content, '2: 😀\n3: ');
+    for (const encoding of ['utf-16le', 'utf-16be']) {
+      const bytes = Buffer.from('上上', 'utf16le');
+      writeFileSync(utf8, encoding === 'utf-16be' ? bytes.swap16() : bytes);
+      const ambiguous = readFileSlice(utf8, { encoding });
+      assert.equal(ambiguous.content, '1: 上上');
+      assert.equal(ambiguous.totalLines, 1);
+    }
+  });
+});
+
+test('an 80 MiB newline-free file has a bounded, well-formed prefix under a 24 MiB V8 heap', async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, 'single.txt');
+    writeFileSync(path, 'x'.repeat(2399) + '😀');
+    const block = Buffer.alloc(1024 ** 2, 97);
+    for (let n = 0; n < 80; n++) appendFileSync(path, block);
+    const script = `import {readFileSlice} from ${JSON.stringify(pathToFileURL(join(PLUGIN_ROOT, 'lib/file-tools.mjs')).href)};
+      const {content, totalLines, endLine} = readFileSlice(process.argv[1]);
+      console.log(JSON.stringify({content, totalLines, endLine}));`;
+    const result = JSON.parse(execFileSync(process.execPath, ['--max-old-space-size=24', '--input-type=module', '-e', script, path],
+      { encoding: 'utf8', timeout: 20_000, windowsHide: true }));
+    assert.deepEqual(result, { content: '1: ' + 'x'.repeat(2399) + ' ...[line truncated]', totalLines: 1, endLine: 1 });
+  });
+});
+
+test('one attachment context probes metadata once per resolved file, then a separate call sees replacements', async (t) => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, 'shared.txt');
+    writeFileSync(path, '甲\n乙\n丙');
+    const stat = fs.statSync;
+    let probes = 0;
+    const spy = t.mock.method(fs, 'statSync', (file, ...args) => {
+      if (file === path) probes++;
+      return stat(file, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const ctx = buildFileRefContext([{ path, startLine: 2, endLine: 2 }, { path: './shared.txt', startLine: 3 }, path], dir);
+      assert.equal(probes, 1);
+      assert.equal(ctx.inspectedFiles.length, 3);
+      assert.match(ctx.contextBlock, /2: 乙[\s\S]+3: 丙/);
+      writeFileSync(path, 'replacement\n');
+      assert.equal(buildFileRefContext([path], dir).inspectedFiles[0].totalLines, 2);
+      assert.equal(probes, 2);
+    } finally { spy.mock.restore(); syncBuiltinESMExports(); }
+  });
+});
+
+test('stream notifications mutate without cloning the job and public snapshots stay isolated', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, notify, finish }) => {
+    const clones = t.mock.method(hub.store, '_cloneJob');
+    const serialize = t.mock.method(JSON, 'stringify');
+    for (let i = 0; i < 80; i++) {
+      notify(i, 'item/agentMessage/delta', { itemId: 'reply', delta: '片' });
+      notify(i, 'item/reasoning/textDelta', { itemId: 'reason', delta: '考' });
+    }
+    assert.equal(clones.mock.callCount(), 0);
+    assert.equal(serialize.mock.calls.filter((call) => call.arguments[0]?.jobId === jobId).length, 0);
+    serialize.mock.restore();
+    const result = hub.store.updateActiveJob(jobId, { phase: 'responding' });
+    assert.equal(result.liveText, '片'.repeat(80));
+    result.steps.push({ label: 'outside edit' });
+    assert.equal(hub.store.getActiveJob(jobId).steps.some((step) => step.label === 'outside edit'), false);
+    await finish(100);
+  });
+});
+
+test('capsule pushes, reads and click receipts use only the target window without global queries', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    t.mock.method(hub, '_refreshMetadata', async () => {});
+    const srv = new HttpBridgeServer({ hub });
+    const injector = new CdpCapsuleInjector({ hub, httpBridge: srv });
+    const scope = { conversationId: 'current' };
+    hub.upsertConversationMeta('private-other', { title: 'hidden-other' });
+    const win = hub.observeWindow('w-one', scope);
+    hub.store.createJob({ jobId: 'finished', windowId: win.windowId, conversationId: 'current' });
+    hub.store.finishJob('finished', { status: 'failed', error: 'private detail' });
+    hub.store.createJob({ jobId: 'live', windowId: win.windowId, conversationId: 'current', prompt: 'private detail' });
+    hub.store.createJob({ jobId: 'unclaimed', cwd: dir });
+    const spies = ['listConversationGroups', 'listConversationHistory', 'getAllConversationStates', 'listActiveJobs', '_readHistory', '_loadConversationRegistry']
+      .map((name) => t.mock.method(hub.store, name));
+    const pushed = [];
+    const window = { __AGYCodexBridgeOverlay: { version: 'test', updateState: (state) => pushed.push(state) } };
+    const document = { hasFocus: () => true, visibilityState: 'visible', getElementById: testCapsuleElement };
+    injector._sessions.set('cdp', { wsUrl: 'cdp', windowId: win.windowId, close() {}, readTarget: async () => scope,
+      evaluate: async (expr) => ({ result: { value: runInNewContext(expr, { document, window }) } }) });
+    t.mock.method(injector, '_discoverTargets', async () => [{ wsUrl: 'cdp', url: 'https://localhost/c/current' }]);
+    t.mock.method(injector, '_loadOverlaySource', () => ({ code: '', version: 'test' }));
+    try {
+      await injector.syncNow();
+      assert.equal(pushed.length, 1);
+      const token = injector._sessions.get('cdp').capsuleToken;
+      for (const [method, path, body] of [
+        ['GET', '/api/state', {}], ['POST', '/api/access', { ...scope, enabled: true }],
+        ['POST', '/api/capsule/visibility', { ...scope, capsuleVisible: false }], ['POST', '/api/refresh', scope],
+      ]) {
+        const state = await srv.dispatchCapsuleApi(token, method, path, {}, body);
+        assert.deepEqual(Object.keys(state.conversationStates), ['current']);
+        assert.equal(state.activeJobs.length, 1);
+        assert.equal(state.history[0].status, 'failed');
+        assert.doesNotMatch(JSON.stringify(state), /private detail|hidden-other|private-other/);
+      }
+      for (const spy of spies) assert.equal(spy.mock.callCount(), 0);
+      for (const path of ['/api/storage/retention', '/api/history/pin']) {
+        await assert.rejects(srv.dispatchCapsuleApi(token, 'POST', path, {}, {}), { statusCode: 403 });
+      }
+    } finally { await injector.dispose(); await hub.shutdown(); }
+  });
+});
+
+test('panel polls by tab, backs off while hidden and refreshes immediately when visible', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const groups = t.mock.method(hub.store, 'listConversationGroups');
+    const panel = mountSidecarFixture(hub, 'visible');
+    const states = () => panel.reads.filter((r) => r.path === '/api/state');
+    try {
+      await panel.flush();
+      await panel.poll();
+      assert.deepEqual(states().map((r) => r.query.view), ['monitor', 'monitor']);
+      await panel.showTab('settings');
+      await panel.poll();
+      assert.equal(states().at(-1).query.view, 'settings');
+      assert.equal(groups.mock.callCount(), 0);
+      const count = states().length;
+      panel.document.visibilityState = 'hidden';
+      panel.document.dispatchEvent(new Event('visibilitychange'));
+      assert.equal(states().length, count);
+      assert.ok(!panel.timers.has(1000) && !panel.timers.has(1600) && panel.timers.has(15_000));
+      panel.timers.get(15_000)();
+      await panel.flush();
+      assert.equal(states().length, count + 1);
+      panel.document.visibilityState = 'visible';
+      panel.document.dispatchEvent(new Event('visibilitychange'));
+      await panel.flush();
+      assert.ok(panel.timers.has(1600) && !panel.timers.has(15_000));
+      assert.equal(states().length, count + 2);
+      assert.equal(groups.mock.callCount(), 0);
+      await panel.showTab('history');
+      assert.equal(groups.mock.callCount(), 1);
+      await panel.showTab('monitor');
+      await panel.poll();
+      assert.equal(groups.mock.callCount(), 1);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('slow detail reads coalesce to one latest version, and elapsed time alone preserves DOM nodes', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const cid = 'detail-conv', jobId = 'detail-job';
+    hub.store.createJob({ conversationId: cid, jobId });
+    const panel = mountSidecarFixture(hub, cid);
+    const first = deferred(), last = deferred();
+    try {
+      await panel.flush();
+      const fetch = panel.window.sidecar.fetch.bind(panel.window.sidecar);
+      let requests = 0;
+      panel.window.sidecar.fetch = async (path, options) => {
+        const result = await fetch(path, options);
+        if (path.startsWith('/api/job?')) await (++requests === 1 ? first.promise : last.promise);
+        return result;
+      };
+      const slot = panel.node('mon-inspector-slot');
+      const textarea = panel.node('wb-steer-input');
+      for (const delta of ['v1', '-v2', '-v3']) {
+        hub.store.appendLiveDelta(jobId, 'liveText', delta);
+        await panel.poll();
+      }
+      assert.equal(requests, 1);
+      first.resolve();
+      await panel.flush();
+      assert.equal(requests, 2);
+      assert.doesNotMatch(slot.innerHTML, /reply-pre:detail-job">v1<\/div>/);
+      last.resolve();
+      await panel.flush();
+      assert.match(slot.innerHTML, /v1-v2-v3/);
+      const duration = slot.querySelector('[data-live-dur]');
+      const copy = panel.node('btn-copy-prompt');
+      const later = Date.now() + 6500;
+      t.mock.method(Date, 'now', () => later);
+      await panel.poll();
+      assert.equal(slot.querySelector('[data-live-dur]'), duration);
+      assert.equal(panel.node('btn-copy-prompt'), copy);
+      assert.equal(panel.node('wb-steer-input'), textarea);
+      assert.ok(parseFloat(duration.textContent) >= 6.5, duration.textContent);
+      assert.equal(requests, 2);
+    } finally { first.resolve(); last.resolve(); await hub.shutdown(); }
+  });
+});
+
+test('the active manifest migrates once, then recovers running jobs and staged archives without enumerating historical details', async (t) => {
+  await withTempDir(async (dir) => {
+    const paths = getBridgePaths(dir);
+    mkdirSync(paths.jobsDir);
+    for (let i = 0; i < 350; i++) {
+      writeJsonFixture(join(paths.jobsDir, `old-${i}.json`), { jobId: `old-${i}`, status: 'completed' });
+    }
+    writeJsonFixture(join(paths.jobsDir, 'legacy-live.json'), { jobId: 'legacy-live', status: 'running' });
+    const store = new BridgeStore(dir);
+    assert.equal(store.getJob('legacy-live').status, 'interrupted');
+    assert.deepEqual(readJson(paths.activeJobsFile).jobIds, []);
+    const active = store.createJob({ jobId: 'in-flight', conversationId: 'current', prompt: 'saved' });
+    const pending = store.createJob({ jobId: 'staged', conversationId: 'current' });
+    assert.deepEqual(readJson(paths.activeJobsFile).jobIds.sort(), ['in-flight', 'staged']);
+    const final = { ...pending, status: 'completed', finishedAt: new Date().toISOString(), responseText: 'durable final' };
+    writeJsonFixture(join(paths.pendingJobsDir, 'staged.json.pending'), final);
+    writeJsonFixture(join(paths.pendingJobsDir, 'unlisted.json.pending'), { ...final, jobId: 'unlisted' });
+    writeJsonFixture(join(paths.pendingJobsDir, 'no-owner.json.pending'), {
+      ...final, jobId: 'no-owner', conversationId: null, cwd: dir,
+    });
+    const reads = [], lists = [];
+    const read = fs.readFileSync, list = fs.readdirSync;
+    const readSpy = t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+      if (dirname(file) === paths.jobsDir) reads.push(basename(file));
+      return read(file, ...rest);
+    });
+    const listSpy = t.mock.method(fs, 'readdirSync', (path, ...rest) => {
+      lists.push(path);
+      return list(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    let recovered;
+    try {
+      recovered = new BridgeStore(dir);
+      assert.deepEqual(reads, ['in-flight.json']);
+      assert.ok(!lists.includes(paths.jobsDir));
+      assert.ok(!lists.includes(paths.conversationsDir));
+      reads.length = 0;
+      new BridgeStore(dir);
+      assert.deepEqual(reads, []);
+    } finally { readSpy.mock.restore(); listSpy.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(recovered.getJob(active.jobId).status, 'interrupted');
+    assert.equal(recovered.getJob('no-owner').responseText, 'durable final');
+    assert.deepEqual(readdirSync(paths.pendingJobsDir), []);
+    assert.deepEqual(readJson(paths.activeJobsFile).jobIds, []);
+    for (const id of ['staged', 'unlisted']) assert.equal(recovered.getJob(id).responseText, 'durable final');
+    assert.equal(recovered.listConversationHistory('current').length, 3);
+    assert.equal(readdirSync(paths.jobsDir).filter((n) => n.startsWith('old-')).length, 350);
+  });
+});
+
+function writeJsonFixture(file, value) {
+  writeFileSync(file, JSON.stringify(value));
+}
+
+test('retention previews exact bytes, rejects stale confirmations and protects pins across restart and bulk clear', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const server = new HttpBridgeServer({ hub });
+    const post = (path, body) => server.dispatchApi('POST', path, {}, body);
+    const api = '/api/storage/retention';
+    const path = (id) => join(hub.store.paths.jobsDir, id + '.json');
+    try {
+      const now = Date.now();
+      for (const [i, id] of ['pinned', 'old', 'new'].entries()) {
+        hub.store.createJob({ jobId: id, conversationId: 'history', prompt: 'archive ' + id });
+        hub.store.finishJob(id, { status: 'completed', responseText: id.repeat(500) });
+        utimesSync(path(id), (now + i * 2000) / 1000, (now + i * 2000) / 1000);
+      }
+      const initial = await server.dispatchApi('GET', api);
+      assert.deepEqual([initial.maxDetails, initial.fileCount, initial.totalBytes], [null, 0, 0]);
+      const pin = (jobId, pinned) => post('/api/history/pin', { jobId, pinned });
+      await pin('pinned', true);
+      hub.store = new BridgeStore(dir);
+      assert.equal(hub.store.listHistory().find((r) => r.jobId === 'pinned').pinned, true);
+      hub.store.createJob({ jobId: 'running', conversationId: 'history' });
+      const preview = () => post(api, { action: 'preview', maxDetails: 1 });
+      const apply = (p) => post(api, { action: 'apply', maxDetails: p.maxDetails, previewToken: p.previewToken });
+      const before = await preview();
+      const bytes = statSync(path('old')).size;
+      assert.deepEqual([before.fileCount, before.totalBytes], [1, bytes]);
+      await assert.rejects(post(api, { action: 'apply', maxDetails: 1 }), { statusCode: 409 });
+      await pin('old', true);
+      await assert.rejects(apply(before), { statusCode: 409 });
+      assert.equal(existsSync(path('old')), true);
+      await pin('old', false);
+      await assert.rejects(post(api, { action: 'preview', maxDetails: -1 }), { statusCode: 400 });
+      await assert.rejects(pin('running', true), { statusCode: 409 });
+      const result = await apply(await preview());
+      assert.deepEqual(result, { clearedCount: 1, freedBytes: bytes });
+      assert.equal(existsSync(path('old')), false);
+      assert.equal(hub.store.listHistory().find((r) => r.jobId === 'old').detailAvailable, false);
+      await pin('old', true); // Even a legacy or trimmed summary can be protected from bulk clear.
+      assert.equal((await server.dispatchApi('GET', api)).fileCount, 0);
+      assert.ok(['pinned', 'new', 'running'].every((id) => existsSync(path(id))));
+      for (const scope of [{ conversationId: 'history' }, { scope: 'all' }]) {
+        await post('/api/history/clear', scope);
+        assert.equal(hub.store.getJob('pinned').pinned, true);
+        assert.equal(hub.store.getJob('running').status, 'running');
+      }
+      assert.deepEqual(hub.store.listHistory().map((r) => r.jobId).sort(), ['old', 'pinned']);
+      await pin('old', false);
+      await pin('pinned', false);
+      assert.equal((await post('/api/history/clear', { scope: 'all' })).clearedCount, 2);
+      assert.equal(existsSync(path('pinned')), false);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('the Sidecar pins history and reclaims only the confirmed preview while summaries remain readable', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const cid = 'ui-history';
+    for (const id of ['keep', 'trim']) {
+      hub.store.createJob({ conversationId: cid, jobId: id, prompt: id });
+      hub.store.finishJob(id, { status: 'completed', responseText: 'summary ' + id });
+    }
+    const panel = mountSidecarFixture(hub, cid, { nativeDialog: true });
+    const { node } = panel;
+    try {
+      await panel.flush();
+      await panel.showTab('history');
+      const pinButton = node('hist-list-slot').querySelectorAll('[data-pin-job]').find((b) => b.getAttribute('data-pin-job') === 'keep');
+      const click = new Event('click');
+      Object.defineProperty(click, 'target', { value: { closest: (sel) => sel === '[data-pin-job]' ? pinButton : null } });
+      node('hist-list-slot').dispatchEvent(click);
+      await panel.flush();
+      assert.match(node('hist-list-slot').innerHTML, /data-pin-job="keep" aria-pressed="true"[^>]*>取消固定/);
+      await panel.showTab('settings');
+      const input = node('retention-limit');
+      input.value = '0';
+      input.dispatchEvent(new Event('input'));
+      node('retention-preview').dispatchEvent(new Event('click'));
+      await panel.flush();
+      assert.match(node('retention-size').textContent, /可回收 1 个文件/);
+      const confirm = (attribute) => {
+        node('retention-apply').dispatchEvent(new Event('click'));
+        node('fixture-dialog').querySelector(attribute).dispatchEvent(new Event('click'));
+      };
+      confirm('[data-confirm-cancel]');
+      await panel.flush();
+      assert.equal(hub.store.getJob('trim').responseText, 'summary trim');
+      confirm('[data-confirm-ok]');
+      await panel.flush();
+      assert.equal(hub.store.getJob('trim'), null);
+      assert.ok(hub.store.getJob('keep').pinned);
+      assert.match(node('toast-box').textContent, /已清理 1 个文件/);
+      await panel.showTab('history');
+      const select = new Event('click');
+      Object.defineProperty(select, 'target', { value: { closest: (sel) => sel === '[data-hist-id]' ? { getAttribute: () => 'trim' } : null } });
+      node('hist-list-slot').dispatchEvent(select);
+      await panel.flush();
+      assert.match(node('hist-inspector-slot').innerHTML, /仅存历史摘要[\s\S]+summary trim/);
+      assert.doesNotMatch(node('hist-inspector-slot').innerHTML, /加载失败/);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('installer validates the stage, hot-syncs an occupied target and rolls back failed updates', async () => {
+  await withInstallerFixture(({ source, target, run, geminiDir }) => {
+    writeFixtureFile(target, 'plugin.json', '{"old":true}');
+    writeFixtureFile(target, 'assets/logo.svg', Buffer.from([0, 255, 1]));
+    writeFixtureFile(target, 'assets/extra.txt/retired.log', 'old directory contents');
+    writeFixtureFile(target, 'sidecars', 'formerly a file');
+    writeFixtureFile(target, 'lib/store.mjs', 'old store');
+    writeFixtureFile(target, 'lib/obsolete.mjs', 'old bytes');
+    writeFixtureFile(target, 'rules/private.local.md', 'private bytes');
+    writeFixtureFile(target, '.git/config', 'old checkout');
+    writeFixtureFile(target, 'retired/.git/config', 'nested checkout');
+    writeFixtureFile(target, 'retired/old.tmp', 'old temporary file');
+    mkdirSync(join(target, 'obsolete/empty'), { recursive: true });
+    writeFixtureFile(source, 'rules/private.local.md', 'distribution rule');
+    writeFixtureFile(source, 'assets/extra.txt', 'extra distribution asset');
+    const snapshot = () => readdirSync(target, { recursive: true }).sort().map((rel) => {
+      const file = join(target, rel);
+      return [rel, statSync(file).isDirectory() ? null : readFileSync(file)];
+    });
+    const original = snapshot();
+    const checkOld = () => {
+      assert.deepEqual(snapshot(), original);
+      assert.deepEqual(readdirSync(dirname(target)), [basename(target)]);
+    };
+    const preload = join(geminiDir, 'fail.cjs');
+    writeFileSync(preload, `
+      const fs = require('node:fs');
+      const { join, dirname, basename, sep } = require('node:path');
+      const target = join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'plugins', 'agy-codex-bridge');
+      const mode = process.env.FIXTURE_FAIL;
+      const fail = (code = 'EBUSY', operation = mode) => { throw Object.assign(new Error('simulated ' + operation), { code }); };
+      const { cpSync, renameSync, unlinkSync } = fs;
+      fs.cpSync = function(src, dest, ...rest) {
+        if (basename(dest) === 'next' && mode === 'copy') {
+          if (dirname(dirname(dest)) !== dirname(target)) throw Error('stage is not a sibling on the destination volume');
+          fs.mkdirSync(dest);
+          fs.writeFileSync(join(dest, 'partial'), 'partial');
+          fail();
+        }
+        const result = cpSync(src, dest, ...rest);
+        if (basename(dest) === 'next' && mode === 'corrupt') {
+          fs.writeFileSync(join(dest, 'assets/extra.txt'), 'corrupt fixture bytes');
+        }
+        if (src === target && basename(dest) === 'previous') {
+          if (fs.existsSync(join(dest, '.git')) || fs.existsSync(join(dest, 'rules/private.local.md'))) throw Error('private backup entry');
+          if (mode === 'backup') fs.writeFileSync(join(dest, 'lib/obsolete.mjs'), 'damaged backup');
+        }
+        return result;
+      };
+      let added = false, replaced = false, locked;
+      fs.unlinkSync = function(file) {
+        if (mode === 'delete' && file === join(target, 'lib/obsolete.mjs')) fail();
+        return unlinkSync(file);
+      };
+      fs.renameSync = function(src, dest) {
+        const code = { occupied: 'EBUSY', write: 'EBUSY', delete: 'EPERM', verify: 'EACCES', backup: 'EBUSY', rename: 'EIO' }[mode];
+        if (src === target && basename(dest) === 'previous' && code) fail(code, mode === 'rename' ? mode : 'occupied directory');
+        if (dest === target && basename(src) === 'next' && mode === 'activate') fail();
+        if (mode === 'write' && dest.startsWith(target + sep)) {
+          const exists = fs.existsSync(dest);
+          if (added && replaced && exists) locked ??= dest;
+          if (dest === locked) fail();
+          const result = renameSync(src, dest);
+          if (exists) replaced = true;
+          else added = true;
+          return result;
+        }
+        const result = renameSync(src, dest);
+        if (mode === 'verify' && dest === join(target, 'assets/extra.txt')) fs.writeFileSync(dest, 'corrupt installed bytes');
+        return result;
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const inject = (failure, status = 1) => run('install', status, { NODE_OPTIONS: '--require ' + JSON.stringify(preload), FIXTURE_FAIL: failure });
+    for (const failure of ['copy', 'rename', 'activate', 'write', 'delete']) {
+      const output = inject(failure);
+      assert.ok(output.includes('simulated ' + failure), output);
+      checkOld();
+    }
+    for (const [failure, message] of [
+      ['corrupt', /Staged entry differs from source: .*extra\.txt/],
+      ['backup', /Backup entry differs from installation: .*obsolete\.mjs/],
+      ['verify', /Synchronized entry differs from .*extra\.txt/],
+    ]) {
+      assert.match(inject(failure), message);
+      checkOld();
+    }
+    const core = join(source, 'lib/execution-policy.mjs');
+    const valid = readFileSync(core);
+    writeFileSync(core, 'export const = broken;');
+    assert.match(run('install', 1), /Syntax check failed/);
+    checkOld();
+    writeFileSync(core, valid);
+    const output = inject('occupied', 0);
+    assert.match(output, /EBUSY.*synchronizing files in place/);
+    assert.ok(output.includes(`[install] Installed AGY-Codex-Bridge -> ${target}`));
+    assert.deepEqual(readFileSync(join(target, 'lib/execution-policy.mjs')), valid);
+    for (const rel of ['plugin.json', 'assets/logo.svg', 'assets/extra.txt', 'lib/store.mjs', 'sidecars/panel/main.mjs']) {
+      assert.deepEqual(readFileSync(join(target, rel)), readFileSync(join(source, rel)), rel);
+    }
+    for (const rel of ['lib/obsolete.mjs', 'obsolete', 'retired/old.tmp']) assert.ok(!existsSync(join(target, rel)), rel);
+    assert.equal(readFileSync(join(target, 'rules/private.local.md'), 'utf8'), 'private bytes');
+    assert.equal(readFileSync(join(target, '.git/config'), 'utf8'), 'old checkout');
+    assert.equal(readFileSync(join(target, 'retired/.git/config'), 'utf8'), 'nested checkout');
+    assert.deepEqual(readdirSync(dirname(target)), [basename(target)]);
+  });
+});
+
+test('thread instructions follow the host and fullResponseFile points at the persisted job on each platform', async (t) => {
+  assert.match(largeFileInstructions('win32'), /PowerShell.*node -e/);
+  for (const os of ['linux', 'darwin']) {
+    assert.match(largeFileInstructions(os), /sed -n.*node -e/);
+    assert.doesNotMatch(largeFileInstructions(os), /Windows|PowerShell/);
+  }
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    let seq = 0;
+    const instructions = [];
+    mockJobRpc(t, hub, async (method, params) => {
+      if (method === 'thread/start' || method === 'thread/resume') {
+        instructions.push(params.developerInstructions);
+        return { thread: { id: 'platform-thread' } };
+      }
+      assert.equal(method, 'turn/start');
+      return completeTestTurn(hub, 'platform-thread', 'turn-' + ++seq);
+    });
+    await hub.updateConversationState('platform', { enabled: true, sandbox: 'read-only' });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const result = await hub.startAndWaitJob({ conversationId: 'platform', sessionKey: 'platform', cwd: dir, prompt: 'fixture' });
+        assert.equal(result.status, 'completed');
+        assert.equal(result.fullResponseFile, join(hub.store.paths.jobsDir, result.jobId + '.json'));
+        assert.equal(readJson(result.fullResponseFile).jobId, result.jobId);
+      }
+      assert.deepEqual(instructions, [largeFileInstructions(process.platform), largeFileInstructions(process.platform)]);
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('retiring a real app-server closes a live descendant in the spawned process tree', async () => {
+  const listener = createTcpServer();
+  const connected = once(listener, 'connection');
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  let parent, socket, descendant;
+  const childCode = "require('node:net').connect(+process.argv[1], '127.0.0.1', function () { this.write(String(process.pid) + '\\n'); });";
+  const serverCode = `
+    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(childCode)}, process.argv[1]], { stdio: 'ignore' });
+    require('node:readline').createInterface({input: process.stdin}).on('line', (line) => {
+      const req = JSON.parse(line);
+      if (req.id) process.stdout.write(JSON.stringify({id: req.id, result: {}}) + '\\n');
+    });
+    setInterval(() => {}, 1000);
+  `;
+  const client = new CodexAppClient({ spawnProcess(_cmd, _args, opts) {
+    assert.equal(opts.detached, process.platform !== 'win32');
+    parent = spawn(process.execPath, ['-e', serverCode, String(listener.address().port)], opts);
+    return parent;
+  } });
+  try {
+    const ready = client.ensureStarted();
+    [socket] = await connected;
+    const [data] = await once(socket, 'data');
+    descendant = Number(String(data).trim());
+    assert.ok(Number.isInteger(descendant) && descendant > 0 && parent.pid !== descendant);
+    if (process.platform !== 'win32') {
+      const group = execFileSync('ps', ['-o', 'pgid=', '-p', String(descendant)], { encoding: 'utf8' }).trim();
+      assert.equal(Number(group), parent.pid);
+    }
+    await ready;
+    let socketError;
+    socket.on('error', (err) => { socketError = err; });
+    await client.shutdown();
+    await until(() => socket.destroyed);
+    if (socketError) assert.equal(socketError.code, 'ECONNRESET');
+    assert.equal(socket.destroyed, true);
+    assert.equal(client.isRunning, false);
+  } finally {
+    socket?.destroy();
+    if (parent?.exitCode === null && !parent.signalCode) parent.kill('SIGKILL');
+    if (descendant) { try { process.kill(descendant, 'SIGKILL'); } catch {} }
+    listener.close();
+  }
+});
+
+test('structured protocol actions and targets round-trip to the panel alongside legacy label-only steps', async (t) => {
+  assert.deepEqual(commandStep({ command: 'list', commandActions: [{ type: 'listFiles', path: 'source' }] }),
+    { kind: 'command', action: 'listFiles', target: 'source', command: 'list' });
+  assert.equal(formatStepLabel({ label: '归档的旧标签' }), '归档的旧标签');
+  await withSpeedJob(t, async ({ hub, conversationId, jobId, notify, finish }) => {
+    const raw = 'custom-tool --fixture showPicker';
+    for (const [time, item] of [[10, { type: 'commandExecution', id: 'semantic', command: raw,
+      commandActions: [{ type: 'read', path: '示例 & 文件.txt' }], aggregatedOutput: 'Sidecar fixture' }],
+      [20, { type: 'commandExecution', id: 'generic', command: raw, aggregatedOutput: 'Popover regression' }],
+      [30, { type: 'webSearch', id: 'web', query: 'example query' }]]) {
+      notify(time, 'item/completed', { item });
+    }
+    notify(31, 'item/started', { item: { type: 'commandExecution', id: 'partial', command: 'scan',
+      parsedCmd: [{ type: 'search', query: '关键字' }] } });
+    notify(32, 'item/completed', { item: { type: 'commandExecution', id: 'partial', exitCode: 0 } });
+    notify(33, 'item/commandExecution/outputDelta', { itemId: 'only-output', delta: 'output' });
+    hub.store.appendStep(jobId, 'command', '归档的旧标签', 'original text');
+    await finish(40);
+    const steps = hub.store.getJob(jobId).steps;
+    const view = (id) => {
+      const { kind, action, target, label } = steps.find((s) => s.key === id);
+      return [kind, action, target, label];
+    };
+    assert.deepEqual(view('cmd_semantic'), ['command', 'read', '示例 & 文件.txt', '读取文件 · 示例 & 文件.txt']);
+    assert.deepEqual(view('cmd_generic'), ['command', 'execute', raw, '执行命令 · ' + raw]);
+    assert.deepEqual(view('cmd_partial'), ['command', 'search', '关键字', '搜索代码 · 关键字']);
+    assert.deepEqual(view('cmd_only-output'), ['command', 'execute', '', '执行命令']);
+    assert.deepEqual(view('webSearch_web'), ['webSearch', 'searchWeb', 'example query', '搜索网页 · example query']);
+    const panel = mountSidecarFixture(hub, conversationId);
+    await panel.flush();
+    assert.match(panel.node('mon-inspector-slot').innerHTML, /读取文件 · 示例 &amp; 文件.txt/);
+    assert.match(panel.node('mon-inspector-slot').innerHTML, /归档的旧标签/);
+    assert.doesNotMatch(panel.node('mon-inspector-slot').innerHTML, /实机测试|测试悬浮胶囊/);
+  });
+});
+
+test('Diff parsing is lazy and shared by redraw, copy and expansion until the text changes', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const panel = mountSidecarFixture(hub, 'lazy');
+    const parse = t.mock.method(panel.context, 'splitUnifiedDiff');
+    const diff = 'diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n';
+    try {
+      for (const [i, text] of [diff, diff + '+changed\n'].entries()) {
+        const id = 'lazy-' + i;
+        hub.store.createJob({ jobId: id, conversationId: 'lazy' });
+        hub.store.updateActiveJob(id, { diffText: text });
+        await panel.poll();
+        hub.store.finishJob(id, { status: 'completed', diffText: text });
+        await panel.poll();
+        assert.equal(parse.mock.callCount(), i);
+        panel.node('diff-preview-toggle').dispatchEvent(new Event('click'));
+        const slot = panel.node('mon-inspector-slot');
+        slot.querySelector('[data-diff-file]').dispatchEvent(new Event('click'));
+        panel.node('diff-wrap').dispatchEvent(new Event('click'));
+        slot.querySelector('[data-copy-diff-index]').dispatchEvent(new Event('click'));
+        panel.node('diff-preview-toggle').dispatchEvent(new Event('click'));
+        panel.node('diff-preview-toggle').dispatchEvent(new Event('click'));
+        assert.equal(parse.mock.callCount(), i + 1);
+        assert.equal(panel.copied.at(-1), text);
+      }
+    } finally { await hub.shutdown(); }
+  });
+});
+
+test('the installed rule and skill share the complete dispatch decision table', () => {
+  const docs = ['rules/AGENTS.md', 'skills/codex-bridge/SKILL.md'].map((file) => readFileSync(join(PLUGIN_ROOT, file), 'utf8'));
+  const tables = docs.map((doc) => doc.match(/## 调度决策表\r?\n\r?\n((?:\|[^\r\n]*\r?\n?)+)/)?.[1].trim());
+  assert.ok(tables[0]);
+  assert.equal(tables[0], tables[1]);
+  const rows = tables[0].split(/\r?\n/).slice(2);
+  assert.equal(rows.length, 4);
+  assert.match(rows[0], /conversationId.*windowId.*codex_models.*codex_run/);
+  assert.match(rows[1], /归属有歧义.*保留草稿待领/);
+  assert.match(rows[2], /模型支持集.*max.*交集/);
+  assert.match(rows[3], /forceModel.*仅覆盖.*沙盒.*ask.*review.*只读/);
+});
+
+test('failed initial detail and interrupted archive commits preserve the manifest and the first terminal response', async (t) => {
+  await withTempDir((dir) => {
+    const store = new BridgeStore(dir);
+    const failure = () => { throw Object.assign(new Error('fixture file occupied'), { code: 'EBUSY' }); };
+    const initial = t.mock.method(store, '_persistJobFile', failure);
+    assert.throws(() => store.createJob({ jobId: 'retry', conversationId: 'scope' }), { code: 'EBUSY' });
+    assert.equal(store.activeJobCount, 0);
+    assert.deepEqual(readJson(store.paths.activeJobsFile).jobIds, []);
+    initial.mock.restore();
+    store.createJob({ jobId: 'retry', conversationId: 'scope' });
+    const index = t.mock.method(store, '_writeHistory', failure);
+    assert.throws(() => store.finishJob('retry', { status: 'completed', responseText: 'durable reply' }), { code: 'EBUSY' });
+    assert.deepEqual(readJson(store.paths.activeJobsFile).jobIds, ['retry']);
+    assert.equal(readJson(join(store.paths.pendingJobsDir, 'retry.json.pending')).responseText, 'durable reply');
+    index.mock.restore();
+    const archived = store.finishJob('retry', { status: 'failed', error: 'later retry error' });
+    assert.deepEqual([archived.status, archived.responseText, archived.error], ['completed', 'durable reply', null]);
+    assert.deepEqual(readJson(store.paths.activeJobsFile).jobIds, []);
+    assert.deepEqual(readdirSync(store.paths.pendingJobsDir), []);
+    const restarted = new BridgeStore(dir);
+    assert.equal(restarted.getJob('retry').responseText, 'durable reply');
+    assert.equal(restarted.listConversationHistory('scope').length, 1);
+  });
+});
+
+test('retention reports only freed bytes when a detail is occupied and a fresh preview can retry it', async (t) => {
+  await withTempDir((dir) => {
+    const store = new BridgeStore(dir);
+    const files = ['open', 'closed'].map((jobId) => {
+      store.createJob({ jobId, conversationId: 'scope' });
+      store.finishJob(jobId, { status: 'completed' });
+      return join(store.paths.jobsDir, jobId + '.json');
+    });
+    const preview = store.previewRetention(0);
+    const sizes = files.map((file) => statSync(file).size);
+    const remove = fs.rmSync;
+    const lock = t.mock.method(fs, 'rmSync', (path, ...args) => {
+      if (path === files[0]) throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' });
+      return remove(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(store.applyRetention(preview), { clearedCount: 1, freedBytes: sizes[1], failedCount: 1 });
+    } finally { lock.mock.restore(); syncBuiltinESMExports(); }
+    const retry = store.previewRetention();
+    assert.deepEqual([retry.fileCount, retry.totalBytes], [1, sizes[0]]);
+    assert.throws(() => store.applyRetention(preview), { statusCode: 409 });
+    assert.deepEqual(store.applyRetention(retry), { clearedCount: 1, freedBytes: sizes[0] });
+    assert.equal(store.listConversationHistory('scope').filter((row) => !row.detailAvailable).length, 2);
   });
 });

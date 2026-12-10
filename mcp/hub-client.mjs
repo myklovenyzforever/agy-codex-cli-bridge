@@ -7,6 +7,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ensureDirSync,
+  ensurePrivateDataDir,
   getBridgePaths,
   isProcessAlive,
   PLUGIN_ROOT,
@@ -22,6 +23,7 @@ export class HubClient {
     this.paths = getBridgePaths(dataDir);
     this.clientFile = join(this.paths.clientsDir, `${role}-${process.pid}.json`);
     this._ensuring = null;
+    ensurePrivateDataDir(this.paths.dataDir);
     ensureDirSync(this.paths.clientsDir);
     this.registerClient();
   }
@@ -47,19 +49,13 @@ export class HubClient {
   }
 
   async _pingLease(lease) {
-    if (!lease?.port || !lease?.token || !lease?.pid) return null;
+    if (!Number.isInteger(lease?.port) || lease.port < 1 || lease.port > 65535 || !lease.token || !lease.pid) return null;
     if (!isProcessAlive(lease.pid)) return null;
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1200);
-      t.unref?.();
       const res = await fetch(`http://127.0.0.1:${lease.port}/api/ping`, {
-        headers: { 'X-Bridge-Token': lease.token },
-        signal: ctrl.signal,
+        headers: { 'X-Bridge-Token': lease.token }, redirect: 'error', signal: AbortSignal.timeout(1200),
       });
-      clearTimeout(t);
-      if (!res.ok) return null;
-      return lease;
+      return res.ok && (await res.json()).pid === lease.pid ? lease : null;
     } catch {
       return null;
     }
@@ -82,25 +78,25 @@ export class HubClient {
     const recheck = await this._pingLease(readJsonSafeSync(this.paths.leaseFile, null));
     if (recheck) return recheck;
 
-    const lock = readJsonSafeSync(this.paths.lockFile, null);
-    const daemonAlreadyStarting = lock?.pid && isProcessAlive(lock.pid);
-    if (!daemonAlreadyStarting) {
-      const daemonPath = join(PLUGIN_ROOT, 'bridge-daemon.mjs');
-      const child = spawn(process.execPath, [daemonPath], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: {
-          ...process.env,
-          AGY_CODEX_DATA_DIR: this.dataDir,
-        },
-      });
-      child.unref();
-    }
-
     const deadline = Date.now() + 9000;
+    let child;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 200));
+      const lock = readJsonSafeSync(this.paths.lockFile, null);
+      // A new client may arrive while the previous daemon is releasing its lease.
+      if (!child && !(lock?.pid && isProcessAlive(lock.pid))) {
+        const daemonPath = join(PLUGIN_ROOT, 'bridge-daemon.mjs');
+        // Node 20 without a global WebSocket uses the daemon's built-in loopback transport.
+        child = spawn(process.execPath, [daemonPath], {
+          detached: true, stdio: 'ignore', windowsHide: true,
+          env: { ...process.env, AGY_CODEX_DATA_DIR: this.dataDir },
+        });
+        const starting = child;
+        const release = () => { if (child === starting) child = null; };
+        child.once('error', release);
+        child.once('exit', release);
+        child.unref();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
       const lease = await this._pingLease(readJsonSafeSync(this.paths.leaseFile, null));
       if (lease) return lease;
     }
@@ -115,6 +111,7 @@ export class HubClient {
     try {
       const res = await fetch(`http://127.0.0.1:${lease.port}${path}`, {
         method,
+        redirect: 'error',
         headers: {
           'X-Bridge-Token': lease.token,
           ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
