@@ -855,7 +855,11 @@ async function saveCapsuleSettings(body, message) {
       ]));
     }
     renderActiveTab();
-    showToast(message);
+    const enabling = body.capsuleVisible === true || body.conversationState?.capsuleVisible === true
+      || body.settings?.enableWindowOverlay === true;
+    const capsule = result?.health?.capsule ?? state.health?.capsule;
+    showToast(enabling && capsule?.injectable === false && capsule.reason
+      ? `${message}，但暂未注入主窗口（${capsule.reason}）` : message);
   } catch (err) {
     showToast(`保存悬浮胶囊设置失败：${err.message}`);
   } finally {

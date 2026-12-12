@@ -2441,17 +2441,20 @@ test('CDP discovery accepts Antigravity app routes and verifies the page debugge
   const page = { type: 'page', title: 'Workspace - Antigravity IDE', id: 'target-A', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/target-A' };
   const isTarget = (url, patch) => isAntigravityMainTarget({ ...page, url, ...patch }, 9222);
   for (const url of ['https://localhost:3111/?project=p', 'https://127.0.0.1:3111/c/abc', 'https://[::1]:3111/new',
+    'http://127.0.0.1:13336/c/chat-123?project=p', 'http://localhost:3111/', 'http://[::1]:3111/welcome',
     'vscode-file://vscode-app/c:/Programs/Antigravity/resources/app/out/vs/code/electron-browser/workbench/workbench.html',
     'file:///Applications/Antigravity.app/Contents/Resources/app/out/vs/code/electron-sandbox/workbench/workbench.html']) {
     assert.equal(isTarget(url), true, url);
   }
   for (const url of ['https://example.test/workbench.html', 'https://localhost.example.test/c/a', 'https://localhost:3111/panel',
     'https://example.test/?next=workbench.html', 'file:///tmp/workbench.html', 'file://remote/Antigravity/resources/app/out/vs/code/electron-browser/workbench/workbench.html',
-    'https://user@localhost:3111/', 'http://localhost:3111/']) assert.equal(isTarget(url), false, url);
+    'https://user@localhost:3111/', 'http://example.test/', 'http://user@localhost:3111/', 'http://localhost:3111/panel',
+    'ftp://localhost:3111/', 'javascript:void(0)', 'data:text/plain,hello']) assert.equal(isTarget(url), false, url);
   for (const patch of [{ type: 'iframe' }, { title: 'Other app' }, { id: 'other-target' },
     { webSocketDebuggerUrl: 'ws://localhost:9223/devtools/page/target-A' },
     { webSocketDebuggerUrl: 'ws://localhost:9222/devtools/browser/target-A' }]) {
     assert.equal(isTarget('https://localhost:3111/', patch), false);
+    assert.equal(isTarget('http://localhost:3111/', patch), false);
   }
 });
 
@@ -3974,6 +3977,7 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
     const cid = 'conv-a';
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
+    hub.capsuleHealth = () => ({ injectable: true, reason: '控制器已验证' });
     hub.store.updateSettings({ capsuleDockMode: 'composer' });
     const { node, requests, flush, poll, showTab, window } = mountSidecarFixture(hub, cid);
     const toggle = node('btn-toggle-capsule');
@@ -4051,9 +4055,11 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
       assertDefaults('sidebar');
       assert.equal(node('toast-box').textContent, '当前对话窗口已显示悬浮胶囊');
 
+      hub.capsuleHealth = () => ({ injectable: false, reason: '未发现可注入的 AGY 主窗口' });
       await navigate('new-chat');
       assertToggle(true);
       await choose('set-dock', 'composer');
+      assert.equal(node('toast-box').textContent, '已更新新对话的胶囊默认停靠位置，但暂未注入主窗口（未发现可注入的 AGY 主窗口）');
       assert.deepEqual(requests.at(-1).body, { settings: { capsuleDockMode: 'composer', enableWindowOverlay: true } });
       assertDefaults('composer');
       assertToggle(false);
@@ -4070,6 +4076,7 @@ test('Sidecar remembers each conversation’s capsule visibility and edits defau
       clickToggle();
       await flush();
       assert.deepEqual(requests.at(-1), { path: '/api/capsule/visibility', body: { windowId: 'fixture-window', capsuleVisible: true } });
+      assert.equal(node('toast-box').textContent, '本窗口的欢迎页胶囊已显示，但暂未注入主窗口（未发现可注入的 AGY 主窗口）');
       assertDefaults('sidebar');
       assertToggle(false);
     } finally {
