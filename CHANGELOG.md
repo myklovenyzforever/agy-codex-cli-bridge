@@ -15,6 +15,7 @@ All notable changes to **AGY-Codex-CLI-Bridge** are documented in this file.
 
 ### 视觉与工作流
 
+- 支持 Codex CLI 0.177.3 中 `gpt-6.3-astra` 的 `persistent` 档位。面板按 `gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.3-astra` 等模型各自声明的支持列表显示选项。自动分配仍以 `max` 封顶，`ultra` / `persistent` 仅供用户手动锁定或本轮明确指定。
 - 欢迎页可预设本次开关、模型、档位与沙盒。Sidecar 与胶囊按窗口合并草稿，30 分钟内由唯一匹配的新对话领取一次。
 - 智能档位取模型支持集与自动上限的交集，界面展示实际参数、兼容模型回退原因或具体修正提示。
 - 监控页原地更新阶段、耗时和最近动作，保留纠偏输入与中文输入法焦点。结束后优先呈现最终回复、文件改动和可折叠时间线。

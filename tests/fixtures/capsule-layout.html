@@ -41,7 +41,8 @@
       .map((selector) => shadow.querySelector(selector));
     const state = { ...overlay.getState(), settings: { defaultModel: 'gpt-6.2-astra', defaultReasoningEffort: 'max' },
       quota: { primary: { remainingPercent: 80, windowHours: 5 } } };
-    const job = { conversationId: 'current', durationMs: 72_000, phase: 'running_command', speed: { streamTps: 42.3 } };
+    const job = { conversationId: 'current', model: 'gpt-6.3-astra', reasoningEffort: 'persistent',
+      durationMs: 72_000, phase: 'running_command', speed: { streamTps: 42.3 } };
     const rows = [];
     for (const theme of ['light', 'dark']) {
       document.documentElement.style.setProperty('--background', theme === 'light' ? '#ffffff' : '#181818');
@@ -57,7 +58,7 @@
           const visible = fields.filter((el) => getComputedStyle(el).display !== 'none');
           const rects = visible.map((el) => el.getBoundingClientRect());
           const clipping = Math.max(0, bounds.left - pill.left, pill.right - bounds.right, bounds.top - pill.top, pill.bottom - bounds.bottom,
-            ...[wrap, ...shadow.querySelectorAll('button')].map((el) => el.scrollWidth - el.clientWidth),
+            ...[wrap, ...shadow.querySelectorAll('button, .pill-tag')].map((el) => el.scrollWidth - el.clientWidth),
             ...rects.flatMap((r) => [pill.left - r.left, r.right - pill.right, pill.top - r.top, r.bottom - pill.bottom]));
           const peersExposed = peers.slice(0, peerCount).every((peer) => {
             const r = peer.getBoundingClientRect();

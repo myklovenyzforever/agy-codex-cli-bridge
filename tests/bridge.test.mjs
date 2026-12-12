@@ -23,7 +23,7 @@ import { buildFileRefContext, inspectFileMeta, readFileSlice } from '../lib/file
 import { HttpBridgeServer } from '../lib/http-bridge.mjs';
 import { captureGitSnapshot, workspaceChangesSince } from '../lib/git-changes.mjs';
 import { CodexBridgeHub } from '../lib/hub-service.mjs';
-import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, readJsonSafeSync, sanitizeConversationDirName, PLUGIN_ROOT } from '../lib/paths.mjs';
+import { AGENT_AUTO, AUTO_MAX_REASONING_EFFORT, getBridgePaths, getConversationStoragePaths, readJsonSafeSync, sanitizeConversationDirName, PLUGIN_ROOT, REASONING_EFFORTS } from '../lib/paths.mjs';
 import { computeDaemonCodeHash, getPanelAssetsVersion, loadPanelBundle } from '../lib/runtime-assets.mjs';
 import { commandStep, formatStepLabel, largeFileInstructions } from '../lib/step-format.mjs';
 import { BridgeStore } from '../lib/store.mjs';
@@ -1370,6 +1370,95 @@ test('Hub resolves UI lock precedence and HttpBridge enforces auth token', async
       assert.equal(body.codexAccess.enabled, true);
     } finally {
       await srv.stop();
+      await hub.shutdown();
+    }
+  });
+});
+
+const astraModel = {
+  id: 'gpt-6.3-astra', defaultReasoningEffort: 'high',
+  supportedReasoningEfforts: ['high', 'max', 'ultra', 'persistent'],
+};
+
+test('persistent survives default and welcome draft settings, conversation reload and TOML sync', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    t.mock.method(hub, 'warmMetadata', async () => {});
+    const write = t.mock.method(hub.client, 'writeConfigEdits', async () => {});
+    hub._modelsCache = [astraModel];
+    const api = new HttpBridgeServer({ hub });
+    const post = (route, body) => api.dispatchApi('POST', `/api/${route}`, {}, body);
+    const scope = { windowId: 'welcome-astra', workspacePath: dir };
+    const draftConfig = { model: astraModel.id, reasoningEffort: 'persistent' };
+    const conversationId = 'claimed-astra';
+    try {
+      await post('settings', { settings: { defaultModel: astraModel.id, defaultReasoningEffort: 'persistent' } });
+      const draft = await post('settings', { ...scope, draftConfig });
+      assert.deepEqual(draft.pendingNewAccess[scope.windowId].config, draftConfig);
+      await hub.getState({ ...scope, conversationId });
+      const reloaded = new BridgeStore(dir);
+      assert.equal(reloaded.getSettings().defaultReasoningEffort, 'persistent');
+      assert.equal(reloaded.getConversationState(conversationId).reasoningEffort, 'persistent');
+      for (const body of [{}, { conversationId }]) {
+        const result = await post('sync-config', body);
+        assert.equal(result.synced, true);
+        assert.equal(result.configDefaults.model_reasoning_effort, 'persistent');
+        assert.deepEqual(write.mock.calls.at(-1).arguments[0], [
+          { keyPath: 'model', mergeStrategy: 'replace', value: astraModel.id },
+          { keyPath: 'model_reasoning_effort', mergeStrategy: 'replace', value: 'persistent' },
+        ]);
+      }
+      assert.equal(write.mock.callCount(), 2);
+    } finally {
+      await hub.shutdown();
+    }
+  });
+});
+
+test('persistent reaches Codex only for locked or explicitly forced efforts supported by the model', async (t) => {
+  await withTempDir(async (dir) => {
+    const hub = new CodexBridgeHub({ dataDir: dir });
+    hub._modelsCache = [
+      astraModel,
+      { id: 'limited', supportedReasoningEfforts: ['xhigh', 'low', 'ultra'], defaultReasoningEffort: 'low' },
+      { id: 'no-default', supportedReasoningEfforts: ['medium', 'high'] },
+    ];
+    hub._configDefaults = { model: astraModel.id, model_reasoning_effort: 'persistent' };
+    const rpc = mockJobRpc(t, hub, async (method, params) => method === 'turn/start'
+      ? completeTestTurn(hub, params.threadId, 'turn') : { model: params.model, thread: { id: 'thread' } });
+    const conversationId = 'effort';
+    const check = async (params, expected) => {
+      rpc.mock.resetCalls();
+      assert.equal(hub.resolveEffectiveParams({ conversationId, ...params }).reasoningEffort, expected);
+      const job = await hub.startAndWaitJob({ conversationId, cwd: dir, prompt: 'check', ...params });
+      assert.equal(job.status, 'completed');
+      const [thread, turn] = rpc.mock.calls.map((call) => call.arguments[1]);
+      assert.equal(thread.config.model_reasoning_effort, expected);
+      assert.equal(turn.effort, expected);
+      assert.equal(job.reasoningEffort, expected);
+    };
+    try {
+      await hub.updateSettings({ defaultModel: astraModel.id, defaultReasoningEffort: 'persistent' });
+      await hub.updateConversationState(conversationId, { enabled: true, sandbox: 'read-only' });
+      await check({ reasoningEffort: 'high' }, 'persistent');
+      await hub.updateSettings({ defaultReasoningEffort: AGENT_AUTO });
+      await hub.updateConversationState(conversationId, { reasoningEffort: 'persistent' });
+      await check({ reasoningEffort: 'high' }, 'persistent');
+      await hub.updateConversationState(conversationId, { model: 'limited' });
+      await check({}, 'low');
+
+      await hub.updateConversationState(conversationId, { model: AGENT_AUTO, reasoningEffort: AGENT_AUTO });
+      await check({ forceModel: true }, 'max');
+      await check({ reasoningEffort: 'persistent' }, 'max');
+      await check({ model: 'uncached', reasoningEffort: 'persistent' }, 'max');
+      for (const reasoningEffort of ['ultra', 'persistent']) {
+        await check({ model: 'limited', reasoningEffort }, 'xhigh');
+      }
+      const forced = { reasoningEffort: 'persistent', forceModel: true };
+      await check(forced, 'persistent');
+      await check({ ...forced, model: 'limited' }, 'low');
+      await check({ ...forced, model: 'no-default' }, 'medium');
+    } finally {
       await hub.shutdown();
     }
   });
@@ -4162,7 +4251,7 @@ test('Sidecar saves on-demand presets from Monitor and shows actual parameters f
     const hub = new CodexBridgeHub({ dataDir: dir });
     t.mock.method(hub, 'warmMetadata', async () => {});
     const write = t.mock.method(hub.client, 'writeConfigEdits', async () => {});
-    hub._modelsCache = [{ id: 'fixed-model', supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'medium' }];
+    hub._modelsCache = [astraModel, { id: 'fixed-model', supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'medium' }];
     hub._configDefaults = { model: 'toml-model', model_reasoning_effort: 'high' };
     const conversationId = 'smart-panel';
     await hub.updateConversationState(conversationId, { enabled: true, model: 'fixed-model', reasoningEffort: 'medium', sandbox: 'read-only', uiLockOverride: false });
@@ -4192,9 +4281,17 @@ test('Sidecar saves on-demand presets from Monitor and shows actual parameters f
       await panel.flush();
       checkOptions(control(), 'wb-model-sel', modelLabel, false);
       assert.deepEqual(checkOptions(control(), 'wb-effort-sel', effortLabel, false), ['', 'agent', 'low', 'medium']);
+      await choose('wb-model-sel', astraModel.id);
+      assert.deepEqual(checkOptions(control(), 'wb-effort-sel', effortLabel, false), ['', 'agent', ...astraModel.supportedReasoningEfforts]);
+      await choose('wb-effort-sel', 'persistent');
+      assert.equal(hub.store.getConversationState(conversationId).reasoningEffort, 'persistent');
+      await choose('wb-model-sel', 'fixed-model');
+      assert.deepEqual(checkOptions(control(), 'wb-effort-sel', effortLabel, false), ['', 'agent', 'low', 'medium']);
+      assert.match(control(), /value="medium" selected/);
+      await choose('wb-effort-sel', 'medium');
       await choose('wb-model-sel', AGENT_AUTO);
       checkOptions(control(), 'wb-model-sel', modelLabel, true);
-      assert.ok(checkOptions(control(), 'wb-effort-sel', effortLabel, false).includes('ultra'));
+      assert.deepEqual(checkOptions(control(), 'wb-effort-sel', effortLabel, false), ['', 'agent', ...REASONING_EFFORTS]);
       assert.match(control(), /当前生效：<strong>按需分配 \/ medium<\/strong>/);
       await choose('wb-effort-sel', AGENT_AUTO);
       checkOptions(control(), 'wb-effort-sel', effortLabel, true);
@@ -5122,7 +5219,8 @@ test('MCP server stdio handshake, codex_models, and codex_read_slice work end-to
       assert.match(runParams.model.description, /effectiveDefaults\.agentAutoModel.*without forceModel/);
       assert.match(runParams.reasoningEffort.description, /effectiveDefaults\.agentAutoReasoningEffort.*up to max.*without forceModel/);
       assert.match(runParams.forceModel.description, /explicitly requested by the user.*effectiveDefaults\.agentAutoModel.*effectiveDefaults\.agentAutoReasoningEffort/);
-      assert.ok(runParams.reasoningEffort.enum.includes('ultra'));
+      assert.deepEqual(REASONING_EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+      assert.deepEqual(runParams.reasoningEffort.enum, REASONING_EFFORTS);
       assert.ok(!runParams.reasoningEffort.enum.includes(AGENT_AUTO));
 
       const sliceRes = await rpc(3, 'tools/call', {
@@ -6010,7 +6108,8 @@ test('headless Chrome measures the capsule in shared topbars and opens the Bridg
     assert.equal(rows.length, 20);
     for (const { theme, width, peerCount, running, floating, x, y, w, h, clipping, peersExposed, text, inOrder, exposed } of rows) {
       const name = `${theme} ${width}px, ${peerCount} peers, ${running ? 'running' : 'idle'}`;
-      assert.deepEqual(text, ['关', '', '5h 80%', '6.2-astra', 'max', ...(running ? ['1m12s', '42.3 tok/s'] : [])], name);
+      const details = running ? ['6.3-astra', 'persistent', '1m12s', '42.3 tok/s'] : ['6.2-astra', 'max'];
+      assert.deepEqual(text, ['关', '', '5h 80%', ...details], name);
       assert.equal(h, 24, name);
       assert.equal(w, rows.find((r) => r.running === running).w, name);
       assert.equal(inOrder, true, name);

@@ -1112,8 +1112,11 @@ function modelOptions(selected) {
 function effortOptions(model, selected) {
   const meta = model === AGENT_AUTO ? null : state.models?.find((m) => m.id === model);
   const supported = meta?.supportedReasoningEfforts?.filter((effort) => effort !== AGENT_AUTO);
-  const efforts = new Set(supported?.length ? supported : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-  if (selected && selected !== AGENT_AUTO) efforts.add(selected);
+  const efforts = new Set(supported?.length ? supported : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  if (selected && selected !== AGENT_AUTO && !efforts.has(selected)) {
+    if (supported?.length) selected = efforts.has(meta.defaultReasoningEffort) ? meta.defaultReasoningEffort : supported[0];
+    else efforts.add(selected);
+  }
   const auto = `<option value="${AGENT_AUTO}"${selected === AGENT_AUTO ? ' selected' : ''}>按需分配（最高 max）</option>`;
   return auto + [...efforts].map((ef) => `<option value="${esc(ef)}" ${ef === selected ? 'selected' : ''}>${esc(ef)}${meta?.defaultReasoningEffort === ef ? ' (模型默认)' : ''}</option>`).join('');
 }

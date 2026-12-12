@@ -13,8 +13,8 @@
 2. **遵循「监控」页的模型与思考档位设置，两项均可独立选择「按需分配」。**
    - 调用 `codex_models` 时同时查看 `effectiveDefaults.agentAutoModel` 与 `effectiveDefaults.agentAutoReasoningEffort`：
      - **面板固定模式**下沿用用户选定的配置。若用户明确指定本次调用的模型或思考档位，可用 `forceModel: true` 单次覆盖 `model` 或 `reasoningEffort`。沙盒单独遵循面板锁定，`ask` 和 `review` 始终以只读方式运行。
-     - **模型选为「按需分配」（`effectiveDefaults.agentAutoModel === true`）时**，Gemini 根据任务复杂度从 `codex_models.models` 中挑选并传入具体 `model`，无需传 `forceModel`。局部简单修改或轻量问答优先选响应更快的模型，跨文件架构改造、复杂修 Bug 或深度审查选用主力旗舰模型（如 `gpt-6.2-sol` / `gpt-6.2-astra`）。
-     - **思考档位选为「按需分配（最高 max）」（`effectiveDefaults.agentAutoReasoningEffort === true`）时**，Gemini 按任务难易度传入模型支持的 `reasoningEffort`。**自动分配最高为 `max`**，`ultra` 仅供用户手动锁定或口头点名使用。
+     - **模型选为「按需分配」（`effectiveDefaults.agentAutoModel === true`）时**，Gemini 根据任务复杂度从 `codex_models.models` 中挑选并传入具体 `model`，无需传 `forceModel`。局部简单修改或轻量问答优先选响应更快的模型，跨文件架构改造、复杂修 Bug 或深度审查选用主力旗舰模型（如 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6.3-astra`）。
+     - **思考档位选为「按需分配（最高 max）」（`effectiveDefaults.agentAutoReasoningEffort === true`）时**，Gemini 按任务难易度传入模型支持的 `reasoningEffort`。**自动分配最高为 `max`**，`ultra` / `persistent` 仅供用户手动锁定或本轮明确指定。单次指定时，确认模型支持该档位，并同时传入 `forceModel: true` 和 `reasoningEffort`。
        - `low` / `medium`：几行之内的局部小改、文案/配置微调、简单只读定位；
        - `high`：常规功能开发、标准 Bug 修复、编写单元测试、日常代码审查；
        - `xhigh` / `max`：多模块复杂重构、并发/状态机边界排错、疑难根因分析或全盘架构走查。
