@@ -2156,11 +2156,11 @@ function renderHistoryCard(row) {
   const badge = statusClass(row.status);
   const time = formatClock(row.finishedAt || row.updatedAt || row.createdAt);
   const changed = Number(row.changedFileCount ?? row.changedFiles?.length ?? 0);
-  const tps = Number(row.speed?.avgTps || 0);
+  const speed = deriveJobSpeed(row);
   const error = String(row.errorPreview || '').replace(/\s+/g, ' ').trim();
   const clues = [
     changed > 0 ? `改 ${changed} 文件` : '',
-    tps > 0 ? `${tps.toFixed(1)} tok/s${row.speed?.samples > 0 ? '' : '（估算）'}` : '',
+    speed?.tps ? `${formatTps(speed.tps)}${speed.estimated ? '（估算）' : ''}` : '',
     error && row.status === 'failed' ? `错误：${error.length > 48 ? `${error.slice(0, 45)}...` : error}` : '',
   ].filter(Boolean).join(' · ');
   const result = threadResults.get(row.jobId);
@@ -2348,13 +2348,13 @@ function renderActiveTab(force = false) {
       || myHistory.find((j) => j.jobId === manualSelectedJobId);
     const targetJob = manualSelectedJob || myActiveList[0] || myHistory[0] || null;
     const activeSig = JSON.stringify([myActiveList.map((job) => [job.jobId, job.model, job.reasoningEffort,
-      job.phase, job.speed?.currentTps, job.speed?.streamTps, job.lastStep, job.promptPreview]), otherActive, targetJob?.jobId]);
+      job.phase, job.speed?.currentTps, job.speed?.streamTps, job.speed?.avgTps, job.lastStep, job.promptPreview]), otherActive, targetJob?.jobId]);
     if (force || activeSig !== lastActiveListSig) {
       const activeHtml = myActiveList.length > 1 ? `
         <section class="card">
           <div class="card-head"><span class="card-title">正在运行中的 Codex 任务 (${myActiveList.length})</span></div>
           ${myActiveList.map((j) => {
-            const tps = j.speed?.currentTps || j.speed?.streamTps;
+            const tps = deriveJobSpeed(j)?.tps;
             const visiblePhase = `${esc(phaseZh(j.phase))} · <span data-live-dur="${esc(j.jobId)}" data-base-dur="${Number(j.durationMs) || 0}">${fmtDur(j.durationMs)}</span>${tps > 0 ? ` · ${formatTps(tps)}` : ''}`;
             return `
               <button type="button" class="list-item ${j.jobId === targetJob?.jobId ? 'selected' : ''}" data-pick-job="${esc(j.jobId)}">

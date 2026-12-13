@@ -69,42 +69,47 @@ export function formatTps(tps) {
 
 export function deriveJobSpeed(job) {
   const speed = job.speed;
+  const valid = (n) => Number.isFinite(n) && n > 0;
+  const avg = valid(speed?.avgTps) ? speed.avgTps : null;
+  const peak = valid(speed?.peakTps) ? speed.peakTps : null;
+  const turnTokens = job.tokenUsageScopes?.turnDelta?.outputTokens;
   const firstResponse = speed?.ttftMs != null ? `首响 ${fmtDur(speed.ttftMs)}` : '';
   const title = [
-    speed?.outputTokens > 0 ? `输出 ${speed.outputTokens} tok` : '',
+    turnTokens > speed?.outputTokens ? `测速覆盖 ${speed.outputTokens} / ${turnTokens} tok`
+      : speed?.outputTokens > 0 ? `输出 ${speed.outputTokens} tok` : '',
     speed?.llmDurationMs > 0 ? `推理耗时 ${fmtDur(speed.llmDurationMs)}` : '',
     firstResponse,
   ].filter(Boolean).join(' · ');
 
   if (job.status === 'running') {
-    const lastTps = speed?.samples > 0 ? speed.currentTps || speed.avgTps : null;
-    if (['running_command', 'running_tool', 'editing_files'].includes(job.phase)) {
+    // Match the capsule, including during a transition from a tool to streaming.
+    const streaming = valid(speed?.streamTps);
+    const current = valid(speed?.currentTps);
+    const tps = streaming ? speed.streamTps : current ? speed.currentTps : avg;
+    const label = streaming ? (speed.estimated ? '实时估算' : '实时') : current ? '上轮实测' : '均速';
+    if (!streaming && ['running_command', 'running_tool', 'editing_files'].includes(job.phase)) {
       const waiting = job.phase === 'running_command' ? '命令执行中' : '工具执行中';
-      return lastTps > 0
-        ? { tps: lastTps, sub: `上轮实测 · ${waiting}`, title }
-        : { text: waiting, title };
+      return tps ? { tps, sub: `${label} · ${waiting}`, title } : { text: waiting, title };
     }
-
-    const streaming = speed?.streamTps > 0;
-    const tps = streaming ? speed.streamTps : lastTps;
-    if (!(tps > 0)) return { text: '测速中…', sub: '等待首轮推理返回', title };
-    const stats = speed.samples > 1
-      ? `均速 ${speed.avgTps.toFixed(1)} · 峰值 ${speed.peakTps.toFixed(1)}`
+    if (!tps) return { text: '测速中…', sub: '等待首轮推理返回', title };
+    const stats = speed.samples > 1 && avg && peak && (streaming || current)
+      ? `均速 ${avg.toFixed(1)} · 峰值 ${peak.toFixed(1)}`
       : firstResponse;
-    const label = streaming ? (speed.estimated ? '实时估算' : '实时') : '上轮实测';
-    return { tps, sub: [label, stats].filter(Boolean).join(' · '), title };
+    return { tps, sub: [label, stats].filter(Boolean).join(' · '), title, estimated: streaming && speed.estimated };
   }
 
-  if (speed?.avgTps > 0 && speed.samples > 0) {
-    return { tps: speed.avgTps, sub: `均速 · 峰值 ${formatTps(speed.peakTps || speed.avgTps)}`, title };
+  if (avg && speed.samples > 0) {
+    return { tps: avg, sub: peak ? `均速 · 峰值 ${formatTps(peak)}` : '均速', title };
   }
 
+  // Never turn a rejected timing sample back into a rate using the final tool's timestamp.
+  if (speed?.samples === 0) return null;
   const scopes = job.tokenUsageScopes;
-  const outputTokens = Number((scopes ? scopes.turnDelta || scopes.step : job.tokenUsage)?.outputTokens);
+  const outputTokens = Number((scopes ? scopes.turnDelta : job.tokenUsage)?.outputTokens);
   if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
   const finishedMs = Date.parse(job.finishedAt);
   let lastToolMs = -Infinity;
-  if (Number.isFinite(finishedMs) && Array.isArray(job.steps)) {
+  if (!scopes && Number.isFinite(finishedMs) && Array.isArray(job.steps)) {
     const toolKinds = new Set(['command', 'file', 'tool', 'commandExecution', 'fileChange', 'mcpToolCall', 'webSearch']);
     for (const step of job.steps) {
       if (step?.status === 'running' || !toolKinds.has(step?.kind)) continue;
@@ -115,13 +120,13 @@ export function deriveJobSpeed(job) {
   const tailMs = finishedMs - lastToolMs;
   if (Number.isFinite(tailMs) && tailMs >= 500) {
     return {
-      tps: outputTokens * 1000 / tailMs,
+      tps: outputTokens * 1000 / tailMs, estimated: true,
       sub: `末段估算 · ${outputTokens} tok`,
       title: '按最后一个工具步骤至任务完成的耗时估算',
     };
   }
-  if (job.durationMs >= 500) {
-    return { tps: outputTokens * 1000 / job.durationMs, sub: `平均产出估算 · ${outputTokens} tok` };
+  if (Number.isFinite(job.durationMs) && job.durationMs >= 500) {
+    return { tps: outputTokens * 1000 / job.durationMs, estimated: true, sub: `平均产出估算 · ${outputTokens} tok` };
   }
   return null;
 }

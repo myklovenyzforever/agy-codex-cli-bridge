@@ -904,8 +904,8 @@ async function withSpeedJob(t, verify) {
         mono = time;
         hub.client.emit('notification', { method, params: { threadId, turnId: turn.id, ...params } });
       };
-      const finish = (time, status = 'completed') => {
-        notify(time, 'turn/completed', { turn: { ...turn, status } });
+      const finish = (time, status = 'completed', tokenUsage) => {
+        notify(time, 'turn/completed', { turn: { ...turn, status, tokenUsage } });
         return done;
       };
       await verify({ dir, cwd, hub, conversationId, jobId, turn, notify, finish });
@@ -1229,7 +1229,7 @@ test('Codex generation speed streams, excludes overlapping tools and persists ex
     itemEvent(7000, 'completed', command);
     assert.equal(job().phase, 'editing_files');
     usage(7500, firstUsage);
-    delta(7700, 'item/reasoning/textDelta');
+    assert.equal(job().phase, 'editing_files', 'duplicate usage does not end a tool wait');
     assert.deepEqual(job().speed, firstSpeed);
     itemEvent(8000, 'completed', file);
     itemEvent(9000, 'completed', mcp);
@@ -1252,16 +1252,14 @@ test('Codex generation speed streams, excludes overlapping tools and persists ex
     itemEvent(17000, 'started', command);
     usage(25000, { total: { inputTokens: 3000, outputTokens: 1220 } });
     assert.equal(job().phase, 'running_command');
-    assert.deepEqual(job().speed, {
+    const finalSpeed = {
       ...firstSpeed, currentTps: 60, avgTps: 58.8, peakTps: 60, outputTokens: 470, llmDurationMs: 8000, samples: 2,
-    });
+    };
+    assert.deepEqual(job().speed, finalSpeed);
     assert.equal(job().tokenUsage.outputTokens, 1220);
     itemEvent(29000, 'completed', command);
     usage(29040, { input_tokens: 3200, output_tokens: 1230 });
-    const finalSpeed = {
-      ...firstSpeed, currentTps: 125, avgTps: 59.4, peakTps: 125, outputTokens: 480, llmDurationMs: 8080, samples: 3,
-    };
-    assert.deepEqual(job().speed, finalSpeed);
+    assert.deepEqual(job().speed, finalSpeed, '40 ms after a tool exit is not a measurable step');
 
     // A partially streamed request at finish keeps the exact samples and clears the estimate.
     delta(29100);
@@ -1313,6 +1311,188 @@ test('Codex speed handles a turn without start or streaming notifications and mi
     const failed = await finish(5800, 'failed');
     assert.equal(failed.status, 'failed');
     assert.deepEqual(job().speed, speed);
+  });
+});
+
+test('Codex speed never carries a usage-to-tool handoff into the next silent inference', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, outputTokens) => notify(time, 'thread/tokenUsage/updated', { tokenUsage: { last: { outputTokens } } });
+    usage(1000, 50);
+    for (const [i, type] of ['reasoning', 'agentMessage'].entries()) {
+      const start = 1000 + i * 15000;
+      const handoff = { type: 'commandExecution', id: 'handoff-' + i };
+      const next = { type: 'mcpToolCall', id: 'next-' + i };
+      notify(start + 5, 'item/completed', { item: { type, id: type } });
+      notify(start + (i ? 130 : 10), 'item/started', { item: handoff });
+      notify(start + 3000, 'item/completed', { item: handoff });
+      notify(start + 13000, 'item/started', { item: next });
+      usage(start + 13020, 493);
+      assert.equal(job().speed.currentTps, 49.3);
+      assert.equal(job().speed.peakTps, 50);
+      assert.equal(job().phase, 'running_tool');
+      notify(start + 15000, 'item/completed', { item: next });
+    }
+    await finish(32000);
+    assert.equal(job().speed.samples, 3);
+    assert.equal(job().speed.llmDurationMs, 21000);
+    assert.equal(job().speed.avgTps, 49.3);
+  });
+});
+
+test('Codex speed excludes sequential waits even when the preceding model item closes after tool start or usage', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const command = { type: 'commandExecution' };
+    notify(200, 'item/reasoning/textDelta', { itemId: 'r', delta: 'thinking' });
+    notify(1000, 'item/started', { item: command, itemId: 'first' });
+    notify(1010, 'item/completed', { item: { type: 'reasoning', id: 'r' } });
+    notify(1040, 'thread/tokenUsage/updated', { tokenUsage: { total: { outputTokens: 40 } } });
+    assert.equal(job().phase, 'running_command');
+    assert.equal(job().speed.currentTps, 40);
+    notify(6000, 'item/completed', { item: { ...command, id: 'first' } });
+    notify(6200, 'item/agentMessage/delta', { itemId: 'm', delta: 'progress' });
+    notify(7000, 'item/started', { item: command, itemId: 'second' });
+    notify(8200, 'thread/tokenUsage/updated', { tokenUsage: { total: { outputTokens: 80 } } });
+    notify(8220, 'item/completed', { item: { type: 'agentMessage', id: 'm' } });
+    assert.equal(job().phase, 'running_command');
+    notify(30000, 'item/completed', { item: command, itemId: 'second' });
+    notify(30500, 'item/agentMessage/delta', { itemId: 'final', delta: 'done' });
+    await finish(31000, 'completed', { total: { outputTokens: 120 } });
+    assert.deepEqual(job().speed, {
+      currentTps: 40, avgTps: 40, peakTps: 40, streamTps: null,
+      outputTokens: 120, llmDurationMs: 3000, ttftMs: 200, samples: 3, estimated: false,
+    });
+  });
+});
+
+test('Codex speed survives a 91s background command ending just before usage across reasoning, messages and tools', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, turn, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, outputTokens) => notify(time, 'thread/tokenUsage/updated', { tokenUsage: { last: { outputTokens } } });
+    const long = { type: 'commandExecution', id: 'long' };
+    const short = { type: 'commandExecution', id: 'short' };
+    usage(1000, 50);
+    notify(1050, 'item/started', { item: long });
+    notify(2000, 'item/started', { item: { type: 'reasoning', id: 'r' } });
+    assert.equal(job().phase, 'thinking');
+    notify(3500, 'item/reasoning/textDelta', { itemId: 'r', delta: 'x'.repeat(32) });
+    assert.equal(job().speed.streamTps, 40);
+    notify(12000, 'item/started', { item: short });
+    usage(12020, 500);
+    assert.equal(job().speed.currentTps, 50);
+    assert.equal(job().speed.streamTps, null);
+    notify(13000, 'item/completed', { item: short });
+    assert.equal(job().phase, 'thinking');
+    notify(16000, 'item/started', { item: { type: 'agentMessage', id: 'a' } });
+    assert.equal(job().phase, 'responding');
+    notify(18000, 'item/agentMessage/delta', { itemId: 'a', delta: 'progress' });
+    notify(18010, 'item/commandExecution/outputDelta', { itemId: long.id, delta: 'still running' });
+    notify(18020, 'turn/started', { turn });
+    assert.equal(job().phase, 'responding');
+    assert.ok(job().speed.streamTps > 0);
+    notify(22000, 'item/completed', { item: { type: 'agentMessage', id: 'a' } });
+    usage(23000, 500);
+    usage(82000, 2950);
+    notify(92037, 'item/completed', { item: long });
+    usage(92060, 493);
+    assert.equal(job().speed.currentTps, 49);
+    assert.equal(job().speed.peakTps, 50);
+    assert.equal(job().speed.samples, 5);
+    assert.equal(job().speed.llmDurationMs, 90060);
+    assert.equal(job().speed.outputTokens, job().tokenUsageScopes.turnDelta.outputTokens);
+    await finish(93000);
+  });
+});
+
+test('Codex speed and phase recover from anonymous and unclosed tools on model activity alone', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, outputTokens) => notify(time, 'thread/tokenUsage/updated', { tokenUsage: { total: { outputTokens } } });
+    const anonymous = { type: 'commandExecution' };
+    notify(1000, 'item/started', { item: anonymous });
+    usage(1010, 40);
+    notify(6000, 'item/completed', { item: anonymous });
+    assert.equal(job().phase, 'thinking');
+    usage(7000, 80);
+    assert.equal(job().speed.llmDurationMs, 2000);
+    notify(7050, 'item/started', { item: anonymous });
+    notify(8000, 'item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'thinking' });
+    assert.equal(job().phase, 'thinking');
+    assert.ok(job().speed.streamTps > 0);
+    usage(9000, 120);
+    assert.equal(job().speed.samples, 3);
+    for (const id of ['a', 'b', 'c']) notify(9050, 'item/started', { item: { type: 'commandExecution', id } });
+    notify(10000, 'item/agentMessage/delta', { itemId: 'm', delta: 'x'.repeat(32) });
+    notify(11000, 'command/exec/outputDelta', { itemId: 'b', delta: 'log' });
+    notify(11980, 'item/completed', { item: { type: 'commandExecution', id: 'c' } });
+    assert.equal(job().phase, 'responding');
+    assert.equal(job().speed.streamTps, 40);
+    usage(12000, 200);
+    assert.equal(job().speed.samples, 4);
+    notify(12050, 'item/started', { item: { type: 'webSearch', id: 'incomplete' } });
+    notify(13500, 'item/completed', { item: { type: 'reasoning', id: 'hidden' } });
+    assert.equal(job().phase, 'thinking');
+    usage(15000, 260);
+    assert.equal(job().speed.samples, 5);
+    await finish(16000);
+  });
+});
+
+test('Codex speed resumes on fresh usage without streaming while a tool stays open', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, outputTokens) => notify(time, 'thread/tokenUsage/updated', { tokenUsage: { total: { outputTokens } } });
+    const item = { type: 'commandExecution', id: 'persistent' };
+    notify(1000, 'item/started', { item });
+    usage(1020, 40);
+    usage(4020, 40);
+    assert.equal(job().phase, 'running_command');
+    usage(11020, 440);
+    assert.equal(job().phase, 'thinking');
+    assert.equal(job().speed.currentTps, 40);
+    notify(11040, 'item/started', { item: { type: 'commandExecution', id: 'other' } });
+    usage(21020, 840);
+    assert.equal(job().phase, 'thinking');
+    notify(31000, 'item/completed', { item });
+    usage(31020, 1240);
+    assert.equal(job().speed.outputTokens, 1240);
+    assert.equal(job().speed.samples, 4);
+    assert.equal(job().speed.peakTps, 40);
+    await finish(32000);
+  });
+});
+
+test('Codex speed rejects short intervals, clears stale streaming and still advances usage and the next timing boundary', async (t) => {
+  await withSpeedJob(t, async ({ hub, jobId, conversationId, turn, notify, finish }) => {
+    const job = () => hub.getJobDetail(jobId);
+    const usage = (time, outputTokens) => notify(time, 'thread/tokenUsage/updated', { tokenUsage: { total: { outputTokens } } });
+    notify(0, 'turn/started', { turn });
+    notify(5, 'item/started', { item: { type: 'reasoning', id: 'r' } });
+    assert.equal(job().speed, null);
+    usage(40, 3784);
+    assert.equal(job().speed.samples, 0);
+    assert.equal(job().speed.peakTps, null);
+    usage(1040, 3824);
+    const valid = job().speed;
+    assert.equal(valid.currentTps, 40);
+    notify(1050, 'item/agentMessage/delta', { delta: 'hello' });
+    usage(1170, 5421);
+    assert.deepEqual(job().speed, valid);
+    usage(1170, 5704);
+    assert.deepEqual(job().speed, valid);
+    usage(2170, 5754);
+    assert.equal(job().speed.avgTps, 45);
+    assert.equal(job().speed.peakTps, 50);
+    const measured = job().speed;
+    await finish(2180, 'completed', { total: { outputTokens: 6247 } });
+    assert.deepEqual(job().speed, measured);
+    assert.equal(job().tokenUsageScopes.turnDelta.outputTokens, 6247);
+    const panel = mountSidecarFixture(hub, conversationId);
+    await panel.flush();
+    assert.match(panel.node('mon-inspector-slot').innerHTML, /测速覆盖 90 \/ 6247 tok/);
+    await panel.showTab('history');
+    assert.match(panel.node('hist-list-slot').innerHTML, /45\.0 tok\/s/);
   });
 });
 
@@ -4920,16 +5100,30 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
     speed: { ...exact, streamTps: 48, estimated: true } };
   await tick();
   assert.match(inspector(), /class="speed-main">48\.0 tok\/s<\/div>\s*<div class="speed-sub">实时估算 · 均速 35\.5 · 峰值 40\.0/);
-  assert.match(activeList(), /data-phase="responding">生成回复中 · <span[^>]+>2\.5s<\/span> · 40\.0 tok\/s/);
+  assert.match(activeList(), /data-phase="responding">生成回复中 · <span[^>]+>2\.5s<\/span> · 48\.0 tok\/s/);
 
   record = { ...record, speed: exact };
   await tick();
+  assert.match(activeList(), /data-phase="responding">生成回复中 · <span[^>]+>2\.5s<\/span> · 40\.0 tok\/s/);
   assert.match(inspector(), /class="speed-main">40\.0 tok\/s/);
   assert.doesNotMatch(inspector(), /实时估算/);
 
   record = { ...record, phase: 'running_command' };
   await tick();
   assert.match(inspector(), /class="speed-main">40\.0 tok\/s<\/div>\s*<div class="speed-sub">上轮实测 · 命令执行中/);
+  assert.match(activeList(), /data-phase="running_command">[^<]+<span[^>]+>2\.5s<\/span> · 40\.0 tok\/s/);
+
+  for (const avgTps of [20, 25]) {
+    record = { ...record, speed: { streamTps: -1, currentTps: 0, avgTps } };
+    await tick();
+    assert.ok(activeList().includes(avgTps + '.0 tok/s'));
+    assert.ok(inspector().includes(avgTps + '.0 tok/s'));
+    assert.match(inspector(), /均速 · 命令执行中/);
+  }
+  record = { ...record, speed: { ...exact, streamTps: 48, estimated: true } };
+  await tick();
+  assert.match(activeList(), /48\.0 tok\/s/);
+  assert.match(inspector(), /48\.0 tok\/s[\s\S]*实时估算/);
 
   for (const status of ['completed', 'cancelled', 'failed']) {
     record = detail = { ...record, status, phase: status };
@@ -4951,6 +5145,14 @@ test('Sidecar inspector updates live speed and cache usage and shows archived ge
   await tick();
   assert.match(inspector(), /class="speed-main">60\.0 tok\/s<\/div>\s*<div class="speed-sub">末段估算 · 120 tok/);
 
+  const legacy = detail;
+  record = detail = { ...legacy, jobId: 'with-scopes', tokenUsageScopes: { turnDelta: { outputTokens: 120 } } };
+  await tick();
+  assert.match(inspector(), /12\.0 tok\/s[\s\S]*平均产出估算/);
+  record = detail = { ...record, jobId: 'no-valid-sample', speed: { samples: 0, ttftMs: 40 } };
+  await tick();
+  assert.doesNotMatch(inspector(), /class="inspector-speed/);
+  record = detail = legacy;
   record = { ...record, jobId: 'legacy-short-tail' };
   detail = { ...record, steps: [...detail.steps, { kind: 'command', ts: '2026-01-01T00:00:09.800Z' }] };
   await tick();
@@ -5942,16 +6144,17 @@ test('a shared narrow topbar keeps all applicable items and only the current win
     assert.equal(node('cap-duration').textContent, '');
     assert.equal(node('cap-speed').textContent, '');
 
-    for (const [speed, text] of [
-      [{ streamTps: 42.3, currentTps: 30, avgTps: 20 }, '42.3 tok/s'],
-      [{ streamTps: 0, currentTps: 30, avgTps: 20 }, '30.0 tok/s'],
-      [{ streamTps: -2, currentTps: Infinity, avgTps: 20 }, '20.0 tok/s'],
+    for (const [speed, text, label] of [
+      [{ streamTps: 42.3, currentTps: 30, avgTps: 20, estimated: true }, '42.3 tok/s', '实时估算'],
+      [{ streamTps: 0, currentTps: 30, avgTps: 20 }, '30.0 tok/s', '上轮实测'],
+      [{ streamTps: -2, currentTps: Infinity, avgTps: 20 }, '20.0 tok/s', '均速'],
       [{ streamTps: 0, currentTps: NaN, avgTps: -1 }, ''], [undefined, ''],
     ]) {
       overlay.updateState({ ...state, activeJobs: [{ ...active, speed }] });
       assert.equal(wrap.classList.contains('running'), true);
       assert.equal(node('cap-duration').textContent, '1m12s');
       assert.equal(node('cap-speed').textContent, text);
+      if (label) assert.ok(node('cap-btn').getAttribute('title').includes(text + '（' + label + '）'));
       assert.match(node('cap-btn').getAttribute('title'), /当前阶段：执行命令[\s\S]*最近步骤：检查结果/);
     }
     menuBar.clientWidth = 420;

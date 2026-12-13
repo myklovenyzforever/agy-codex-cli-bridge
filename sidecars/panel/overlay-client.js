@@ -794,8 +794,8 @@
     const speed = active?.speed;
     const tps = [speed?.streamTps, speed?.currentTps, speed?.avgTps].find((n) => Number.isFinite(n) && n > 0);
     const speedText = tps ? `${tps.toFixed(1)} tok/s` : '';
-    const speedKind = tps === speed?.streamTps ? (speed?.estimated ? '流式估算' : '实时')
-      : tps === speed?.currentTps ? '上轮实测' : '平均';
+    const speedKind = tps === speed?.streamTps ? (speed?.estimated ? '实时估算' : '实时')
+      : tps === speed?.currentTps ? '上轮实测' : '均速';
     const lastStep = (active || latestHist)?.lastStep;
     const recentError = recentFailure && (latestHist.errorPreview || latestHist.error);
     const quotaDetails = [
